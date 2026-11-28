@@ -8,6 +8,14 @@ MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批�
 - [D01](contracts/D01.md)、[D02](contracts/D02.md)、[JSON Schema](contracts/mvp-v1.schema.json)与 [OpenAPI](contracts/openapi.json)
 - [部署与恢复](docs/runbook.md)和 [iOS 构建](ios/README.md)
 
+## 界面预览
+
+截图来自 iPhone 17 Pro 模拟器，使用测试账号与合成数据。
+
+| 流式回复生成中 | 长期记忆已生效 | 条件提醒已送达 |
+| --- | --- | --- |
+| <img src="docs/screenshots/streaming-reply.png" width="230" alt="流式回复生成中，底部显示正在处理"> | <img src="docs/screenshots/active-memory.png" width="230" alt="长期记忆页显示已生效的计划偏好"> | <img src="docs/screenshots/conditional-reminder.png" width="230" alt="对话中显示达到 8,000 步后拉伸的提醒"> |
+
 ## 在本地启动
 
 需要 Go 1.26.2 和 PostgreSQL 17。可以复用本机 PostgreSQL，也可以用 Docker Compose 启动数据库。iOS 构建另需 macOS 和 Xcode。
