@@ -1,6 +1,8 @@
 # Personal Agent MVP 开发计划：Go 单服务 + iOS
 
-日期：2026-11-28 ｜ 计划版本：v0.2（Harness复核修订1） ｜ 状态：待实施，未创建产品仓库或执行验收
+日期：2026-11-28 ｜ 计划版本：v0.2（Harness复核修订1）
+
+> 本文是实施前的计划基线。任务完成情况与最新验收结果见 [小皮 MVP 开发与验收进度](../mvp-progress.md)。
 
 依据：[Personal Agent Harness 技术方案 v0.3（Harness复核修订1）](harness-v0.3.md)。
 

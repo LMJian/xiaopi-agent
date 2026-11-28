@@ -13,6 +13,11 @@ MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批�
 需要 Go 1.26.2 和 PostgreSQL 17。可以复用本机 PostgreSQL，也可以用 Docker Compose 启动数据库。iOS 构建另需 macOS 和 Xcode。
 
 ```sh
+git clone https://github.com/LMJian/xiaopi-agent.git
+cd xiaopi-agent
+```
+
+```sh
 umask 077
 cp -n .env.example .env.local
 openssl rand -hex 24

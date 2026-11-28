@@ -1,6 +1,8 @@
 # 面向 iOS 的 Personal Agent Harness 技术方案
 
-日期：2026-11-28 ｜ 版本：v0.3（Harness复核修订1，原文件） ｜ 状态：已完成本轮设计复核，尚未实现或运行验证
+日期：2026-11-28 ｜ 版本：v0.3（Harness复核修订1）
+
+> 本文是实施前的设计基线。当前实现与验收结果见 [小皮 MVP 开发与验收进度](../mvp-progress.md)。
 
 技术栈：Swift / SwiftUI + Hertz + Eino + PostgreSQL。
 
