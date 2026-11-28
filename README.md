@@ -1,6 +1,6 @@
 # 小皮
 
-小皮是一款面向 iOS 的个人助理。聚合仓包含 iOS SwiftUI 客户端、一个 Hertz + Eino Go 服务和共享契约。服务内的账号、Agent、队列、权限、规则和消息投递使用 PostgreSQL，不依赖公司基建。
+小皮是一款可自托管的 iOS 个人助理。聚合仓包含 iOS SwiftUI 客户端、一个 Hertz + Eino Go 服务和共享契约。服务内的账号、Agent、队列、权限、规则和消息投递使用 PostgreSQL。
 
 MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批、条件提醒、主动建议和消息补读。当前验收与剩余范围见 [MVP 进度](docs/mvp-progress.md)。
 

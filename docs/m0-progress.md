@@ -1,6 +1,6 @@
 # M0 开发进度与验收边界
 
-2026-11-28，m0-identity-runtime；基线22b9a02，当前main，单Hertz业务进程 + PostgreSQL，未发布/部署。按用户已确认D02实施，未复制公司代码或接入公司基础设施。
+2026-11-28，m0-identity-runtime；基线22b9a02，当前main，单Hertz业务进程 + PostgreSQL，未发布/部署。按已确认的 D02 契约实施。
 
 | 任务 | 当前实现 | 验收入口 |
 | --- | --- | --- |
