@@ -1,0 +1,54 @@
+{
+  "PostMessage": {
+    "client_message_id": "00000000-0000-4000-8000-000000000001",
+    "content": "Synthetic M0 message"
+  },
+  "ListenerReceipt": {
+    "receipt_seq": 1,
+    "installed_revision": 1,
+    "watch_results": [
+      {
+        "watch_instance_id": "00000000-0000-4000-8000-000000000001",
+        "state": "running"
+      }
+    ]
+  },
+  "DeviceEvent": {
+    "event_id": "00000000-0000-4000-8000-000000000001",
+    "watch_instance_id": "00000000-0000-4000-8000-000000000001",
+    "config_revision": 1,
+    "occurred_at_ms": 1795824000000,
+    "window_key": "2026-11-28",
+    "data": {
+      "matched": true
+    }
+  },
+  "MessageEnvelope": {
+    "schema_version": 1,
+    "message_id": "00000000-0000-4000-8000-000000000001",
+    "message_version": 1,
+    "role": "assistant",
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "seq": 3,
+    "blocks": [
+      {
+        "type": "text",
+        "block_id": "text-1",
+        "text": "Synthetic result"
+      }
+    ],
+    "fallback_text": "Synthetic result",
+    "created_at": "2026-11-28T00:00:00Z"
+  },
+  "Resolution": {
+    "expected_version": 1,
+    "decision": "uncertain",
+    "note": "No reliable external result yet",
+    "idempotency_key": "00000000-0000-4000-8000-000000000001"
+  },
+  "Retry": {
+    "expected_version": 1,
+    "mode": "publish",
+    "idempotency_key": "00000000-0000-4000-8000-000000000001"
+  }
+}

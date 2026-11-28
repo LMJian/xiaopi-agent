@@ -1,0 +1,143 @@
+{
+  "schema_version": 2,
+  "base_ref": null,
+  "max_attempts": 3,
+  "parallel_max": 4,
+  "check_timeout_seconds": 300,
+  "review_max_age_seconds": 7200,
+  "checks": {
+    "feasibility": {
+      "argv": [
+        "python3",
+        ".harness/runs/m0-foundation/artifacts/proposal-tree/scripts/check-m0.py",
+        "--source",
+        ".harness/runs/m0-foundation/artifacts/proposal-tree/server"
+      ],
+      "proof": "runtime",
+      "tier": "critical"
+    },
+    "m0-runtime": {
+      "argv": [
+        "python3",
+        "scripts/check-m0.py"
+      ],
+      "proof": "runtime",
+      "tier": "critical",
+      "budget": {
+        "workload": {
+          "checkpoints": 1,
+          "resume_attempts": 2,
+          "health_requests": 10
+        },
+        "metrics": {
+          "checkpoint.bytes": {
+            "area": "data_size",
+            "unit": "bytes/checkpoint",
+            "max": 65536
+          },
+          "tool.calls": {
+            "area": "io",
+            "unit": "calls/logical-operation",
+            "max": 1
+          },
+          "duplicate.tool_calls": {
+            "area": "retry",
+            "unit": "calls/duplicate",
+            "max": 0
+          },
+          "suite.seconds": {
+            "area": "performance",
+            "unit": "seconds",
+            "max": 120
+          },
+          "resume.attempts": {
+            "area": "loops",
+            "unit": "attempts/logical-operation",
+            "max": 2
+          }
+        },
+        "inputs": []
+      }
+    },
+    "contracts": {
+      "argv": [
+        "scripts/go-public",
+        "-C",
+        "server",
+        "test",
+        "./internal/contracts"
+      ],
+      "proof": "artifact",
+      "tier": "regression"
+    },
+    "live-model": {
+      "argv": [
+        "python3",
+        "scripts/check-live.py"
+      ],
+      "proof": "runtime",
+      "tier": "critical",
+      "budget": {
+        "workload": {
+          "requests": 1,
+          "max_output_tokens": 32
+        },
+        "metrics": {
+          "live.calls": {
+            "area": "io",
+            "unit": "calls/test",
+            "max": 1
+          },
+          "live.output_tokens": {
+            "area": "data_size",
+            "unit": "tokens/test",
+            "max": 32
+          }
+        },
+        "inputs": []
+      }
+    }
+  },
+  "stage_checks": {
+    "review": [
+      "m0-runtime",
+      "live-model",
+      "contracts"
+    ],
+    "integration": []
+  },
+  "adapters": {},
+  "workflow": {
+    "profile": "codex",
+    "target": null,
+    "isolation": "checkout",
+    "assistance": "autonomous",
+    "entry": "develop",
+    "integration_position": "before_push",
+    "knowledge_approval": false,
+    "stages": {},
+    "domain": "generic",
+    "capabilities": {
+      "recon": "auto",
+      "design": "auto",
+      "design_audit": "auto",
+      "review": "builtin"
+    }
+  },
+  "host": {
+    "name": "codex",
+    "available": [],
+    "command": {
+      "provider": "auto"
+    },
+    "worktree": "auto"
+  },
+  "contract_paths": {
+    "storage": [
+      "contracts/**"
+    ],
+    "flow": [
+      "compose.yaml"
+    ]
+  }
+}
