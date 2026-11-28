@@ -59,3 +59,7 @@ python3 scripts/check-m0-ios.py
 ## Harness
 
 本地开发可使用 harness-devflow 插件。已公开的启动与测试命令可独立执行，验收摘要见 [MVP 进度](docs/mvp-progress.md)。
+
+## 许可证
+
+小皮采用 MIT 许可证，完整条款见 [LICENSE](LICENSE)。
