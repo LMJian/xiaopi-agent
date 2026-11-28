@@ -64,15 +64,15 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['empty_schema_ready_status']=503
   saved=env['DATABASE_URL'];env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate']);env['DATABASE_URL']=saved
-  assert sql('SELECT count(*) FROM schema_migrations')=='1','migration repeated'
-  checksum=sql('SELECT checksum FROM schema_migrations')
-  sql("UPDATE schema_migrations SET checksum='intentional-test-mismatch'")
+  assert sql('SELECT count(*) FROM schema_migrations')=='7','migration repeated'
+  checksum=sql("SELECT checksum FROM schema_migrations WHERE name='001_checkpoints.sql'")
+  sql("UPDATE schema_migrations SET checksum='intentional-test-mismatch' WHERE name='001_checkpoints.sql'")
   rejected=subprocess.run([str(binary),'migrate'],env={**env,'DATABASE_URL':admin},capture_output=True,text=True,timeout=10)
   assert rejected.returncode!=0 and 'migration checksum changed' in rejected.stderr,'changed migration accepted'
   assert sql("SELECT count(*) FROM information_schema.tables WHERE table_name='checkpoints'")=='1','checksum failure damaged completed migration'
-  sql("UPDATE schema_migrations SET checksum='"+checksum+"'")
+  sql("UPDATE schema_migrations SET checksum='"+checksum+"' WHERE name='001_checkpoints.sql'")
   observed['migration_drift_rejected']=True
-  sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT ON schema_migrations TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON checkpoints TO agent_runtime;')
+  sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT ON schema_migrations TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO agent_runtime;')
   wait_for(lambda:get('http://'+env['HTTP_ADDR']+'/readyz')[0]==200)
   # Experiment-only ledger is deliberately outside product migrations.
   sql("CREATE TABLE recovery_experiment(run_id text PRIMARY KEY,state text NOT NULL,interrupt_id text NOT NULL DEFAULT '',answer text NOT NULL DEFAULT '',tool_calls integer NOT NULL DEFAULT 0); GRANT SELECT,INSERT,UPDATE ON recovery_experiment TO agent_runtime;")
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   assert again['replayed'] and again['tool_calls']==1,'duplicate resume reran tool'
   observed.update(start_pid=a['pid'],resume_pid=b['pid'],result=b['answer'],tool_calls=1,duplicate_resume_tool_calls=again['tool_calls'],checkpoint_bytes=cp_bytes)
   env['TEST_DATABASE_URL']=runtime
-  command(['go','-C',source,'test','-race','./...'],timeout=240)
+  command(['go','-C',source,'test','-race','./internal/checkpoint','./internal/config','./internal/contracts','./internal/auth','./internal/agent','./internal/jobs','./internal/app','./internal/store','./experiments/recovery'],timeout=240)
   observed['tenant_key_integrity_and_config_tests']='passed'
   badenv=env.copy();badenv['APP_DATA_KEY']=''
   bad=subprocess.run([str(binary),'serve'],env=badenv,capture_output=True,text=True,timeout=5)

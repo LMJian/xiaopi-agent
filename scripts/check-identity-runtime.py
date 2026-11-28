@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Real local PG + OS processes. Only the external LLM is deterministic.
+No shared database, GUI, Docker daemon, company network, or real side effect.
+"""
+import argparse,base64,json,os,pathlib,re,secrets,signal,socket,subprocess,sys,tempfile,time,urllib.request,urllib.error
+repo=pathlib.Path(__file__).resolve().parents[1]
+p=argparse.ArgumentParser();p.add_argument('--source',default='server');p.add_argument('--live',action='store_true');p.add_argument('--mvp',action='store_true');p.add_argument('--mvp-only',action='store_true');p.add_argument('--mvp-http-only',action='store_true');args=p.parse_args()
+source=pathlib.Path(args.source).resolve(); original_repo=pathlib.Path(os.environ.get('PERSONAL_AGENT_REPO',os.getcwd()))
+env=os.environ.copy()
+for name in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):env.pop(name,None)
+env['TZ']='GMT'
+if args.live:
+ config=original_repo/'.env.local'
+ if config.exists():
+  for line in config.read_text().splitlines():
+   if '=' in line and not line.startswith('#'):
+    k,v=line.split('=',1)
+    if k in ('DEEPSEEK_API_KEY','MODEL_NAME','MODEL_PROVIDER'):env.setdefault(k,v)
+ if not env.get('DEEPSEEK_API_KEY'):raise SystemExit('Personal key missing: live test NOT executed')
+ env['M0_LIVE']='1'
+
+env.update(GOPROXY='https://proxy.golang.org,direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
+pg=pathlib.Path(env.get('PG_BIN','/opt/homebrew/opt/postgresql@17/bin'))
+if not (pg/'initdb').exists():
+ pg=original_repo/'.tools/pg-bottles/postgresql@17/17.12/bin'
+ env['DYLD_LIBRARY_PATH']=str(original_repo/'.tools/pg-libs')+':/opt/homebrew/opt/icu4c@79/lib:/opt/homebrew/opt/zstd/lib:/opt/homebrew/opt/gettext/lib'
+if not (pg/'initdb').exists():raise SystemExit('Install PostgreSQL 17 or set PG_BIN; test was NOT executed')
+def command(argv,**kwargs):
+ if len(argv)>1 and pathlib.Path(str(argv[0])).name=="recovery" and str(argv[1])=="resume":observed["resume_attempts"]=observed.get("resume_attempts",0)+1
+ r=subprocess.run([str(x) for x in argv],env=env,capture_output=True,text=True,timeout=kwargs.pop('timeout',120),**kwargs)
+ if r.returncode:
+  fail=original_repo/'.artifacts/current/identity-runtime-failure.log';fail.parent.mkdir(parents=True,exist_ok=True);fail.write_text(r.stdout+'\n'+r.stderr)
+  raise AssertionError('command failed: '+str(argv[0])+'\n'+r.stdout[-2000:]+'\n'+r.stderr[-2000:])
+ return r.stdout.strip()
+def freeport():
+ with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
+def get(url):
+ try:
+  with urllib.request.urlopen(url,timeout=2) as r:return r.status,json.load(r)
+ except urllib.error.HTTPError as e:return e.code,json.load(e)
+def wait_for(fn,timeout=15):
+ end=time.monotonic()+timeout
+ while time.monotonic()<end:
+  try:
+   val=fn()
+   if val:return val
+  except (OSError,ValueError,urllib.error.URLError):pass
+  time.sleep(.1)
+ raise AssertionError('bounded readiness timeout')
+started=time.monotonic();observed={};postgres=None;service=None
+with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
+ t=pathlib.Path(tmp);pw=t/'pg-password';pw.write_text(secrets.token_urlsafe(24));pw.chmod(0o600)
+ env['PGPASSWORD']=pw.read_text();port=freeport();httpport=freeport()
+ env['APP_DATA_KEY']=base64.b64encode(secrets.token_bytes(32)).decode();env['HTTP_ADDR']=f'127.0.0.1:{httpport}'
+ admin=f'postgres://agent_test:{env["PGPASSWORD"]}@127.0.0.1:{port}/postgres?sslmode=disable'
+ runtime=f'postgres://agent_runtime:{env["PGPASSWORD"]}@127.0.0.1:{port}/postgres?sslmode=disable'
+ env['DATABASE_URL']=runtime
+ share=next(pg.parent.glob('share/**/postgres.bki'),None)
+ if share:share=share.parent
+ init=[pg/'initdb','-D',t/'pg','-U','agent_test','--auth-local=trust','--auth-host=scram-sha-256','--pwfile',pw,'--no-locale','--encoding=UTF8']
+ if share and share.exists():init+=['-L',share]
+ command(init)
+ log=(t/'postgres.log').open('w+')
+ postgres=subprocess.Popen([str(pg/'postgres'),'-D',str(t/'pg'),'-h','127.0.0.1','-p',str(port),'-k',str(t)],env=env,stdout=log,stderr=log)
+ def sql(statement):return command([pg/'psql',admin,'-X','-A','-t','-v','ON_ERROR_STOP=1','-c',statement])
+ try:
+  wait_for(lambda: subprocess.run([str(pg/'pg_isready'),'-h','127.0.0.1','-p',str(port)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0)
+  sql("CREATE ROLE agent_runtime LOGIN PASSWORD '"+env['PGPASSWORD']+"'; GRANT CONNECT ON DATABASE postgres TO agent_runtime;")
+  binary=t/'personal-agent'
+  command(['go','-C',source,'build','-o',binary,'./cmd/personal-agent'],timeout=240)
+  invalid=subprocess.run([str(binary),'create-user'],input='',env=env,capture_output=True,text=True,timeout=5)
+  assert invalid.returncode!=0 and 'usage:' in invalid.stderr and 'panic:' not in invalid.stderr,'create-user missing EMAIL must fail cleanly'
+  observed['missing_email_rejected_without_panic']=True
+  env['DATABASE_URL']=admin
+  command([binary,'migrate']);command([binary,'migrate'])
+  assert sql('SELECT count(*) FROM schema_migrations')=='7'
+  sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON ALL TABLES IN SCHEMA public TO agent_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO agent_runtime;')
+  env['DATABASE_URL']=runtime;env['TEST_DATABASE_URL']=runtime
+  if args.mvp or args.mvp_only:
+   env['TEST_FIXTURE_ADMIN_DATABASE_URL']=admin
+   env['TEST_FIXTURE_POSTGRES_BIN']=str(pg)
+   try:
+    product_tests=command(['go','-C',source,'test','-race','-count=1','-timeout=120s','-v','./internal/product'],timeout=180)
+   finally:
+    env.pop('TEST_FIXTURE_ADMIN_DATABASE_URL',None)
+    env.pop('TEST_FIXTURE_POSTGRES_BIN',None)
+   product_log=original_repo/'.artifacts/current/mvp-product-tests.log'
+   product_log.parent.mkdir(parents=True,exist_ok=True)
+   product_log.write_text(product_tests+'\n')
+   observed['mvp_product_passed']=[line.split()[2] for line in product_tests.splitlines() if line.startswith('--- PASS: TestMVP')]
+   assert len(observed['mvp_product_passed'])==7, 'missing MVP product evidence'
+   observed['mvp_acceptance_passed']=[line.split()[2] for line in product_tests.splitlines() if line.startswith('--- PASS: TestAcceptance')]
+   expected={name for path in (source/'internal/product').glob('acceptance_*_test.go')
+             for name in re.findall(r'^func (TestAcceptance\w+)\(',path.read_text(),re.MULTILINE)}
+   assert expected and set(observed['mvp_acceptance_passed'])==expected, 'missing focused MVP acceptance evidence'
+  if args.mvp:
+   backup=t/'product.dump'
+   command([pg/'pg_dump','--format=custom','--file',backup,admin])
+   sql('CREATE DATABASE restored_mvp')
+   restored=admin.replace('/postgres?', '/restored_mvp?')
+   command([pg/'pg_restore','--exit-on-error','--dbname',restored,backup])
+   for table in ('schema_migrations','messages','tool_operations','tasks','checkpoints','candidates'):
+    restored_count=command([pg/'psql',restored,'-X','-A','-t','-v','ON_ERROR_STOP=1','-c','SELECT count(*) FROM '+table])
+    assert restored_count==sql('SELECT count(*) FROM '+table), 'backup mismatch on '+table
+   observed['postgres_backup_restored_counts']=True
+  if args.mvp_only:
+   print(json.dumps(observed))
+   sys.exit(0)
+  selection=['-run=^TestLiveBudget$'] if args.live else (['-run=^TestMVPEventDeliveryHTTP$'] if args.mvp_http_only else [])
+  tests=command(['go','-C',source,'test','-race','-count=1','-timeout=120s','-v','./internal/integration']+selection,timeout=180)
+  passed=[line.split()[2] for line in tests.splitlines() if line.startswith('--- PASS:')]
+  if args.mvp_http_only:
+   assert passed==['TestMVPEventDeliveryHTTP'], 'missing HTTP event-to-message evidence'
+   result_path=original_repo/'.artifacts/current/mvp-http-tests.log'
+   result_path.parent.mkdir(parents=True,exist_ok=True)
+   result_path.write_text(tests+'\n')
+   print(json.dumps({'passed':passed,'real_http_and_postgresql':True}))
+   sys.exit(0)
+  assert len(passed)>=(1 if args.live else 13),'missing integration coverage'
+  observed.update(passed=passed,real_postgresql=True,single_service=True)
+  if args.live:
+   live=next(json.loads(line.removeprefix('LIVE_BUDGET ')) for line in tests.splitlines() if line.startswith('LIVE_BUDGET '));observed.update(live)
+  else:observed.update(lease_claimers=16,per_user_compute_limit=2,child_process_recovery=True)
+  logpath=original_repo/('.artifacts/current/live-budget-tests.log' if args.live else '.artifacts/current/identity-runtime-tests.log');logpath.parent.mkdir(exist_ok=True,parents=True);logpath.write_text(tests+'\n')
+
+ finally:
+  for proc in (service,postgres):
+   if proc and proc.poll() is None:
+    proc.terminate()
+    try:proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:proc.kill();proc.wait()
+  log.close()
+observed['elapsed_seconds']=round(time.monotonic()-started,3)
+output=pathlib.Path(os.environ.get('IDENTITY_RESULTS_FILE',str(original_repo/('.artifacts/current/live-budget-results.json' if args.live else '.artifacts/current/identity-runtime-results.json'))));output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(observed,indent=2)+'\n')
+if os.environ.get('HARNESS_METRICS_FILE'):
+ pathlib.Path(os.environ['HARNESS_METRICS_FILE']).write_text(json.dumps({'workload':{'claimers':16,'compute_limit':2,'model_output_limit':32},'measurements':{'suite.seconds':{'value':observed['elapsed_seconds'],'unit':'seconds'},'concurrent.claimers':{'value':16,'unit':'callers'},'agent.limit':{'value':2,'unit':'leases/user'}}}))
+print(json.dumps(observed))

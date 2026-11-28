@@ -522,6 +522,10 @@
         "in_reply_to_message_id": {
           "type": "string",
           "format": "uuid"
+        },
+        "candidate_id": {
+          "type": "string",
+          "format": "uuid"
         }
       },
       "required": [
@@ -713,6 +717,39 @@
         "max_delay_ms": {
           "type": "integer",
           "minimum": 0
+        },
+        "latest_occurrence_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "operation_state": {
+          "$ref": "#/$defs/OperationState"
+        },
+        "publication_state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "committed",
+            "failed",
+            "suppressed"
+          ]
+        },
+        "disputed": {
+          "type": "boolean"
+        },
+        "listener_state": {
+          "type": "string",
+          "enum": [
+            "pending_config",
+            "active",
+            "blocked",
+            "retired",
+            "device_inactive"
+          ]
+        },
+        "instruction": {
+          "type": "string",
+          "maxLength": 8192
         }
       },
       "required": [
@@ -1202,6 +1239,19 @@
             ]
           },
           "maxItems": 100
+        },
+        "time_zone": {
+          "type": "string"
+        },
+        "cooldown_seconds": {
+          "type": "integer",
+          "minimum": 7200
+        },
+        "quiet_start": {
+          "type": "string"
+        },
+        "quiet_end": {
+          "type": "string"
         }
       },
       "required": [
@@ -1501,6 +1551,46 @@
         "expires_at_ms": {
           "type": "integer",
           "minimum": 0
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "calendar.create",
+            "task.create"
+          ]
+        },
+        "origin_device_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "arguments": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "start_at_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "end_at_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "title",
+                "start_at_ms",
+                "end_at_ms"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "$ref": "#/$defs/CreateTask"
+            }
+          ]
         }
       },
       "required": [
@@ -2094,6 +2184,204 @@
       "required": [
         "action",
         "content",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "PasswordLogin": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email"
+        },
+        "password": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "email",
+        "password"
+      ],
+      "additionalProperties": false
+    },
+    "DeviceChallengeRequest": {
+      "type": "object",
+      "properties": {
+        "installation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "public_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "installation_id",
+        "public_key"
+      ],
+      "additionalProperties": false
+    },
+    "DeviceChallengeResponse": {
+      "type": "object",
+      "properties": {
+        "challenge_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "signing_payload": {
+          "type": "string"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "challenge_id",
+        "signing_payload",
+        "expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "DeviceSignatureRequest": {
+      "type": "object",
+      "properties": {
+        "challenge_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "challenge_id",
+        "signature"
+      ],
+      "additionalProperties": false
+    },
+    "DeviceCredential": {
+      "type": "object",
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "registration_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "device_token": {
+          "type": "string"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "device_id",
+        "registration_version",
+        "device_token",
+        "expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "DeviceIdentity": {
+      "type": "object",
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "registration_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "active": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "device_id",
+        "registration_version",
+        "active"
+      ],
+      "additionalProperties": false
+    },
+    "CancelRunRequest": {
+      "type": "object",
+      "properties": {
+        "expected_version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "expected_version"
+      ],
+      "additionalProperties": false
+    },
+    "CancelRunResponse": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "const": "canceled"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "AccountDeletionAccepted": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "erasure_queued"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "M0RunStatus": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "run_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "waiting_approval",
+            "waiting_device",
+            "waiting_result",
+            "retry_wait",
+            "succeeded",
+            "failed",
+            "canceled"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_version",
+        "state",
         "reason"
       ],
       "additionalProperties": false

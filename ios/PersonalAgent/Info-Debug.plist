@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>小皮</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>PersonalAgentAPNSEnvironment</key>
+ <string>$(APS_ENVIRONMENT)</string>
+ <key>CFBundleVersion</key>
+	<string>1</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>在你确认后将约定的日程写入系统日历。</string>
+	<key>NSHealthShareUsageDescription</key>
+	<string>你允许后，读取当天步数以在设备上判断提醒条件。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>你启用地点提醒后，观察进入你指定区域的事件。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>使用当前位置登记你主动设置的提醒地点。</string>
+	<key>UILaunchScreen</key>
+	<dict/>
+</dict>
+</plist>

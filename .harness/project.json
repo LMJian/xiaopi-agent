@@ -6,16 +6,6 @@
   "check_timeout_seconds": 300,
   "review_max_age_seconds": 7200,
   "checks": {
-    "feasibility": {
-      "argv": [
-        "python3",
-        ".harness/runs/m0-foundation/artifacts/proposal-tree/scripts/check-m0.py",
-        "--source",
-        ".harness/runs/m0-foundation/artifacts/proposal-tree/server"
-      ],
-      "proof": "runtime",
-      "tier": "critical"
-    },
     "m0-runtime": {
       "argv": [
         "python3",
@@ -70,38 +60,71 @@
       "proof": "artifact",
       "tier": "regression"
     },
-    "live-model": {
+    "identity-runtime": {
       "argv": [
         "python3",
-        "scripts/check-live.py"
+        "scripts/check-identity-runtime.py"
       ],
       "proof": "runtime",
       "tier": "critical",
       "budget": {
         "workload": {
-          "requests": 1,
-          "max_output_tokens": 32
+          "claimers": 16,
+          "compute_limit": 2,
+          "model_output_limit": 32
         },
         "metrics": {
-          "live.calls": {
-            "area": "io",
-            "unit": "calls/test",
-            "max": 1
+          "suite.seconds": {
+            "area": "performance",
+            "unit": "seconds",
+            "max": 150
           },
-          "live.output_tokens": {
-            "area": "data_size",
-            "unit": "tokens/test",
-            "max": 32
+          "concurrent.claimers": {
+            "area": "loops",
+            "unit": "callers",
+            "max": 16
+          },
+          "agent.limit": {
+            "area": "io",
+            "unit": "leases/user",
+            "max": 2
           }
         },
         "inputs": []
       }
+    },
+    "live-budget": {
+      "argv": [
+        "python3",
+        "scripts/check-identity-runtime.py",
+        "--live"
+      ],
+      "proof": "runtime",
+      "tier": "critical"
+    },
+    "m0-ios": {
+      "argv": [
+        "python3",
+        "scripts/check-m0-ios.py"
+      ],
+      "proof": "runtime",
+      "tier": "critical",
+      "timeout_seconds": 300
+    },
+    "mvp-go": {
+      "argv": [
+        "python3",
+        "scripts/check-identity-runtime.py",
+        "--mvp"
+      ],
+      "proof": "runtime",
+      "tier": "critical"
     }
   },
   "stage_checks": {
     "review": [
-      "m0-runtime",
-      "live-model",
+      "m0-ios",
+      "mvp-go",
       "contracts"
     ],
     "integration": []

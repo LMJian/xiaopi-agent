@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"os"
+	"regexp"
 	"testing"
 )
 
@@ -61,6 +62,22 @@ func TestSharedContracts(t *testing.T) {
 	}
 	if e = json.Unmarshal(raw, &api); e != nil {
 		t.Fatal(e)
+	}
+	paths := api["paths"].(map[string]any)
+	templateParam := regexp.MustCompile(`\{[^}]+\}`)
+	templates := make(map[string]string, len(paths))
+	for path := range paths {
+		template := templateParam.ReplaceAllString(path, "{}")
+		if previous, exists := templates[template]; exists {
+			t.Fatalf("duplicate OpenAPI path template: %s and %s", previous, path)
+		}
+		templates[template] = path
+	}
+	deviceDelete := paths["/v1/devices/{id}"].(map[string]any)["delete"].(map[string]any)
+	responses := deviceDelete["responses"].(map[string]any)
+	revoked, ok := responses["204"].(map[string]any)
+	if !ok || revoked["content"] != nil || responses["202"] != nil || deviceDelete["x-implementation"] != "implemented" {
+		t.Fatal("revoking a single device must document 204 without a response body")
 	}
 	var visit func(any)
 	visit = func(v any) {

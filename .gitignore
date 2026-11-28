@@ -4,6 +4,13 @@
 !.env.example
 .artifacts/
 .tools/
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+*.dump
+*.sql.gz
 .harness/runs/
 .harness/worktrees/
 server/bin/

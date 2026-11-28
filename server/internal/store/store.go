@@ -23,6 +23,9 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	}
 	cfg.MaxConns = 4
 	cfg.MinConns = 0
+	cfg.ConnConfig.RuntimeParams["statement_timeout"] = "5000"
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "2000"
+	cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "10000"
 	cfg.ConnConfig.ConnectTimeout = 2 * time.Second
 	return pgxpool.NewWithConfig(ctx, cfg)
 }
@@ -80,11 +83,11 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 func Ready(ctx context.Context, pool *pgxpool.Pool) error {
-	var n int
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations WHERE name='001_checkpoints.sql'").Scan(&n); err != nil {
+	var n, expected int
+	if err := pool.QueryRow(ctx, "SELECT count(*),count(*) FILTER (WHERE name IN ('001_checkpoints.sql','002_identity_runtime.sql','003_product.sql','004_permissions.sql','005_memory.sql','006_subscriptions.sql','007_delivery.sql')) FROM schema_migrations").Scan(&n, &expected); err != nil {
 		return err
 	}
-	if n != 1 {
+	if n != 7 || expected != 7 {
 		return fmt.Errorf("schema not migrated")
 	}
 	return nil

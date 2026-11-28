@@ -851,3 +851,10 @@ user消息受理时也原子写message_committed事件、关联Run与工作项�
 本轮修复的实质问题包括：内部事务工具与外部unknown恢复混用、Task完成与消息发布混用、失效Worker许可及Task槽释放未闭合、候选复核与主题设置缺少状态归属、快照缺失Run/草稿与历史删除协议、端侧发出标识和Outbox缺少原子边界。相应任务、接口、存储与验收已同步；source证据缺口仍见第13.1节，不继续扩查缺失仓库。
 
 本次只修订Markdown；没有产品代码、迁移、模型调用、部署或真机验收。已回读变更章节及关联时序；1段JSON可解析、4段Go示例通过gofmt语法检查、24个本地链接可定位。32项任务的引用、依赖无环与里程碑顺序检查通过；21项验收映射覆盖全部任务。图的参与者、分支和subgraph配对结构检查通过。三张Mermaid图保留源码；没有可用解析器/渲染器，完整语法及视觉检查未完成。源码阅读与文档检查不能代替SDK恢复、消息到达、系统权限或iOS后台验收。
+
+
+## M0 单服务实施映射（2026-11-28）
+
+具体接口与DDL增量见[contracts/D02.md](../../contracts/D02.md)，实际进度见[docs/m0-progress.md](../m0-progress.md)。单个Hertz进程包含app/auth/jobs/agent/checkpoint内部包；Runtime是联合事务边界，jobs通过Backend接口调度它，不增加队列服务。账号、设备撤销与Run/job/wait/slot清理同事务；模型网络不持数据库锁。任务计算槽与控制循环分开；持久信号与checkpoint共同驱动恢复，LLM不能自带allow。
+
+M0先提供通用aggregate运行槽，Task.active_run_id归G06接入；Main/主动Agent业务Profile与消息投递随后实施。预算费率配置由固定Profile版本绑定，未知usage保留预留；checkpoint按实际Profile/SDK版本拒绝不兼容恢复。当前工具恢复只开放已验证的单未决中断，真实写工具的授权与Operation账本留G07/G08。iOS系统权限、后台订阅与消息展示仍需后续端侧实测。

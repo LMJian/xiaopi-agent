@@ -1,0 +1,42 @@
+package product
+
+import (
+	"testing"
+	"time"
+)
+
+func TestCalendarTimes(t *testing.T) {
+	// Shanghai is already December 1 when the message is received in UTC.
+	receivedAt := time.Date(2026, 11, 30, 17, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		input string
+		start string
+		end   string
+	}{
+		{"安排「明天 23:00」；北京时间 2026-11-29 19:00 开始，19:05 结束，时区 Asia/Shanghai", "2026-11-29T11:00:00Z", "2026-11-29T11:05:00Z"},
+		{"北京时间明天 19:10 到 19:15", "2026-12-02T11:10:00Z", "2026-12-02T11:15:00Z"},
+		{"the day after tomorrow 19:10–19:15 UTC", "2026-12-02T19:10:00Z", "2026-12-02T19:15:00Z"},
+		{"2026-11-29T19:00:00+08:00 to 2026-11-29T19:05:00+08:00", "2026-11-29T11:00:00Z", "2026-11-29T11:05:00Z"},
+		{"from 1795950000000 to 1795950300000", "2026-11-29T11:00:00Z", "2026-11-29T11:05:00Z"},
+		{"2026-02-30 19:00–19:05 UTC", "", ""},
+		{"2026-11-29 19:00–19:05", "", ""},
+		{"明天 19:00 或 19:05 北京时间", "", ""},
+		{"明天 7:00 PM to 7:05 PM 北京时间", "", ""},
+		{"明天晚上 7:00 到 7:05 北京时间", "", ""},
+		{"明天 19:00–19:05 北京时间 UTC", "", ""},
+		{"2027-03-14 02:10–02:15 America/New_York", "", ""},
+		{"2027-11-07 01:10–01:15 America/New_York", "", ""},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			start, end := calendarTimes(tc.input, receivedAt)
+			var gotStart, gotEnd string
+			if start != 0 || end != 0 {
+				gotStart = time.UnixMilli(start).UTC().Format(time.RFC3339)
+				gotEnd = time.UnixMilli(end).UTC().Format(time.RFC3339)
+			}
+			if gotStart != tc.start || gotEnd != tc.end {
+				t.Fatalf("got %s to %s, want %s to %s", gotStart, gotEnd, tc.start, tc.end)
+			}
+		})
+	}
+}

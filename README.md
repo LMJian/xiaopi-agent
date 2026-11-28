@@ -1,40 +1,61 @@
-# Personal Agent
+# 小皮
 
-个人 iOS Personal Agent 聚合仓。后端只有一个 Hertz + Eino Go 业务服务，PostgreSQL保存状态；模块通过Go接口调用。`server/`与`ios/`共享`contracts/`，不依赖公司账号、SDK、代理或消息平台。
+小皮是一款面向 iOS 的个人助理。聚合仓包含 iOS SwiftUI 客户端、一个 Hertz + Eino Go 服务和共享契约。服务内的账号、Agent、队列、权限、规则和消息投递使用 PostgreSQL，不依赖公司基建。
 
-当前首批：D01契约、G01单服务骨架、G03/G04所需的检查点可行性实验。**完整M0尚未完成**：G02正式身份、完整G03队列/租约、完整G04预算/取消恢复、I01/I02仍需推进。不存在业务代理或真机验收已通过的承诺。
+MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批、条件提醒、主动建议和消息补读。当前验收与剩余范围见 [MVP 进度](docs/mvp-progress.md)。
 
-- [D01契约](contracts/D01.md)：状态、消息/设备协议、成功语义、默认值。
-- [共享JSON Schema](contracts/mvp-v1.schema.json)与[OpenAPI清单](contracts/openapi.json)：仅healthz/readyz在M0实现，其他接口标planned。
-- [设计基线](docs/design/harness-v0.3.md)与[MVP基线](docs/design/mvp-plan.md)：开工前快照，当前执行以Harness记录为准。
-- [M0边界与验证](docs/m0-progress.md)。
+- [技术方案](docs/design/harness-v0.3.md)与 [MVP 开发计划](docs/design/mvp-plan.md)
+- [D01](contracts/D01.md)、[D02](contracts/D02.md)、[JSON Schema](contracts/mvp-v1.schema.json)与 [OpenAPI](contracts/openapi.json)
+- [部署与恢复](docs/runbook.md)和 [iOS 构建](ios/README.md)
+
+## 在本地启动
+
+需要 Go 1.26.2 和 PostgreSQL 17。可以复用本机 PostgreSQL，也可以用 Docker Compose 启动数据库。iOS 构建另需 macOS 和 Xcode。
+
+```sh
+umask 077
+cp -n .env.example .env.local
+openssl rand -hex 24
+openssl rand -base64 32
+```
+
+把第一个值填入 `.env.local` 的 `POSTGRES_PASSWORD`，并替换 `DATABASE_URL` 里的 `replace-me`。把第二个值填入 `APP_DATA_KEY`。两项都应保留供重启使用。使用已有 PostgreSQL 时，填写对应的 `DATABASE_URL`，跳过 Compose 两条命令。
+
+```sh
+docker compose --env-file .env.local up -d postgres
+docker compose --env-file .env.local exec -T postgres pg_isready -U personal_agent -d personal_agent
+set -a; . ./.env.local; set +a
+./scripts/go-public -C server build -o bin/personal-agent ./cmd/personal-agent
+server/bin/personal-agent migrate
+printf 'Local account password (at least 12 bytes): '
+IFS= read -r -s xiaopi_local_password
+printf '\n'
+printf '%s\n' "$xiaopi_local_password" | server/bin/personal-agent create-user you@example.invalid
+unset xiaopi_local_password
+server/bin/personal-agent serve
+```
+
+等 `pg_isready` 显示数据库接受连接后再执行迁移。上述命令使用 Bash 或 Zsh。在另一个终端查看服务状态。
+
+```sh
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+`/readyz` 检查数据库和迁移版本。要使用对话和主动建议，另在 `.env.local` 配置 `DEEPSEEK_API_KEY`、模型名、输入价格、输出价格及单 Run 预算，并在重启前重新载入。具体单位和服务端部署账号见 [运行手册](docs/runbook.md)。在 iOS 模拟器的 Debug 包中填入 `http://127.0.0.1:8080`，使用刚创建的账号登录。Release 与真机的运行要求见 [iOS 构建](ios/README.md)。
 
 ## 本地验证
 
-需要Go 1.26.2及PostgreSQL 17工具（不需要运行中的共享DB或Docker）。macOS正常安装可用`brew install postgresql@17`；其他环境设置`PG_BIN`指向包含initdb/postgres/psql/pg_isready的目录。验证脚本会创建随机端口的临时集群和临时数据库角色，退出后关闭并删除，不注册系统服务。
+安装 Python 3 和 PostgreSQL 17 的命令行工具。macOS 可以安装 `postgresql@17`，也可以用 `PG_BIN` 指向包含 `initdb`、`postgres` 和 `psql` 的目录。以下脚本各自启动临时数据库，退出时清理。
 
 ```sh
-./scripts/go-public -C server test ./internal/contracts ./internal/config
 python3 scripts/check-m0.py
-python3 scripts/check-live.py
+python3 scripts/check-identity-runtime.py --mvp
+python3 scripts/check-m0-ios.py
 ```
 
-`go-public`固定公共Go代理并清除继承的HTTP代理和私有模块配置。live检查从环境或被忽略的`.env.local`读取`DEEPSEEK_API_KEY`和`MODEL_NAME=deepseek-flash`，只发送合成M0_OK，一次请求、最多32输出token，不自动重试。它和确定性模型的恢复实验分别报告，不混作完整业务验收。
-
-## 运行唯一业务服务
-
-复制`.env.example`自行填写本机数据库URL，并生成32字节base64 `APP_DATA_KEY`；配置只从进程环境读取，不自动加载任意文件。密钥文件不提交Git。迁移使用拥有DDL权限的数据库账号；serve使用仅有schema_migrations读取和checkpoints DML权限的运行账号。
-
-```sh
-./scripts/go-public -C server build -o bin/personal-agent ./cmd/personal-agent
-DATABASE_URL="$MIGRATION_DATABASE_URL" server/bin/personal-agent migrate
-DATABASE_URL="$RUNTIME_DATABASE_URL" server/bin/personal-agent serve
-```
-
-上述命令还需在环境中提供APP_DATA_KEY，默认监听127.0.0.1:8080。`GET /healthz`只反映进程活着；`GET /readyz`在数据库未迁移或不可用时返回503，正常返回schema_version=1。serve不自动迁移。SIGINT/SIGTERM触发有界优雅关闭。
-
-`compose.yaml`只提供可选PostgreSQL开发容器，不是多个业务服务；本轮没有Docker运行验收。生产HTTPS、备份、身份和后续模块继续按MVP实施。
+`scripts/go-public` 使用公共 Go 依赖源。Go MVP 检查以确定性模型覆盖业务与恢复。真实模型试验可运行 `python3 scripts/check-live.py`，使用本机配置发送一条合成测试消息。
 
 ## Harness
 
-项目配置在`.harness/project.json`，任务ID是`m0-foundation`；本次保留main当前checkout、本地交付，不建worktree，不推送。Harness运行证据位于本机`.harness/runs/`（不进Git），概要留在`docs/m0-progress.md`。调用已安装的harness-devflow `scripts/harness.py --repo <本仓路径> --task m0-foundation status`可查看当前状态；插件只用于开发，不是产品运行依赖。
+本地开发可使用 harness-devflow 插件。已公开的启动与测试命令可独立执行，验收摘要见 [MVP 进度](docs/mvp-progress.md)。

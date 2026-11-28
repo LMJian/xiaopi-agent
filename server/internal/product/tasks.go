@@ -1,0 +1,356 @@
+package product
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"personal-agent/server/internal/agent"
+	"personal-agent/server/internal/fault"
+)
+
+type Task struct {
+	ID          string  `json:"task_id"`
+	Kind        string  `json:"kind"`
+	Goal        string  `json:"goal_kind"`
+	Version     int64   `json:"task_version"`
+	Intent      string  `json:"intent_state"`
+	Lifecycle   string  `json:"lifecycle_state"`
+	Device      *string `json:"origin_device_id,omitempty"`
+	ExpiresAt   int64   `json:"expires_at_ms"`
+	MaxDelay    int64   `json:"max_delay_ms"`
+	Occurrence  *string `json:"latest_occurrence_id,omitempty"`
+	Operation   *string `json:"operation_state,omitempty"`
+	Publication *string `json:"publication_state,omitempty"`
+	Disputed    bool    `json:"disputed,omitempty"`
+	Listener    *string `json:"listener_state,omitempty"`
+	Instruction string  `json:"instruction,omitempty"`
+}
+
+const taskColumns = `id::text,kind,goal_kind,version,intent_state,CASE WHEN lifecycle_state='open' AND expires_at<=now() THEN 'expired' ELSE lifecycle_state END,
+origin_device_id::text,(extract(epoch FROM expires_at)*1000)::bigint,max_delay_ms`
+
+const taskReadColumns = taskColumns + `,
+ (SELECT o.id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC LIMIT 1),
+ (SELECT o.state FROM tool_operations o WHERE o.id=tasks.creation_operation_id AND o.action='calendar.create'),
+ (SELECT COALESCE(p.state,CASE WHEN t.state='failed' THEN 'failed' ELSE 'pending' END)
+    FROM task_occurrences o LEFT JOIN prepared_outputs p ON p.run_id=o.run_id LEFT JOIN runs t ON t.id=o.run_id
+    WHERE o.task_id=tasks.id ORDER BY o.created_at DESC LIMIT 1),
+ EXISTS(SELECT 1 FROM tool_operations o WHERE o.id=tasks.creation_operation_id AND o.disputed),
+ (SELECT CASE WHEN d.active THEN sub.state ELSE 'device_inactive' END FROM subscriptions sub
+   JOIN devices d ON d.id=tasks.origin_device_id WHERE sub.task_id=tasks.id),tasks.instruction`
+
+func (s *Service) scanTaskDetails(row pgx.Row, owner string) (Task, error) {
+	var t Task
+	var encrypted []byte
+	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay,
+		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted)
+	if err != nil {
+		return t, notFound(err)
+	}
+	if encrypted != nil {
+		content, err := s.open(owner, t.ID, "instruction", encrypted)
+		if err != nil {
+			return t, err
+		}
+		t.Instruction = string(content)
+	}
+	return t, nil
+}
+
+func scanTask(row pgx.Row) (Task, error) {
+	var t Task
+	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay)
+	return t, notFound(err)
+}
+func (s *Service) Tasks(ctx context.Context, p Session, cursor string) (Object, error) {
+	if cursor != "" && !isID(cursor) {
+		return nil, fault.Invalid
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1
+      AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT created_at,id FROM tasks WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
+      ORDER BY tasks.created_at DESC,tasks.id DESC LIMIT $3`, p.UserID, cursor, pageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Task, 0, pageSize)
+	for rows.Next() {
+		t, e := s.scanTaskDetails(rows, p.UserID)
+		if e != nil {
+			return nil, e
+		}
+		items = append(items, t)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) > pageSize {
+		return Object{"items": items[:pageSize], "next_cursor": items[pageSize-1].ID}, nil
+	}
+	return Object{"items": items}, nil
+}
+func (s *Service) Task(ctx context.Context, p Session, task string) (Task, error) {
+	if !isID(task) {
+		return Task{}, fault.NotFound
+	}
+	return s.scanTaskDetails(s.pool.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
+}
+
+type UpdateTask struct {
+	Version int64           `json:"expected_version"`
+	Command string          `json:"command"`
+	Key     string          `json:"idempotency_key"`
+	Changes json.RawMessage `json:"changes,omitempty"`
+}
+
+func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in UpdateTask) (Object, error) {
+	if !isID(task) || !isID(in.Key) || in.Version < 1 {
+		return nil, fault.Invalid
+	}
+	states := map[string]string{"pause": "paused", "resume": "active", "cancel": "canceled", "update": ""}
+	next, ok := states[in.Command]
+	if !ok || (in.Command != "update" && len(in.Changes) > 0) {
+		return nil, fault.Invalid
+	}
+	return withTx(ctx, s.pool, func(tx pgx.Tx) (Object, error) {
+		if _, err := s.auth.CheckUserTx(ctx, tx, p); err != nil {
+			return nil, err
+		}
+		scope := "task-intent:" + task
+		if v, ok, err := commandReplay(ctx, tx, p.UserID, scope, in.Key, in); err != nil || ok {
+			return v, err
+		}
+		t, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id=$1 AND user_id=$2 FOR UPDATE`, task, p.UserID))
+		if err != nil {
+			return nil, err
+		}
+		if t.Version != in.Version || t.Intent == "canceled" || t.Lifecycle != "open" || t.Kind == "proactive_topic" {
+			return nil, fault.Conflict
+		}
+		if in.Command != "update" && t.Intent == next {
+			encoded, _ := json.Marshal(t)
+			var out Object
+			if err = json.Unmarshal(encoded, &out); err != nil {
+				return nil, err
+			}
+			return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
+		}
+		if in.Command == "update" {
+			next = t.Intent
+			if err = s.editEventTask(ctx, tx, p.UserID, t, in.Changes); err != nil {
+				return nil, err
+			}
+		}
+		if t.Intent != next || in.Command == "update" {
+			if err = stopTaskWork(ctx, tx, p.UserID, task); err != nil {
+				return nil, err
+			}
+		}
+		t, err = scanTask(tx.QueryRow(ctx, `UPDATE tasks SET intent_state=$3,active_run_id=NULL,version=version+1 WHERE id=$1 AND user_id=$2 RETURNING `+taskColumns, task, p.UserID, next))
+		if err != nil {
+			return nil, err
+		}
+		if t.Device != nil && t.Kind == "event" {
+			if err = s.taskSubscription(ctx, tx, p.UserID, task, *t.Device, next); err != nil {
+				return nil, err
+			}
+		}
+		b, _ := json.Marshal(t)
+		var out Object
+		if err = json.Unmarshal(b, &out); err != nil {
+			return nil, err
+		}
+		return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
+	})
+}
+
+func (s *Service) editEventTask(ctx context.Context, tx pgx.Tx, owner string, t Task, raw []byte) error {
+	if t.Kind != "event" {
+		return fault.Conflict
+	}
+	var edits struct {
+		Instruction *string `json:"instruction"`
+		Expiry      *int64  `json:"expires_at_ms"`
+		Delay       *int64  `json:"max_delay_ms"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&edits); err != nil || (edits.Instruction == nil && edits.Expiry == nil && edits.Delay == nil) {
+		return fault.Invalid
+	}
+	var instruction []byte
+	if edits.Instruction != nil {
+		value := strings.TrimSpace(*edits.Instruction)
+		if value == "" || len(value) > 8192 {
+			return fault.Invalid
+		}
+		var err error
+		instruction, err = s.seal(owner, t.ID, "instruction", []byte(value))
+		if err != nil {
+			return err
+		}
+	}
+	expires := t.ExpiresAt
+	if edits.Expiry != nil {
+		expires = *edits.Expiry
+		if expires <= time.Now().UnixMilli() || expires > t.ExpiresAt {
+			return fault.Conflict
+		}
+	}
+	delay := t.MaxDelay
+	if edits.Delay != nil {
+		delay = *edits.Delay
+		if delay <= 0 || delay > t.MaxDelay {
+			return fault.Conflict
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE tasks SET instruction=COALESCE($3,instruction),expires_at=$4,max_delay_ms=$5 WHERE user_id=$1 AND id=$2`,
+		owner, t.ID, instruction, time.UnixMilli(expires), delay)
+	return err
+}
+
+func (s *Service) taskSubscription(ctx context.Context, tx pgx.Tx, owner, task, device, intent string) error {
+	var revision int64
+	var watch string
+	if err := tx.QueryRow(ctx, `UPDATE devices SET listener_revision=listener_revision+1 WHERE id=$1 AND user_id=$2 AND (active OR $3<>'active')
+    RETURNING listener_revision`, device, owner, intent).Scan(&revision); err != nil {
+		return notFound(err)
+	}
+	next := "blocked"
+	switch intent {
+	case "active":
+		next = "pending_config"
+	case "canceled":
+		next = "retired"
+	}
+	err := tx.QueryRow(ctx, `UPDATE subscriptions SET generation=generation+1,state=$3,active_from_revision=$4
+    WHERE task_id=$1 AND user_id=$2 AND state<>'retired' RETURNING watch_id::text`, task, owner, next, revision).Scan(&watch)
+	if err != nil {
+		return notFound(err)
+	}
+	if intent == "canceled" {
+		if _, err = tx.Exec(ctx, `UPDATE watches SET active=false,state='stopped' WHERE id=$1
+          AND NOT EXISTS(SELECT 1 FROM subscriptions WHERE watch_id=$1 AND state<>'retired')`, watch); err != nil {
+			return err
+		}
+	}
+	if intent == "active" {
+		if _, err = tx.Exec(ctx, `UPDATE watches SET active=true,state='blocked',evaluation_revision=$2 WHERE id=$1`, watch, revision); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE subscriptions s SET state='pending_config' FROM tasks t WHERE t.id=s.task_id AND s.watch_id=$1
+     AND s.state='active' AND t.intent_state='active'`, watch); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `UPDATE event_dispatches SET state='skipped' WHERE subscription_id=(SELECT id FROM subscriptions WHERE task_id=$1)
+       AND state='pending'`, task); err != nil {
+		return err
+	}
+	_, err = s.writeConfig(ctx, tx, owner, device, revision)
+	return err
+}
+
+type RetryTask struct {
+	Version int64  `json:"expected_version"`
+	Mode    string `json:"mode"`
+	Key     string `json:"idempotency_key"`
+}
+
+func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence string, in RetryTask) (Object, error) {
+	if !isID(task) || !isID(occurrence) || !isID(in.Key) || in.Version < 1 || (in.Mode != "publish" && in.Mode != "compute") {
+		return nil, fault.Invalid
+	}
+	return withTx(ctx, s.pool, func(tx pgx.Tx) (Object, error) {
+		epoch, err := s.auth.CheckUserTx(ctx, tx, p)
+		if err != nil {
+			return nil, err
+		}
+		scope := "retry:" + occurrence
+		if out, ok, err := commandReplay(ctx, tx, p.UserID, scope, in.Key, in); ok || err != nil {
+			return out, err
+		}
+		var version int64
+		var run, taskKind, goal, occState, intent, conv string
+		var device, active *string
+		var deadline, expires time.Time
+		err = tx.QueryRow(ctx, `SELECT t.version,o.run_id::text,t.kind,t.goal_kind,o.state,t.intent_state,t.conversation_id::text,
+   t.origin_device_id::text,t.active_run_id::text,o.deadline,t.expires_at FROM task_occurrences o JOIN tasks t ON t.id=o.task_id
+   WHERE o.user_id=$1 AND o.task_id=$2 AND o.id=$3 FOR UPDATE OF t,o`, p.UserID, task, occurrence).
+			Scan(&version, &run, &taskKind, &goal, &occState, &intent, &conv, &device, &active, &deadline, &expires)
+		if err != nil {
+			return nil, notFound(err)
+		}
+		if version != in.Version || intent != "active" || taskKind == "proactive_topic" {
+			return nil, fault.Conflict
+		}
+		if in.Mode == "publish" {
+			// Retain the original execution identity and guard against replay of an unresolved external write.
+			var until time.Time
+			err = tx.QueryRow(ctx, `UPDATE prepared_outputs p SET state='pending' FROM conversation_runs cr,conversations c
+     WHERE p.run_id=$1 AND p.user_id=$2 AND p.state='failed' AND p.body IS NOT NULL AND p.deadline>now()
+     AND cr.run_id=p.run_id AND c.id=cr.conversation_id
+     AND NOT EXISTS(SELECT 1 FROM tool_operations o WHERE o.run_id=p.run_id AND(o.state='unknown' OR o.disputed))
+     AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.source_run_id=p.run_id AND m.role='assistant')
+     RETURNING p.deadline`, run, p.UserID).Scan(&until)
+			if errors.Is(err, pgx.ErrNoRows) && goal == "action" && occState == "succeeded" {
+				var verified bool
+				err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tool_operations o JOIN conversation_runs cr ON cr.run_id=o.run_id
+                  JOIN messages m ON m.id=cr.input_message_id WHERE o.run_id=$1 AND o.user_id=$2 AND o.state='succeeded'
+                  AND NOT o.disputed AND m.body IS NOT NULL AND NOT EXISTS(SELECT 1 FROM prepared_outputs WHERE run_id=$1))`, run, p.UserID).Scan(&verified)
+				if err != nil {
+					return nil, err
+				}
+				if !verified {
+					return nil, fault.Conflict
+				}
+				until = time.Now().Add(time.Hour)
+				cipher, err := s.seal(p.UserID, conv, "prepared:"+run, []byte("已确认日历日程创建成功。"))
+				if err != nil {
+					return nil, err
+				}
+				if _, err = tx.Exec(ctx, `INSERT INTO prepared_outputs(run_id,user_id,body,state,deadline) VALUES($1,$2,$3,'pending',$4)`,
+					run, p.UserID, cipher, until); err != nil {
+					return nil, err
+				}
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, fault.Conflict
+			}
+			if err != nil {
+				return nil, err
+			}
+			if err = job(ctx, tx, p.UserID, "publish", "publish-retry:"+run+":"+in.Key, Object{"run_id": run, "retry": true}, until); err != nil {
+				return nil, err
+			}
+		} else {
+			if taskKind != "event" || goal != "notify" || occState != "failed" || device == nil || active != nil || !deadline.After(time.Now()) || !expires.After(time.Now()) {
+				return nil, fault.Conflict
+			}
+			run, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, agent.Spec{Aggregate: "task:" + task, Profile: eventProfile, OriginDevice: *device,
+				Deadline: deadline, MaxSteps: 1, MaxCost: 1})
+			if err != nil {
+				return nil, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE task_occurrences SET state='running',run_id=$2 WHERE id=$1`, occurrence, run); err != nil {
+				return nil, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET active_run_id=$2 WHERE id=$1`, task, run); err != nil {
+				return nil, err
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,context_version,occurrence_id,task_version,memory_epoch)
+     SELECT $1,c.user_id,c.id,c.context_version,$4,$5,u.memory_epoch FROM conversations c JOIN user_control u ON u.user_id=c.user_id
+     WHERE c.id=$2 AND c.user_id=$3`, run, conv, p.UserID, occurrence, version)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out := Object{"id": occurrence, "version": version}
+		return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
+	})
+}

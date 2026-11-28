@@ -231,7 +231,7 @@
     "/v1/conversations": {
       "post": {
         "operationId": "post_v1_conversations",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -352,7 +352,7 @@
       },
       "get": {
         "operationId": "get_v1_conversations",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -474,7 +474,7 @@
     "/v1/conversations/{id}/messages": {
       "post": {
         "operationId": "post_v1_conversations_id_messages",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -607,7 +607,7 @@
     "/v1/conversations/{id}": {
       "get": {
         "operationId": "get_v1_conversations_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -730,7 +730,7 @@
     "/v1/conversations/{id}/events": {
       "get": {
         "operationId": "get_v1_conversations_id_events",
-        "x-implementation": "planned",
+        "x-implementation": "partial",
         "security": [
           {
             "bearerAuth": []
@@ -863,7 +863,7 @@
     "/v1/conversations/{id}/messages/{message_id}": {
       "get": {
         "operationId": "get_v1_conversations_id_messages_message_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -994,7 +994,7 @@
     "/v1/conversations/{id}/history": {
       "delete": {
         "operationId": "delete_v1_conversations_id_history",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -1126,46 +1126,21 @@
     },
     "/v1/runs/{run_id}": {
       "get": {
-        "operationId": "get_v1_runs_run_id",
-        "x-implementation": "planned",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
+        "operationId": "get__v1_runs_run_id",
+        "x-implementation": "implemented",
         "responses": {
           "200": {
-            "description": "See D01 normative success semantics",
+            "description": "D02 durable identity/runtime outcome",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/RunStatus"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Stable error; see D01",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                  "$ref": "./mvp-v1.schema.json#/$defs/M0RunStatus"
                 }
               }
             }
           },
           "401": {
-            "description": "Stable error; see D01",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1175,7 +1150,7 @@
             }
           },
           "404": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1185,17 +1160,7 @@
             }
           },
           "409": {
-            "description": "Stable error; see D01",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "410": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1205,7 +1170,7 @@
             }
           },
           "413": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1215,7 +1180,7 @@
             }
           },
           "422": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1225,7 +1190,17 @@
             }
           },
           "429": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1235,13 +1210,19 @@
             }
           }
         },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "parameters": [
           {
             "name": "run_id",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
             }
           }
         ]
@@ -1250,7 +1231,7 @@
     "/v1/tasks": {
       "get": {
         "operationId": "get_v1_tasks",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -1370,7 +1351,7 @@
       },
       "post": {
         "operationId": "post_v1_tasks",
-        "x-implementation": "planned",
+        "x-implementation": "partial",
         "security": [
           {
             "bearerAuth": []
@@ -1493,7 +1474,7 @@
     "/v1/tasks/{id}": {
       "get": {
         "operationId": "get_v1_tasks_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -1614,7 +1595,7 @@
       },
       "patch": {
         "operationId": "patch_v1_tasks_id",
-        "x-implementation": "planned",
+        "x-implementation": "partial",
         "security": [
           {
             "bearerAuth": []
@@ -1747,7 +1728,7 @@
     "/v1/tasks/{id}/occurrences/{occurrence_id}/retry": {
       "post": {
         "operationId": "post_v1_tasks_id_occurrences_occurrence_id_retry",
-        "x-implementation": "planned",
+        "x-implementation": "partial",
         "security": [
           {
             "bearerAuth": []
@@ -1888,7 +1869,7 @@
     "/v1/operations/{id}": {
       "get": {
         "operationId": "get_v1_operations_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -2011,7 +1992,7 @@
     "/v1/operations/{id}/resolution": {
       "post": {
         "operationId": "post_v1_operations_id_resolution",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -2144,7 +2125,7 @@
     "/v1/proactive-topics": {
       "get": {
         "operationId": "get_v1_proactive_topics",
-        "x-implementation": "planned",
+        "x-implementation": "partial",
         "security": [
           {
             "bearerAuth": []
@@ -2257,7 +2238,7 @@
     "/v1/proactive-topics/{topic_key}": {
       "patch": {
         "operationId": "patch_v1_proactive_topics_topic_key",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -2390,7 +2371,7 @@
     "/v1/proactive-topics/{topic_key}/feedback": {
       "post": {
         "operationId": "post_v1_proactive_topics_topic_key_feedback",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -2522,46 +2503,21 @@
     },
     "/v1/devices": {
       "post": {
-        "operationId": "post_v1_devices",
-        "x-implementation": "planned",
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
+        "operationId": "post__v1_devices",
+        "x-implementation": "implemented",
         "responses": {
           "201": {
-            "description": "See D01 normative success semantics",
+            "description": "D02 durable identity/runtime outcome",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Device"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Stable error; see D01",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                  "$ref": "./mvp-v1.schema.json#/$defs/DeviceCredential"
                 }
               }
             }
           },
           "401": {
-            "description": "Stable error; see D01",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2571,7 +2527,7 @@
             }
           },
           "404": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2581,17 +2537,7 @@
             }
           },
           "409": {
-            "description": "Stable error; see D01",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "410": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2601,7 +2547,7 @@
             }
           },
           "413": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2611,7 +2557,7 @@
             }
           },
           "422": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2621,7 +2567,17 @@
             }
           },
           "429": {
-            "description": "Stable error; see D01",
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2631,12 +2587,17 @@
             }
           }
         },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "./mvp-v1.schema.json#/$defs/RegisterDevice"
+                "$ref": "./mvp-v1.schema.json#/$defs/DeviceSignatureRequest"
               }
             }
           }
@@ -2646,22 +2607,15 @@
     "/v1/devices/{id}": {
       "delete": {
         "operationId": "delete_v1_devices_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
           }
         ],
         "responses": {
-          "202": {
-            "description": "See D01 normative success semantics",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/CommandAck"
-                }
-              }
-            }
+          "204": {
+            "description": "The device and its credentials have been revoked. No response body."
           },
           "503": {
             "description": "Stable error; see D01",
@@ -2760,7 +2714,110 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      },
+      "get": {
+        "operationId": "get__v1_devices_device_id",
+        "x-implementation": "implemented",
+        "responses": {
+          "200": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/DeviceIdentity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
             }
           }
         ]
@@ -2769,7 +2826,7 @@
     "/v1/devices/{id}/listeners": {
       "get": {
         "operationId": "get_v1_devices_id_listeners",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -2901,7 +2958,7 @@
     "/v1/devices/{id}/listeners/receipts": {
       "post": {
         "operationId": "post_v1_devices_id_listeners_receipts",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3034,7 +3091,7 @@
     "/v1/devices/{id}/events": {
       "post": {
         "operationId": "post_v1_devices_id_events",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3167,7 +3224,7 @@
     "/v1/devices/{id}/message-receipts": {
       "post": {
         "operationId": "post_v1_devices_id_message_receipts",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3300,7 +3357,7 @@
     "/v1/devices/{id}/notification-token": {
       "patch": {
         "operationId": "patch_v1_devices_id_notification_token",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3433,7 +3490,7 @@
     "/v1/devices/{id}/commands": {
       "get": {
         "operationId": "get_v1_devices_id_commands",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3563,7 +3620,7 @@
     "/v1/devices/{id}/commands/{command_id}/start": {
       "post": {
         "operationId": "post_v1_devices_id_commands_command_id_start",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3704,7 +3761,7 @@
     "/v1/devices/{id}/commands/{command_id}/result": {
       "post": {
         "operationId": "post_v1_devices_id_commands_command_id_result",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3845,7 +3902,7 @@
     "/v1/approvals": {
       "get": {
         "operationId": "get_v1_approvals",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -3967,7 +4024,7 @@
     "/v1/approvals/{id}/decision": {
       "post": {
         "operationId": "post_v1_approvals_id_decision",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -4100,7 +4157,7 @@
     "/v1/memories": {
       "get": {
         "operationId": "get_v1_memories",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -4222,7 +4279,7 @@
     "/v1/memories/{id}": {
       "patch": {
         "operationId": "patch_v1_memories_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -4353,7 +4410,7 @@
       },
       "delete": {
         "operationId": "delete_v1_memories_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -4470,13 +4527,23 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/VersionedCommand"
+              }
+            }
+          }
+        }
       }
     },
     "/v1/grants": {
       "get": {
         "operationId": "get_v1_grants",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -4598,7 +4665,7 @@
     "/v1/grants/{id}": {
       "delete": {
         "operationId": "delete_v1_grants_id",
-        "x-implementation": "planned",
+        "x-implementation": "implemented",
         "security": [
           {
             "bearerAuth": []
@@ -4715,32 +4782,112 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/VersionedCommand"
+              }
+            }
+          }
+        }
       }
     },
     "/v1/auth/sessions": {
       "post": {
-        "operationId": "create_session",
-        "x-implementation": "planned-G02",
+        "operationId": "post__v1_auth_sessions",
+        "x-implementation": "implemented",
+        "responses": {
+          "201": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Session"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
         "security": [],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "./mvp-v1.schema.json#/$defs/Login"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Opaque session; server stores only token digest",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Session"
-                }
+                "$ref": "./mvp-v1.schema.json#/$defs/PasswordLogin"
               }
             }
           }
@@ -4749,34 +4896,608 @@
     },
     "/v1/auth/sessions/current": {
       "delete": {
-        "operationId": "logout",
-        "x-implementation": "planned-G02",
+        "operationId": "delete__v1_auth_sessions_current",
+        "x-implementation": "implemented",
+        "responses": {
+          "204": {
+            "description": "D02 durable identity/runtime outcome"
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
         "security": [
           {
             "bearerAuth": []
           }
-        ],
-        "responses": {
-          "204": {
-            "description": "Session revoked"
-          }
-        }
+        ]
       }
     },
     "/v1/account": {
       "delete": {
-        "operationId": "delete_account",
-        "x-implementation": "planned-G02-G18",
+        "operationId": "delete__v1_account",
+        "x-implementation": "implemented",
+        "responses": {
+          "202": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/AccountDeletionAccepted"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/devices/challenges": {
+      "post": {
+        "operationId": "post__v1_devices_challenges",
+        "x-implementation": "implemented",
+        "responses": {
+          "201": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/DeviceChallengeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
         "security": [
           {
             "bearerAuth": []
           }
         ],
-        "responses": {
-          "202": {
-            "description": "Execution revoked and asynchronous erasure accepted"
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/DeviceChallengeRequest"
+              }
+            }
           }
         }
+      }
+    },
+    "/v1/devices/{device_id}/token-challenges": {
+      "post": {
+        "operationId": "post__v1_devices_device_id_token-challenges",
+        "x-implementation": "implemented",
+        "responses": {
+          "201": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/DeviceChallengeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/devices/{device_id}/tokens": {
+      "post": {
+        "operationId": "post__v1_devices_device_id_tokens",
+        "x-implementation": "implemented",
+        "responses": {
+          "201": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/DeviceCredential"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/DeviceSignatureRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/runs/{run_id}/cancel": {
+      "post": {
+        "operationId": "post__v1_runs_run_id_cancel",
+        "x-implementation": "implemented",
+        "responses": {
+          "200": {
+            "description": "D02 durable identity/runtime outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/CancelRunResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/CancelRunRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
       }
     }
   },

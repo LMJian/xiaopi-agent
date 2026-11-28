@@ -1,0 +1,423 @@
+package product
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"personal-agent/server/internal/agent"
+	"personal-agent/server/internal/fault"
+)
+
+const pageSize = 32
+const mainProfile = "main-v1"
+
+type Conversation struct {
+	ID      string `json:"conversation_id"`
+	Seq     int64  `json:"last_event_seq"`
+	Context int64  `json:"context_version"`
+}
+type Message struct {
+	SchemaVersion int       `json:"schema_version"`
+	ID            string    `json:"message_id"`
+	Version       int64     `json:"message_version"`
+	Conversation  string    `json:"conversation_id"`
+	Role          string    `json:"role"`
+	Seq           int64     `json:"seq"`
+	ClientID      *string   `json:"client_message_id,omitempty"`
+	SourceRun     *string   `json:"source_run_id,omitempty"`
+	ReplyTo       *string   `json:"in_reply_to_message_id,omitempty"`
+	Candidate     *string   `json:"candidate_id,omitempty"`
+	Blocks        []Object  `json:"blocks"`
+	Text          string    `json:"fallback_text"`
+	Created       time.Time `json:"created_at"`
+}
+type Accepted struct {
+	UserMessageID   string `json:"user_message_id"`
+	RunID           string `json:"run_id"`
+	ClientMessageID string `json:"client_message_id"`
+}
+type PostMessage struct {
+	ClientID   string `json:"client_message_id"`
+	Content    string `json:"content"`
+	TargetTask string `json:"target_task_id,omitempty"`
+}
+type Event struct {
+	Seq     int64  `json:"seq"`
+	Kind    string `json:"type"`
+	Payload Object `json:"payload"`
+}
+
+func (s *Service) CreateConversation(ctx context.Context, p Session, conversation string) (Conversation, error) {
+	if !isID(conversation) {
+		return Conversation{}, fault.Invalid
+	}
+	return withTx(ctx, s.pool, func(tx pgx.Tx) (Conversation, error) {
+		if _, err := s.auth.CheckUserTx(ctx, tx, p); err != nil {
+			return Conversation{}, err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO conversations(id,user_id) VALUES($1,$2) ON CONFLICT(id) DO NOTHING`, conversation, p.UserID)
+		if err != nil {
+			return Conversation{}, err
+		}
+		var c Conversation
+		err = tx.QueryRow(ctx, `SELECT id::text,event_seq,context_version FROM conversations WHERE id=$1 AND user_id=$2`, conversation, p.UserID).Scan(&c.ID, &c.Seq, &c.Context)
+		return c, notFound(err)
+	})
+}
+
+func (s *Service) Conversations(ctx context.Context, p Session, cursor string) (Object, error) {
+	if cursor != "" && !isID(cursor) {
+		return nil, fault.Invalid
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id::text,event_seq,context_version FROM conversations WHERE user_id=$1
+        AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT created_at,id FROM conversations WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
+        ORDER BY created_at DESC,id DESC LIMIT $3`, p.UserID, cursor, pageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Conversation, 0, pageSize)
+	for rows.Next() {
+		var item Conversation
+		if err = rows.Scan(&item.ID, &item.Seq, &item.Context); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) > pageSize {
+		return Object{"items": items[:pageSize], "next_cursor": items[pageSize-1].ID}, nil
+	}
+	return Object{"items": items}, nil
+}
+
+func (s *Service) Post(ctx context.Context, p Session, conversation string, in PostMessage) (Accepted, error) {
+	content := strings.TrimSpace(in.Content)
+	if !isID(conversation) || !isID(in.ClientID) || len(content) == 0 || utf8.RuneCountInString(content) > 8192 ||
+		(in.TargetTask != "" && !isID(in.TargetTask)) {
+		return Accepted{}, fault.Invalid
+	}
+	return withTx(ctx, s.pool, func(tx pgx.Tx) (Accepted, error) {
+		epoch, err := s.auth.CheckUserTx(ctx, tx, p)
+		if err != nil {
+			return Accepted{}, err
+		}
+		var contextVersion int64
+		err = tx.QueryRow(ctx, `SELECT context_version FROM conversations WHERE user_id=$1 AND id=$2 FOR UPDATE`, p.UserID, conversation).Scan(&contextVersion)
+		if err != nil {
+			return Accepted{}, notFound(err)
+		}
+		out := Accepted{ClientMessageID: in.ClientID}
+		var existing []byte
+		hash := digest(in)
+		err = tx.QueryRow(ctx, `SELECT id::text,source_run_id::text,content_digest FROM messages WHERE user_id=$1 AND conversation_id=$2 AND client_message_id=$3`, p.UserID, conversation, in.ClientID).Scan(&out.UserMessageID, &out.RunID, &existing)
+		if err == nil {
+			if !bytes.Equal(existing, hash) {
+				return Accepted{}, fault.Conflict
+			}
+			return out, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return Accepted{}, err
+		}
+		if in.TargetTask != "" {
+			var exists bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND user_id=$2 AND conversation_id=$3)`, in.TargetTask, p.UserID, conversation).Scan(&exists)
+			if err != nil {
+				return Accepted{}, err
+			}
+			if !exists {
+				return Accepted{}, fault.NotFound
+			}
+		}
+		if s.model == nil {
+			return Accepted{}, ErrModelUnavailable
+		}
+		out.UserMessageID = id()
+		cipher, err := s.seal(p.UserID, conversation, "message:"+out.UserMessageID, []byte(content))
+		if err != nil {
+			return Accepted{}, err
+		}
+		out.RunID, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, agent.Spec{
+			Aggregate: "chat:" + out.UserMessageID, Profile: mainProfile, MaxSteps: 8, MaxCost: s.model.maxCost, Deadline: time.Now().Add(5 * time.Minute),
+		})
+		if err != nil {
+			return Accepted{}, err
+		}
+		seq, err := addEvent(ctx, tx, p.UserID, conversation, "message_committed", Object{"message_id": out.UserMessageID, "message_version": 1})
+		if err != nil {
+			return Accepted{}, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO messages(id,user_id,conversation_id,client_message_id,role,source_run_id,seq,body,content_digest)
+            VALUES($1,$2,$3,$4,'user',$5,$6,$7,$8)`, out.UserMessageID, p.UserID, conversation, in.ClientID, out.RunID, seq, cipher, hash)
+		if err != nil {
+			return Accepted{}, err
+		}
+		_, err = tx.Exec(ctx, `UPDATE conversations SET context_version=context_version+1 WHERE id=$1`, conversation)
+		if err != nil {
+			return Accepted{}, err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch)
+            VALUES($1,$2,$3,$4,$5,(SELECT memory_epoch FROM user_control WHERE user_id=$2))`, out.RunID, p.UserID, conversation, out.UserMessageID, contextVersion+1)
+		if err != nil {
+			return Accepted{}, err
+		}
+		_, err = addEvent(ctx, tx, p.UserID, conversation, "run_state_changed", Object{"run_id": out.RunID, "run_version": 1, "state": "queued", "publication_state": "pending"})
+		return out, err
+	})
+}
+
+const messageColumns = `id::text,version,conversation_id::text,role,seq,client_message_id::text,source_run_id::text,reply_to::text,created_at,body,(SELECT c.id::text FROM candidates c WHERE c.message_id=messages.id AND c.state='published')`
+
+func (s *Service) readMessage(row pgx.Row, owner string) (Message, error) {
+	var m Message
+	var encrypted []byte
+	err := row.Scan(&m.ID, &m.Version, &m.Conversation, &m.Role, &m.Seq, &m.ClientID, &m.SourceRun, &m.ReplyTo, &m.Created, &encrypted, &m.Candidate)
+	if err != nil {
+		return m, notFound(err)
+	}
+	if encrypted == nil {
+		return m, fault.NotFound
+	}
+	data, err := s.open(owner, m.Conversation, "message:"+m.ID, encrypted)
+	if err != nil {
+		return m, err
+	}
+	m.SchemaVersion = 1
+	m.Text = string(data)
+	m.Blocks = []Object{{"block_id": "text", "type": "text", "text": m.Text}}
+	return m, nil
+}
+
+func (s *Service) Message(ctx context.Context, p Session, conversation, mid string) (Message, error) {
+	if !isID(conversation) || !isID(mid) {
+		return Message{}, fault.NotFound
+	}
+	return s.readMessage(s.pool.QueryRow(ctx, `SELECT `+messageColumns+` FROM messages WHERE user_id=$1 AND conversation_id=$2 AND id=$3 AND body IS NOT NULL`, p.UserID, conversation, mid), p.UserID)
+}
+
+func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor string) (Object, error) {
+	if !isID(conversation) {
+		return nil, fault.NotFound
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	var seq, version, floor int64
+	err = tx.QueryRow(ctx, `SELECT event_seq,context_version,history_floor FROM conversations WHERE user_id=$1 AND id=$2`, p.UserID, conversation).Scan(&seq, &version, &floor)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	offset := int64(0)
+	if cursor != "" {
+		parts := strings.Split(cursor, ":")
+		if len(parts) != 3 {
+			return nil, fault.Invalid
+		}
+		observed, e1 := strconv.ParseInt(parts[0], 10, 64)
+		captured, e2 := strconv.ParseInt(parts[1], 10, 64)
+		start, e3 := strconv.ParseInt(parts[2], 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil || observed < 0 || observed > seq || start < 0 || start > observed {
+			return nil, fault.Invalid
+		}
+		if captured != version || observed < floor {
+			return nil, fault.Conflict
+		}
+		seq, offset = observed, start
+	}
+	rows, err := tx.Query(ctx, `SELECT `+messageColumns+` FROM messages WHERE user_id=$1 AND conversation_id=$2 AND body IS NOT NULL AND seq>$3 AND seq<=$4 ORDER BY seq LIMIT $5`, p.UserID, conversation, offset, seq, pageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	messages := make([]Message, 0, pageSize)
+	for rows.Next() {
+		m, e := s.readMessage(rows, p.UserID)
+		if e != nil {
+			rows.Close()
+			return nil, e
+		}
+		messages = append(messages, m)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	rrows, err := tx.Query(ctx, `SELECT r.id::text,r.version,r.state,r.reason,
+        COALESCE(o.state,CASE WHEN r.state IN ('canceled','failed','succeeded') THEN 'suppressed' ELSE 'pending' END)
+        FROM conversation_runs cr JOIN runs r ON r.id=cr.run_id LEFT JOIN prepared_outputs o ON o.run_id=r.id
+        WHERE cr.user_id=$1 AND cr.conversation_id=$2 ORDER BY cr.created_at DESC LIMIT 64`, p.UserID, conversation)
+	if err != nil {
+		return nil, err
+	}
+	defer rrows.Close()
+	runs := make([]Object, 0)
+	for rrows.Next() {
+		var runID, state, reason, publication string
+		var v int64
+		if err = rrows.Scan(&runID, &v, &state, &reason, &publication); err != nil {
+			return nil, err
+		}
+		runs = append(runs, Object{"run_id": runID, "run_version": v, "state": state, "reason": reason, "publication_state": publication})
+	}
+	if err = rrows.Err(); err != nil {
+		return nil, err
+	}
+	rrows.Close()
+	drafts, err := s.drafts(ctx, tx, p.UserID, conversation)
+	if err != nil {
+		return nil, err
+	}
+	out := Object{"conversation_id": conversation, "snapshot_seq": seq, "context_version": version, "runs": runs, "draft_snapshots": drafts}
+	if len(messages) > pageSize {
+		messages = messages[:pageSize]
+		out["next_cursor"] = fmt.Sprintf("%d:%d:%d", seq, version, messages[len(messages)-1].Seq)
+	}
+	out["messages"] = messages
+	return out, tx.Commit(ctx)
+}
+
+func (s *Service) Events(ctx context.Context, p Session, conversation string, after int64) ([]Event, error) {
+	if !isID(conversation) {
+		return nil, fault.NotFound
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	var floor, head int64
+	err = tx.QueryRow(ctx, `SELECT history_floor,event_seq FROM conversations WHERE user_id=$1 AND id=$2`, p.UserID, conversation).Scan(&floor, &head)
+	if err != nil {
+		return nil, notFound(err)
+	}
+	if after < floor {
+		return nil, fault.New(410, "snapshot_required")
+	}
+	if after > head {
+		return nil, fault.Invalid
+	}
+	rows, err := tx.Query(ctx, `SELECT seq,kind,payload FROM conversation_events WHERE user_id=$1 AND conversation_id=$2 AND seq>$3 ORDER BY seq LIMIT 64`, p.UserID, conversation, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := make([]Event, 0)
+	for rows.Next() {
+		var event Event
+		if err = rows.Scan(&event.Seq, &event.Kind, &event.Payload); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	ids := make([]string, 0, len(events))
+	for _, event := range events {
+		if event.Kind == "message_committed" {
+			if mid, ok := event.Payload["message_id"].(string); ok {
+				ids = append(ids, mid)
+			}
+		}
+	}
+	if len(ids) > 0 {
+		msgRows, e := tx.Query(ctx, `SELECT `+messageColumns+` FROM messages WHERE user_id=$1 AND conversation_id=$2
+            AND id::text=ANY($3::text[]) AND body IS NOT NULL`, p.UserID, conversation, ids)
+		if e != nil {
+			return nil, e
+		}
+		byID := map[string]Message{}
+		for msgRows.Next() {
+			message, e := s.readMessage(msgRows, p.UserID)
+			if e != nil {
+				msgRows.Close()
+				return nil, e
+			}
+			byID[message.ID] = message
+		}
+		e = msgRows.Err()
+		msgRows.Close()
+		if e != nil {
+			return nil, e
+		}
+		for i := range events {
+			if events[i].Kind != "message_committed" {
+				continue
+			}
+			mid, _ := events[i].Payload["message_id"].(string)
+			if m, ok := byID[mid]; ok {
+				raw, _ := json.Marshal(m)
+				if e = json.Unmarshal(raw, &events[i].Payload); e != nil {
+					return nil, e
+				}
+			} else {
+				events[i].Kind = "redacted"
+				events[i].Payload = Object{}
+			}
+		}
+	}
+	if err = s.fillDraftEvents(ctx, tx, p.UserID, conversation, events); err != nil {
+		return nil, err
+	}
+	return events, tx.Commit(ctx)
+}
+
+func SSE(events []Event) []byte {
+	var body bytes.Buffer
+	for _, event := range events {
+		data, _ := json.Marshal(event)
+		fmt.Fprintf(&body, "id: %d\nevent: %s\ndata: %s\n\n", event.Seq, event.Kind, data)
+	}
+	if len(events) == 0 {
+		body.WriteString(": idle\n\n")
+	}
+	return body.Bytes()
+}
+
+func (s *Service) drafts(ctx context.Context, tx pgx.Tx, owner, conversation string) ([]Object, error) {
+	rows, err := tx.Query(ctx, `SELECT d.run_id::text,r.version,d.version,d.fragment_seq,d.body,'draft:'||d.run_id::text AS key,cr.created_at
+   FROM run_drafts d JOIN conversation_runs cr ON cr.run_id=d.run_id
+   JOIN runs r ON r.id=d.run_id JOIN user_control u ON u.user_id=d.user_id
+   WHERE d.user_id=$1 AND cr.conversation_id=$2 AND d.body IS NOT NULL AND r.state='running' AND r.deadline>now()
+   AND cr.memory_epoch=u.memory_epoch
+   UNION ALL
+   SELECT p.run_id::text,r.version,COALESCE(d.version,1),GREATEST(COALESCE(d.fragment_seq,0),1),p.body,'prepared:'||p.run_id::text,p.created_at
+   FROM prepared_outputs p JOIN conversation_runs cr ON cr.run_id=p.run_id
+   JOIN runs r ON r.id=p.run_id LEFT JOIN run_drafts d ON d.run_id=r.id WHERE p.user_id=$1 AND cr.conversation_id=$2
+   AND p.state='pending' AND p.body IS NOT NULL AND p.deadline>now() AND r.profile=$3 AND cr.occurrence_id IS NULL
+   ORDER BY created_at LIMIT 12`, owner, conversation, mainProfile)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	drafts := []Object{}
+	for rows.Next() {
+		var run, key string
+		var version, draftVersion, seq int64
+		var stored time.Time
+		var cipher []byte
+		if err = rows.Scan(&run, &version, &draftVersion, &seq, &cipher, &key, &stored); err != nil {
+			return nil, err
+		}
+		content, err := s.open(owner, conversation, key, cipher)
+		if err != nil {
+			return nil, err
+		}
+		drafts = append(drafts, Object{"run_id": run, "run_version": version, "draft_version": draftVersion, "fragment_seq": seq, "text": string(content)})
+	}
+	return drafts, rows.Err()
+}
