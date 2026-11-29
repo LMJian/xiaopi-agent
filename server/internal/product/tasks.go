@@ -14,43 +14,61 @@ import (
 )
 
 type Task struct {
-	ID          string  `json:"task_id"`
-	Kind        string  `json:"kind"`
-	Goal        string  `json:"goal_kind"`
-	Version     int64   `json:"task_version"`
-	Intent      string  `json:"intent_state"`
-	Lifecycle   string  `json:"lifecycle_state"`
-	Device      *string `json:"origin_device_id,omitempty"`
-	ExpiresAt   int64   `json:"expires_at_ms"`
-	MaxDelay    int64   `json:"max_delay_ms"`
-	Occurrence  *string `json:"latest_occurrence_id,omitempty"`
-	Operation   *string `json:"operation_state,omitempty"`
-	Publication *string `json:"publication_state,omitempty"`
-	Disputed    bool    `json:"disputed,omitempty"`
-	Listener    *string `json:"listener_state,omitempty"`
-	Instruction string  `json:"instruction,omitempty"`
+	ID                 string  `json:"task_id"`
+	Kind               string  `json:"kind"`
+	Goal               string  `json:"goal_kind"`
+	Version            int64   `json:"task_version"`
+	Intent             string  `json:"intent_state"`
+	Lifecycle          string  `json:"lifecycle_state"`
+	Device             *string `json:"origin_device_id,omitempty"`
+	ExpiresAt          int64   `json:"expires_at_ms"`
+	MaxDelay           int64   `json:"max_delay_ms"`
+	Occurrence         *string `json:"latest_occurrence_id,omitempty"`
+	Operation          *string `json:"operation_state,omitempty"`
+	Publication        *string `json:"publication_state,omitempty"`
+	Disputed           bool    `json:"disputed,omitempty"`
+	Listener           *string `json:"listener_state,omitempty"`
+	Instruction        string  `json:"instruction,omitempty"`
+	Conversation       string  `json:"conversation_id,omitempty"`
+	Created            int64   `json:"created_at_ms,omitempty"`
+	Rule               *Rule   `json:"rule,omitempty"`
+	OperationID        *string `json:"operation_id,omitempty"`
+	LatestRun          *string `json:"latest_run_id,omitempty"`
+	OccurrenceState    *string `json:"latest_occurrence_state,omitempty"`
+	OccurrenceDeadline *int64  `json:"latest_occurrence_deadline_ms,omitempty"`
 }
 
 const taskColumns = `id::text,kind,goal_kind,version,intent_state,CASE WHEN lifecycle_state='open' AND expires_at<=now() THEN 'expired' ELSE lifecycle_state END,
 origin_device_id::text,(extract(epoch FROM expires_at)*1000)::bigint,max_delay_ms`
 
 const taskReadColumns = taskColumns + `,
- (SELECT o.id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC LIMIT 1),
+ (SELECT o.id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
  (SELECT o.state FROM tool_operations o WHERE o.id=tasks.creation_operation_id AND o.action='calendar.create'),
  (SELECT COALESCE(p.state,CASE WHEN t.state='failed' THEN 'failed' ELSE 'pending' END)
     FROM task_occurrences o LEFT JOIN prepared_outputs p ON p.run_id=o.run_id LEFT JOIN runs t ON t.id=o.run_id
-    WHERE o.task_id=tasks.id ORDER BY o.created_at DESC LIMIT 1),
+    WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
  EXISTS(SELECT 1 FROM tool_operations o WHERE o.id=tasks.creation_operation_id AND o.disputed),
  (SELECT CASE WHEN d.active THEN sub.state ELSE 'device_inactive' END FROM subscriptions sub
-   JOIN devices d ON d.id=tasks.origin_device_id WHERE sub.task_id=tasks.id),tasks.instruction`
+   JOIN devices d ON d.id=tasks.origin_device_id WHERE sub.task_id=tasks.id),tasks.instruction,tasks.conversation_id::text,(extract(epoch FROM tasks.created_at)*1000)::bigint,
+    (SELECT w.rule FROM subscriptions s JOIN watches w ON w.id=s.watch_id WHERE s.task_id=tasks.id AND s.user_id=tasks.user_id
+        ORDER BY s.generation DESC,s.id DESC LIMIT 1),
+    CASE WHEN tasks.goal_kind='action' THEN tasks.creation_operation_id::text END,
+    (SELECT o.run_id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
+    (SELECT o.state FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
+    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1)`
 
 func (s *Service) scanTaskDetails(row pgx.Row, owner string) (Task, error) {
 	var t Task
-	var encrypted []byte
+	var encrypted, rule []byte
 	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay,
-		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted)
+		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted, &t.Conversation, &t.Created, &rule, &t.OperationID, &t.LatestRun, &t.OccurrenceState, &t.OccurrenceDeadline)
 	if err != nil {
 		return t, notFound(err)
+	}
+	if len(rule) > 0 {
+		if err = json.Unmarshal(rule, &t.Rule); err != nil {
+			return t, err
+		}
 	}
 	if encrypted != nil {
 		content, err := s.open(owner, t.ID, "instruction", encrypted)

@@ -118,18 +118,59 @@
         "--mvp"
       ],
       "proof": "runtime",
-      "tier": "critical"
+      "tier": "critical",
+      "budget": {
+        "workload": {
+          "claimers": 16,
+          "compute_limit": 2,
+          "model_output_limit": 32
+        },
+        "metrics": {
+          "ui.read.max_page_rows": {
+            "area": "io",
+            "unit": "records/page",
+            "max": 32
+          },
+          "ui.read.max_metadata_bytes": {
+            "area": "data_size",
+            "unit": "UTF8-bytes/page",
+            "max": 30720
+          }
+        },
+        "inputs": []
+      }
+    },
+    "ui-e2e": {
+      "argv": [
+        "python3",
+        "scripts/check-ui.py"
+      ],
+      "proof": "runtime",
+      "tier": "critical",
+      "timeout_seconds": 1800
     }
   },
   "stage_checks": {
     "review": [
+      "ui-e2e",
       "m0-ios",
       "mvp-go",
       "contracts"
     ],
     "integration": []
   },
-  "adapters": {},
+  "adapters": {
+    "push": {
+      "argv": [
+        "python3",
+        "{plugin_root}/adapters/git_push.py",
+        "--remote",
+        "origin"
+      ],
+      "effect": "external",
+      "timeout_seconds": 240
+    }
+  },
   "workflow": {
     "profile": "codex",
     "target": null,

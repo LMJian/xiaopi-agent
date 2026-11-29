@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Isolated PG + production Hertz/Workers + real iPhone Simulator UI tests.
+The model HTTP transport and explicit event/network faults are test doubles.
+No personal environment files or credentials are read.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import plistlib
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / '.artifacts/current/ui'
+OUTPUT.mkdir(parents=True, exist_ok=True)
+parser = argparse.ArgumentParser()
+parser.add_argument('--read-models', action='store_true')
+parser.add_argument('--serve', action='store_true')
+parser.add_argument('--simulator', help='Use an explicitly supplied clean test simulator; by default create a disposable iPhone')
+args = parser.parse_args()
+env = os.environ.copy()
+for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+    env.pop(name, None)
+pg = Path(env.get('PG_BIN', '/opt/homebrew/opt/postgresql@17/bin'))
+if not (pg / 'initdb').exists():
+    raise SystemExit('PostgreSQL 17 is required; set PG_BIN')
+
+def run(argv, name, *, timeout=300):
+    path = OUTPUT / (name + '.log')
+    with path.open('w') as log:
+        result = subprocess.run([str(x) for x in argv], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(name + ' failed; see ' + str(path))
+    return path
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+def wait(probe, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if probe():
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(.15)
+    raise RuntimeError('bounded readiness deadline exceeded')
+
+def stop(proc):
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+postgres = service = None
+owned_simulator = None
+with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
+    tmp = Path(temp)
+    password = secrets.token_urlsafe(24)
+    pwfile = tmp / 'postgres-password'
+    pwfile.write_text(password)
+    pwfile.chmod(0o600)
+    pgport = port()
+    env.update(PGPASSWORD=password, DATABASE_URL=f'postgres://uifixture:{password}@127.0.0.1:{pgport}/postgres?sslmode=disable',
+               APP_DATA_KEY=base64.b64encode(secrets.token_bytes(32)).decode(), HTTP_ADDR=f'127.0.0.1:{port()}', TZ='GMT')
+    env['TEST_DATABASE_URL'] = env['DATABASE_URL']
+    run([pg / 'initdb', '-D', tmp / 'pg', '-U', 'uifixture', '--auth-local=trust', '--auth-host=scram-sha-256',
+         '--pwfile', pwfile, '--no-locale', '--encoding=UTF8'], 'postgres-init')
+    with (OUTPUT / 'postgres.log').open('w') as pglog:
+        postgres = subprocess.Popen([str(pg / 'postgres'), '-D', str(tmp / 'pg'), '-h', '127.0.0.1', '-p', str(pgport), '-k', str(tmp)], env=env, stdout=pglog, stderr=pglog)
+        try:
+            wait(lambda: subprocess.run([str(pg / 'pg_isready'), '-h', '127.0.0.1', '-p', str(pgport)], env=env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0)
+            binary = tmp / 'personal-agent'
+            run(['scripts/go-public', '-C', 'server', 'build', '-o', binary, './cmd/personal-agent'], 'go-build')
+            run([binary, 'migrate'], 'migrate')
+            if args.read_models:
+                path = run(['scripts/go-public', '-C', 'server', 'test', '-race', '-count=1', '-timeout=60s', '-v',
+                            './internal/product', '-run', '^TestUI(ReadModels|SuggestionReadIsolationAndPagination)$'], 'read-models')
+                print(path.read_text()[-1800:])
+            else:
+                env.update(UI_FIXTURE_SERVER='1', UI_FIXTURE_READY_FILE=str(tmp / 'ready.json'), UI_TEST_EMAIL='ui@example.invalid',
+                           UI_TEST_PASSWORD=secrets.token_urlsafe(24), DEEPSEEK_API_KEY='synthetic-ui-test-key', MODEL_NAME='deepseek-flash',
+                           MODEL_INPUT_MICRO_USD_PER_MTOK='1000', MODEL_OUTPUT_MICRO_USD_PER_MTOK='1000', MODEL_RUN_BUDGET_MICRO_USD='100000')
+                testbinary = tmp / 'ui-fixture.test'
+                run(['scripts/go-public', '-C', 'server', 'test', '-c', '-o', testbinary, './internal/app'], 'fixture-build')
+                with (OUTPUT / 'service.log').open('w') as serverlog:
+                    service = subprocess.Popen([str(testbinary), '-test.run=^TestUISimulatorFixture$', '-test.timeout=45m'], env=env, stdout=serverlog, stderr=serverlog)
+                    wait(lambda: (tmp / 'ready.json').exists())
+                    ready = json.loads((tmp / 'ready.json').read_text())
+                    def available():
+                        with urllib.request.urlopen(ready['service_url'] + '/readyz', timeout=2) as response:
+                            return response.status == 200
+                    wait(available)
+                    if args.serve:
+                        info = dict(ready, email=env['UI_TEST_EMAIL'], password=env['UI_TEST_PASSWORD'])
+                        path = OUTPUT / 'fixture-private.json'
+                        path.write_text(json.dumps(info, indent=2))
+                        path.chmod(0o600)
+                        print(json.dumps({'fixture':str(path), 'service':'ready', 'model':'deterministic HTTP fixture'}), flush=True)
+                        service.wait()
+                    else:
+                        if not args.simulator:
+                            owned_simulator = subprocess.check_output(['xcrun','simctl','create',
+                                'Xiaopi UI ' + secrets.token_hex(4),'com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro',
+                                'com.apple.CoreSimulator.SimRuntime.iOS-27-2'], text=True).strip()
+                            args.simulator = owned_simulator
+                            run(['xcrun','simctl','boot',owned_simulator], 'simulator-boot')
+                            run(['xcrun','simctl','bootstatus',owned_simulator,'-b'], 'simulator-ready')
+                        derived = ROOT / 'ios/DerivedData/ui-e2e'
+                        entitlement = OUTPUT / 'simulator.entitlements'
+                        props = plistlib.loads((ROOT / 'ios/PersonalAgent/PersonalAgent.entitlements').read_bytes())
+                        props.update({'aps-environment':'development','application-identifier':'XIAOPIUI.app.personalagent.ios',
+                                      'com.apple.developer.team-identifier':'XIAOPIUI','keychain-access-groups':['XIAOPIUI.app.personalagent.ios']})
+                        entitlement.write_bytes(plistlib.dumps(props))
+                        run(['xcodebuild','-project','ios/PersonalAgent.xcodeproj','-scheme','PersonalAgent','-configuration','Debug',
+                             '-destination','id='+args.simulator,'-derivedDataPath',derived,'ARCHS=arm64','ONLY_ACTIVE_ARCH=YES',
+                             'CODE_SIGN_IDENTITY=-','CODE_SIGN_ENTITLEMENTS=$(UI_SIM_ENTITLEMENTS_$(TARGET_NAME))',
+                             'UI_SIM_ENTITLEMENTS_PersonalAgent='+str(entitlement),'build-for-testing'], 'ui-build', timeout=300)
+                        xctestrun = next((derived / 'Build/Products').glob('*.xctestrun'))
+                        plan = plistlib.loads(xctestrun.read_bytes())
+                        testenv = {'UI_G02_URL':ready['service_url'],'UI_CONTROL_URL':ready['control_url'],
+                                   'UI_EMAIL':env['UI_TEST_EMAIL'],'UI_PASSWORD':env['UI_TEST_PASSWORD']}
+                        targets = [t for c in plan.get('TestConfigurations',[]) for t in c.get('TestTargets',[])]
+                        if not targets:
+                            targets = [v for k,v in plan.items() if isinstance(v,dict) and k!='__xctestrun_metadata__']
+                        for target in targets:
+                            target.setdefault('EnvironmentVariables',{}).update(testenv)
+                        xctestrun.write_bytes(plistlib.dumps(plan))
+                        result = OUTPUT / ('ui-results-' + str(int(time.time())) + '.xcresult')
+                        run(['xcodebuild','test-without-building','-xctestrun',xctestrun,'-destination','id='+args.simulator,
+                             '-resultBundlePath',result,'-parallel-testing-enabled','NO'], 'ui-tests', timeout=1200)
+                        with urllib.request.urlopen(ready['control_url'] + '/status', timeout=5) as response:
+                            outcome = json.load(response)
+                        summary = {'simulator_end_to_end':'passed','result_bundle':str(result),
+                                   'model':'deterministic HTTP fixture','persisted_after_account_deletion':outcome}
+                        (OUTPUT / 'ui-outcome.json').write_text(json.dumps(summary, indent=2))
+                        print(json.dumps(summary))
+        finally:
+            stop(service)
+            stop(postgres)
+            if owned_simulator:
+                subprocess.run(['xcrun','simctl','shutdown',owned_simulator], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(['xcrun','simctl','delete',owned_simulator], check=True)

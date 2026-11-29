@@ -750,6 +750,91 @@
         "instruction": {
           "type": "string",
           "maxLength": 8192
+        },
+        "conversation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rule": {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "all"
+            },
+            "window": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "local_day"
+                },
+                "time_zone": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "time_zone"
+              ],
+              "additionalProperties": false
+            },
+            "conditions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Condition"
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "emit": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "once_per_window"
+                },
+                "on_new_subscription": {
+                  "const": "recheck"
+                }
+              },
+              "required": [
+                "kind",
+                "on_new_subscription"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "op",
+            "window",
+            "conditions",
+            "emit"
+          ],
+          "additionalProperties": false
+        },
+        "operation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "latest_run_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "latest_occurrence_state": {
+          "type": "string",
+          "enum": [
+            "claimed",
+            "running",
+            "succeeded",
+            "failed",
+            "canceled"
+          ]
+        },
+        "latest_occurrence_deadline_ms": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -950,6 +1035,18 @@
           "minimum": 0
         },
         "context_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "preview": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updated_at_ms": {
           "type": "integer",
           "minimum": 0
         }
@@ -2383,6 +2480,26 @@
         "run_version",
         "state",
         "reason"
+      ],
+      "additionalProperties": false
+    },
+    "SuggestionList": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MessageEnvelope"
+          },
+          "maxItems": 32
+        },
+        "next_cursor": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "items"
       ],
       "additionalProperties": false
     }

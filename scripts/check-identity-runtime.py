@@ -93,6 +93,9 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    expected={name for path in (source/'internal/product').glob('acceptance_*_test.go')
              for name in re.findall(r'^func (TestAcceptance\w+)\(',path.read_text(),re.MULTILINE)}
    assert expected and set(observed['mvp_acceptance_passed'])==expected, 'missing focused MVP acceptance evidence'
+   ui_metrics=[json.loads(line.split('UI_READ_METRICS ',1)[1]) for line in product_tests.splitlines() if 'UI_READ_METRICS ' in line]
+   assert len(ui_metrics)==1, 'missing UI read-model resource measurements'
+   observed['ui_read_metrics']=ui_metrics[0]
   if args.mvp:
    backup=t/'product.dump'
    command([pg/'pg_dump','--format=custom','--file',backup,admin])
@@ -133,5 +136,10 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
 observed['elapsed_seconds']=round(time.monotonic()-started,3)
 output=pathlib.Path(os.environ.get('IDENTITY_RESULTS_FILE',str(original_repo/('.artifacts/current/live-budget-results.json' if args.live else '.artifacts/current/identity-runtime-results.json'))));output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(observed,indent=2)+'\n')
 if os.environ.get('HARNESS_METRICS_FILE'):
- pathlib.Path(os.environ['HARNESS_METRICS_FILE']).write_text(json.dumps({'workload':{'claimers':16,'compute_limit':2,'model_output_limit':32},'measurements':{'suite.seconds':{'value':observed['elapsed_seconds'],'unit':'seconds'},'concurrent.claimers':{'value':16,'unit':'callers'},'agent.limit':{'value':2,'unit':'leases/user'}}}))
+ measurements={'suite.seconds':{'value':observed['elapsed_seconds'],'unit':'seconds'},'concurrent.claimers':{'value':16,'unit':'callers'},'agent.limit':{'value':2,'unit':'leases/user'}}
+ if 'ui_read_metrics' in observed:
+  measurements={
+   'ui.read.max_page_rows':{'value':observed['ui_read_metrics']['max_page_rows'],'unit':'records/page'},
+   'ui.read.max_metadata_bytes':{'value':observed['ui_read_metrics']['max_metadata_bytes'],'unit':'UTF8-bytes/page'}}
+ pathlib.Path(os.environ['HARNESS_METRICS_FILE']).write_text(json.dumps({'workload':{'claimers':16,'compute_limit':2,'model_output_limit':32},'measurements':measurements}))
 print(json.dumps(observed))

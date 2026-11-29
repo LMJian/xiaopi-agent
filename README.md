@@ -8,13 +8,22 @@ MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批�
 - [D01](contracts/D01.md)、[D02](contracts/D02.md)、[JSON Schema](contracts/mvp-v1.schema.json)与 [OpenAPI](contracts/openapi.json)
 - [部署与恢复](docs/runbook.md)和 [iOS 构建](ios/README.md)
 
+## 功能入口
+
+客户端提供四个业务入口。
+
+- **对话**支持历史会话、流式回复、取消、离线待发与重连补读。
+- **任务**展示条件、有效期、原设备和最近执行结果，提供创建、受限编辑、暂停、恢复、取消、审批与结果核对。
+- **建议**展示已发布的任务回顾，支持反馈、相关对话和主动授权设置。
+- **我的**集中管理记忆确认与来源、隐私授权、健康与定位、日历通知、账号及诊断。
+
 ## 界面预览
 
-截图来自 iPhone 17 Pro 模拟器，使用测试账号与合成数据。
+截图来自 iPhone 18 Pro / iOS 27.2 模拟器端到端验收，使用合成账号与数据。模型 HTTP 响应由确定性测试替身提供。
 
-| 流式回复生成中 | 长期记忆已生效 | 条件提醒已送达 |
-| --- | --- | --- |
-| <img src="docs/screenshots/streaming-reply.png" width="230" alt="流式回复生成中，底部显示正在处理"> | <img src="docs/screenshots/active-memory.png" width="230" alt="长期记忆页显示已生效的计划偏好"> | <img src="docs/screenshots/conditional-reminder.png" width="230" alt="对话中显示达到 8,000 步后拉伸的提醒"> |
+| 对话与回复 | 任务详情 | 主动建议 | 记忆管理 |
+| --- | --- | --- | --- |
+| <img src="docs/screenshots/conversation.png" width="200" alt="对话页展示散步计划回复与消息输入框"> | <img src="docs/screenshots/task-detail.png" width="200" alt="任务详情展示步数条件、有效期与管理操作"> | <img src="docs/screenshots/suggestions.png" width="200" alt="建议页展示已发布的任务回顾与反馈入口"> | <img src="docs/screenshots/memory.png" width="200" alt="我的记忆页展示已确认偏好、来源与编辑删除入口"> |
 
 ## 在本地启动
 
@@ -65,7 +74,12 @@ curl -fsS http://127.0.0.1:8080/readyz
 python3 scripts/check-m0.py
 python3 scripts/check-identity-runtime.py --mvp
 python3 scripts/check-m0-ios.py
+python3 scripts/check-ui.py
 ```
+
+`check-ui.py` 使用隔离 PostgreSQL、真实 App、Hertz 和 Worker，默认新建并清理 iPhone 18 Pro / iOS 27.2 模拟器，需要先在 Xcode 安装对应运行时。三条 UI 用例覆盖完整业务流程、关联对话中新建会话后的发送与冷启动补读，以及模拟器 EventKit 写入回传和合成账号删除。结果和截图附件写入 `.artifacts/current/ui/` 下的 `.xcresult`。
+
+端到端检查中的模型 HTTP 传输、事件匹配及网络故障采用显式测试替身或注入。实际健康传感器、地理围栏后台唤醒和 APNs 真机投递仍需在物理设备验证。
 
 `scripts/go-public` 使用公共 Go 依赖源。Go MVP 检查以确定性模型覆盖业务与恢复。真实模型试验可运行 `python3 scripts/check-live.py`，使用本机配置发送一条合成测试消息。
 

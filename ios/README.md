@@ -12,6 +12,18 @@ python3 scripts/check-m0-ios.py
 
 按 [本地启动说明](../README.md#在本地启动)运行 Go 服务并创建账号。在 Xcode 打开 `ios/PersonalAgent.xcodeproj`，选择 `PersonalAgent` scheme 和已安装的 iPhone 模拟器。运行 Debug 后，在 App 中填写 `http://127.0.0.1:8080` 和该账号。
 
+## 界面与端到端验证
+
+客户端按对话、任务、建议、我的组织业务入口，页面预览见仓库根目录的 [界面预览](../README.md#界面预览)。任务详情和建议、记忆来源均可进入相关对话。
+
+```sh
+python3 scripts/check-ui.py
+```
+
+从仓库根目录运行。脚本创建隔离数据库与临时 iPhone 18 Pro / iOS 27.2 模拟器，运行 `PersonalAgentUITests`，结束时清理服务和模拟器。需要已安装对应 Xcode Simulator 运行时，也可用 `PG_BIN` 指向 PostgreSQL 17 工具目录。
+
+三条用例覆盖聊天、记忆、任务管理、建议反馈和撤权、日历审批与结果核对、离线恢复、模拟器 Keychain 冷启动、EventKit 写入回传和合成账号删除。新增回归会从任务详情打开相关对话，再新建会话、发送消息，并在冷启动后补读持久结果。测试使用真实 App、Hertz、Worker 和 PostgreSQL，模型 HTTP 响应为确定性替身。截图和测试结果保存在 `.artifacts/current/ui/` 的 `.xcresult` 中。
+
 ## 真机签名和运行
 
 准备个人 Apple Developer Team 下的 App ID、开发证书和包含目标设备的开发描述文件，启用 HealthKit、HealthKit Background Delivery 与 Push Notifications。默认 Bundle ID 为 `app.personalagent.ios`，可以通过构建参数替换为个人 App ID。推送签名开发环境使用 Debug，分发签名生产环境使用 Release。

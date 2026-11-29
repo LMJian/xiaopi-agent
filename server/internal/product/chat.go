@@ -23,6 +23,9 @@ type Conversation struct {
 	ID      string `json:"conversation_id"`
 	Seq     int64  `json:"last_event_seq"`
 	Context int64  `json:"context_version"`
+	Title   string `json:"title,omitempty"`
+	Preview string `json:"preview,omitempty"`
+	Updated int64  `json:"updated_at_ms,omitempty"`
 }
 type Message struct {
 	SchemaVersion int       `json:"schema_version"`
@@ -77,9 +80,23 @@ func (s *Service) Conversations(ctx context.Context, p Session, cursor string) (
 	if cursor != "" && !isID(cursor) {
 		return nil, fault.Invalid
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id::text,event_seq,context_version FROM conversations WHERE user_id=$1
-        AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT created_at,id FROM conversations WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
-        ORDER BY created_at DESC,id DESC LIMIT $3`, p.UserID, cursor, pageSize+1)
+	rows, err := s.pool.Query(ctx, `WITH page AS MATERIALIZED (
+        SELECT id,user_id,event_seq,context_version,created_at FROM conversations WHERE user_id=$1
+        AND (NULLIF($2,'') IS NULL OR (created_at,id)<
+            (SELECT created_at,id FROM conversations WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
+        ORDER BY created_at DESC,id DESC LIMIT $3
+    ), numbered AS (
+        SELECT page.*,row_number() OVER (ORDER BY created_at DESC,id DESC) AS ordinal FROM page
+    )
+    SELECT c.id::text,c.event_seq,c.context_version,
+        first_message.id::text,first_message.body,last_message.id::text,last_message.body,
+        COALESCE(last_message.created_at,c.created_at)
+        FROM numbered c
+        LEFT JOIN LATERAL (SELECT m.id,m.body FROM messages m WHERE m.user_id=c.user_id AND m.conversation_id=c.id
+            AND c.ordinal<$3 AND m.role='user' AND m.body IS NOT NULL ORDER BY m.seq LIMIT 1) first_message ON true
+        LEFT JOIN LATERAL (SELECT m.id,m.body,m.created_at FROM messages m WHERE m.user_id=c.user_id AND m.conversation_id=c.id
+            AND c.ordinal<$3 AND m.body IS NOT NULL ORDER BY m.seq DESC LIMIT 1) last_message ON true
+        ORDER BY c.created_at DESC,c.id DESC`, p.UserID, cursor, pageSize+1)
 	if err != nil {
 		return nil, err
 	}
@@ -87,8 +104,30 @@ func (s *Service) Conversations(ctx context.Context, p Session, cursor string) (
 	items := make([]Conversation, 0, pageSize)
 	for rows.Next() {
 		var item Conversation
-		if err = rows.Scan(&item.ID, &item.Seq, &item.Context); err != nil {
+		var firstID, lastID *string
+		var firstBody, lastBody []byte
+		var updated time.Time
+		if err = rows.Scan(&item.ID, &item.Seq, &item.Context, &firstID, &firstBody, &lastID, &lastBody, &updated); err != nil {
 			return nil, err
+		}
+		item.Title = "新对话"
+		item.Updated = updated.UnixMilli()
+		if firstID != nil {
+			plain, e := s.open(p.UserID, item.ID, "message:"+*firstID, firstBody)
+			if e != nil {
+				return nil, e
+			}
+			item.Title = summaryText(string(plain), 80)
+		}
+		if lastID != nil {
+			plain, e := s.open(p.UserID, item.ID, "message:"+*lastID, lastBody)
+			if e != nil {
+				return nil, e
+			}
+			item.Preview = summaryText(string(plain), 160)
+			if firstID == nil {
+				item.Title = "小皮的建议"
+			}
 		}
 		items = append(items, item)
 	}
@@ -420,4 +459,55 @@ func (s *Service) drafts(ctx context.Context, tx pgx.Tx, owner, conversation str
 		drafts = append(drafts, Object{"run_id": run, "run_version": version, "draft_version": draftVersion, "fragment_seq": seq, "text": string(content)})
 	}
 	return drafts, rows.Err()
+}
+
+func summaryText(text string, limit int) string {
+	normalized := strings.Join(strings.Fields(text), " ")
+	runes := []rune(normalized)
+	if len(runes) > limit {
+		return string(runes[:limit])
+	}
+	return normalized
+}
+
+func (s *Service) Suggestions(ctx context.Context, p Session, cursor string) (Object, error) {
+	if cursor != "" && !isID(cursor) {
+		return nil, fault.Invalid
+	}
+	if cursor != "" {
+		var visible bool
+		err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages m JOIN candidates c ON c.message_id=m.id
+            JOIN tasks t ON t.id=c.task_id WHERE m.id=$1 AND m.user_id=$2 AND c.user_id=$2
+            AND t.user_id=$2 AND t.topic_key='task-review' AND c.state='published' AND m.body IS NOT NULL)`, cursor, p.UserID).Scan(&visible)
+		if err != nil {
+			return nil, err
+		}
+		if !visible {
+			return nil, fault.NotFound
+		}
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+messageColumns+` FROM messages WHERE user_id=$1 AND body IS NOT NULL
+        AND EXISTS(SELECT 1 FROM candidates c JOIN tasks t ON t.id=c.task_id WHERE c.message_id=messages.id
+          AND c.user_id=$1 AND t.user_id=$1 AND t.topic_key='task-review' AND c.state='published')
+        AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT m.created_at,m.id FROM messages m WHERE m.user_id=$1 AND m.id=NULLIF($2,'')::uuid))
+        ORDER BY messages.created_at DESC,messages.id DESC LIMIT $3`, p.UserID, cursor, pageSize+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Message, 0, pageSize)
+	for rows.Next() {
+		item, e := s.readMessage(rows, p.UserID)
+		if e != nil {
+			return nil, e
+		}
+		items = append(items, item)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) > pageSize {
+		return Object{"items": items[:pageSize], "next_cursor": items[pageSize-1].ID}, nil
+	}
+	return Object{"items": items}, nil
 }

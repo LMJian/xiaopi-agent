@@ -56,6 +56,9 @@ func write[T any, U any](a *auth.Service, device bool, code int, handler func(co
 }
 
 func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
+	h.GET("/v1/suggestions", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
+		return s.Suggestions(ctx, p, c.Query("cursor"))
+	}))
 	h.POST("/v1/conversations", write(a, false, 201, func(ctx context.Context, _ *hertz.RequestContext, p auth.Principal, in struct {
 		ID string `json:"client_conversation_id"`
 	}) (product.Conversation, error) {

@@ -33,111 +33,102 @@ struct AccountView: View {
     @State private var storedSession = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let account {
-                    Section {
-                        if let chatStore {
-                            NavigationLink("对话与任务") {
-                                BusinessHome(chat: chatStore, identity: identity, didChangeTasks: { Task { await probe.deviceRules.activate() } })
-                            }
-                        }
-                        NavigationLink("记忆") { MemoryPanel(identity: identity) }
-                        NavigationLink("主动建议") { TopicPanel(identity: identity) }
-                        if probe.businessNotifications {
-                            Button("关闭结果通知") { Task { await probe.disableResultNotifications() } }
-                        } else {
-                            Button("开启结果通知") { Task { await probe.registerPush() } }
-                        }
-                        NavigationLink("设备监听") { DeviceRulePanel(deviceRules: probe.deviceRules) }
-                    }
-                    Section("账号与设备") {
-                        LabeledContent("账号", value: account.userID.uuidString)
-                        if let deviceID = account.deviceID {
-                            LabeledContent("设备", value: deviceID.uuidString)
-                        }
-                        Button("删除账号与数据", role: .destructive) { confirmAccountDelete = true }
-                            .disabled(loading)
-                        Button("退出登录", role: .destructive) {
-                            run {
-                                probe.deviceRules.deactivate()
-                                probe.stopNotifications()
-                                try await identity.logout()
-                            }
-                        }
-                        .disabled(loading)
-                    }
-                } else if storedSession {
-                    Section("账号与设备") {
-                        Button("退出登录", role: .destructive) {
-                            run {
-                                probe.deviceRules.deactivate()
-                                probe.stopNotifications()
-                                try await identity.logout()
-                            }
-                        }
-                        .disabled(loading)
-                    }
-                } else if !restoring && !logoutPending {
-                    Section("登录") {
-                        TextField("服务地址（HTTPS）", text: $address)
-                            .keyboardType(.URL)
-                            .textContentType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("邮箱", text: $email)
-                            .keyboardType(.emailAddress)
-                            .textContentType(.username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        SecureField("密码", text: $password).textContentType(.password)
-                        Button("登录") {
-                            let input = password
-                            password = ""
-                            run { try await identity.login(address: address, email: email, password: input) }
-                        }
-                        .disabled(loading || address.isEmpty || email.isEmpty || password.isEmpty)
-                    }
-                }
-                if loading {
-                    ProgressView()
-                }
-                if logoutPending {
-                    Text("已停止使用本地身份，等待服务端确认退出。")
-                }
-                if let error {
-                    Section {
-                        Text(error).foregroundStyle(.red)
-                        Button("重试同步") { run { try await identity.restore() } }
-                            .disabled(loading)
-                    }
-                }
-                NavigationLink("端侧能力测试") { CapabilityView(probe: probe) }
+        Group {
+            if let account, let chatStore {
+                MainAppTabs(chat: chatStore, probe: probe, identity: identity, account: account,
+                            logout: { signOut() }, deleteAccount: { confirmAccountDelete = true })
+            } else {
+                NavigationStack { loginPage }
             }
-            .confirmationDialog("删除个人账号与服务端数据？", isPresented: $confirmAccountDelete) {
-                Button("删除账号", role: .destructive) {
-                    run {
-                        try await identity.deleteAccount()
-                        probe.deviceRules.deactivate()
-                        probe.stopNotifications()
-                    }
+        }
+        .confirmationDialog("删除个人账号与服务端数据？", isPresented: $confirmAccountDelete) {
+            Button("删除账号", role: .destructive) {
+                run {
+                    try await identity.deleteAccount()
+                    probe.deviceRules.deactivate()
+                    probe.stopNotifications()
                 }
-                Button("取消", role: .cancel) {}
-            } message: { Text("系统日历里已写入的日程会保留。") }
-            .navigationTitle("小皮")
-            .navigationDestination(item: Binding(get: { account != nil ? probe.notificationTarget : nil },
-                                                 set: { probe.notificationTarget = $0 })) { target in
-                if let chatStore { NotificationConversation(store: chatStore, identity: identity, target: target) }
             }
-            .task {
-                address = identity.address
+        } message: { Text("系统日历里已写入的日程会保留。") }
+        .alert("暂时无法完成操作", isPresented: Binding(get: { account != nil && error != nil }, set: { if !$0 { error = nil } })) {
+            Button("知道了") { error = nil }
+        } message: { Text(error ?? "") }
+        .task {
+            address = identity.address
+            run { try await identity.restore() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && !restoring && (storedSession || logoutPending) {
                 run { try await identity.restore() }
             }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active && !restoring && (storedSession || logoutPending) {
-                    run { try await identity.restore() }
+        }
+    }
+
+    private var loginPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 40, weight: .light))
+                    .foregroundStyle(.blue)
+                    .padding(.top, 32)
+                    .accessibilityHidden(true)
+                PageHeading(title: "你好，我是小皮", subtitle: "你的事，我帮你跟进。")
+                if restoring || loading {
+                    ProgressView(restoring ? "正在恢复身份" : "正在同步")
+                        .frame(maxWidth: .infinity).padding()
                 }
+                if logoutPending {
+                    InlineNotice(text: "已停止使用本地身份，等待服务端确认退出。")
+                    Button("重试同步") { run { try await identity.restore() } }
+                        .buttonStyle(.borderedProminent)
+                } else if storedSession {
+                    InlineNotice(text: "本地身份正在等待确认，请重试同步或退出。")
+                    Button("重试同步") { run { try await identity.restore() } }
+                    Button("退出登录", action: signOut)
+                } else if !restoring {
+                    AppCard {
+                        Text("连接你的助理").font(.headline)
+                        TextField("服务地址（HTTPS）", text: $address)
+                            .keyboardType(.URL).textContentType(.URL)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityIdentifier("login.address")
+                        Divider()
+                        TextField("邮箱", text: $email)
+                            .keyboardType(.emailAddress).textContentType(.username)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityIdentifier("login.email")
+                        Divider()
+                        SecureField("密码", text: $password).textContentType(.password)
+                            .accessibilityIdentifier("login.password")
+                    }
+                    Button {
+                        let input = password
+                        password = ""
+                        run { try await identity.login(address: address, email: email, password: input) }
+                    } label: {
+                        Text("开始使用小皮").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent).tint(.blue)
+                    .disabled(loading || address.isEmpty || email.isEmpty || password.isEmpty)
+                    .accessibilityIdentifier("login.submit")
+                    Text("填写你部署的服务地址。凭证保存在这台设备的 Keychain 中。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
+                NavigationLink("端侧能力测试") { CapabilityView(probe: probe) }
+                    .font(.footnote)
             }
+            .padding(24)
+        }
+        .background(AppStyle.background)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func signOut() {
+        run {
+            probe.deviceRules.deactivate()
+            probe.stopNotifications()
+            try await identity.logout()
         }
     }
 

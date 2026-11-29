@@ -6,6 +6,9 @@ import SwiftUI
 struct ConversationItem: Decodable, Identifiable {
     let conversationId: UUID
     let lastEventSeq: Int64
+    let title: String?
+    let preview: String?
+    let updatedAtMs: Int64?
     var id: UUID { conversationId }
 }
 
@@ -68,7 +71,7 @@ struct LocalConversation: Codable {
     var contextVersion: Int64 = 0
 }
 
-private struct ProductTask: Decodable, Identifiable {
+struct ProductTask: Decodable, Identifiable {
     let taskId: UUID
     let taskVersion: Int64
     let kind: String
@@ -81,10 +84,20 @@ private struct ProductTask: Decodable, Identifiable {
     let disputed: Bool?
     let listenerState: String?
     let instruction: String?
+    let expiresAtMs: Int64
+    let maxDelayMs: Int64
+    let originDeviceId: UUID?
+    let conversationId: UUID?
+    let createdAtMs: Int64?
+    let rule: WatchRule?
+    let operationId: UUID?
+    let latestRunId: UUID?
+    let latestOccurrenceState: String?
+    let latestOccurrenceDeadlineMs: Int64?
     var id: UUID { taskId }
 }
 
-private struct TaskPage: Decodable {
+struct TaskPage: Decodable {
     let items: [ProductTask]
     let nextCursor: String?
 }
@@ -96,6 +109,9 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var state = LocalConversation()
     @Published private(set) var error: String?
     @Published private(set) var approvalListRevision = 0
+    @Published private(set) var hasMoreConversations = false
+    private var conversationCursor: String?
+    private var loadingConversations = false
     private var sending = false
     private let identity: IdentityStore
     private let directory: URL
@@ -141,23 +157,30 @@ final class ConversationStore: ObservableObject {
         try JSONSerialization.data(withJSONObject: value)
     }
 
-    func refreshList() async {
+    func refreshList() async { await loadConversations(more: false) }
+
+    func loadMoreConversations() async { await loadConversations(more: true) }
+
+    private func loadConversations(more: Bool) async {
+        guard !loadingConversations, !more || conversationCursor != nil else { return }
+        loadingConversations = true
+        defer { loadingConversations = false }
         do {
-            var followed: String?
-            var items: [ConversationItem] = []
-            repeat {
-                let data = try await identity.productRequest("GET", "v1/conversations" + (followed.map { query("cursor", $0) } ?? ""))
-                let page = try decode(ConversationList.self, data)
-                items.append(contentsOf: page.items)
-                followed = page.nextCursor
-            } while followed != nil && items.count < 256
-            list = items
-        } catch {
-            report(error)
-        }
+            let suffix = more ? conversationCursor.map { query("cursor", $0) } ?? "" : ""
+            let data = try await identity.productRequest("GET", "v1/conversations" + suffix)
+            let page = try decode(ConversationList.self, data)
+            if more {
+                let known = Set(list.map(\.id))
+                list.append(contentsOf: page.items.filter { !known.contains($0.id) })
+            } else { list = page.items }
+            conversationCursor = page.nextCursor
+            hasMoreConversations = page.nextCursor != nil
+            error = nil
+        } catch { report(error) }
     }
 
-    func create() async {
+    @discardableResult
+    func create() async -> UUID? {
         let newID = UUID()
         do {
             let data = try await identity.productRequest("POST", "v1/conversations",
@@ -166,8 +189,10 @@ final class ConversationStore: ObservableObject {
             if !list.contains(where: { $0.id == added.id }) { list.insert(added, at: 0) }
             select(added.id)
             await refresh()
+            return added.id
         } catch {
             report(error)
+            return nil
         }
     }
 
@@ -381,118 +406,216 @@ final class ConversationStore: ObservableObject {
     }
 }
 
+struct ChatHome: View {
+    @ObservedObject var chat: ConversationStore
+    let identity: IdentityStore
+    let account: UUID
+    let didChangeTasks: () -> Void
+    @State private var draft = ""
+    @State private var creating = false
+    @State private var history = false
+    @State private var actions = false
+
+    var body: some View {
+        Group {
+            if let selected = chat.selected {
+                ChatDetail(store: chat, identity: identity, conversation: selected, didChangeTasks: didChangeTasks)
+                    .id(selected)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        Image(systemName: "sparkles").font(.system(size: 38, weight: .light))
+                            .foregroundStyle(.blue).accessibilityHidden(true)
+                        PageHeading(title: "今天想做点什么？", subtitle: "交代一件事，或者聊聊你的安排。")
+                        AppCard {
+                            Text("从一句话开始").font(.headline)
+                            Button("帮我安排一个轻松的散步计划") { draft = "帮我安排一个轻松的散步计划" }
+                                .frame(minHeight: 44, alignment: .leading)
+                            Divider()
+                            Button("今天到家后，提醒我拉伸一下") { draft = "今天到家后，提醒我拉伸一下" }
+                                .frame(minHeight: 44, alignment: .leading)
+                        }
+                        if let error = chat.error { InlineNotice(text: error) }
+                    }
+                    .padding(22).padding(.top, 30)
+                }
+                .safeAreaInset(edge: .bottom) {
+                    MessageComposer(text: $draft, busy: creating) {
+                        guard !creating else { return }
+                        creating = true
+                        Task {
+                            defer { creating = false }
+                            guard let conversation = await chat.create() else { return }
+                            guard chat.enqueue(draft, in: conversation) else { return }
+                            draft = ""
+                            await chat.flush()
+                        }
+                    }
+                }
+                .navigationTitle("小皮").navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .background(AppStyle.background)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { history = true } label: { Image(systemName: "text.bubble") }
+                    .accessibilityLabel("历史会话")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { actions = true } label: { Image(systemName: "checkmark.bubble") }
+                    .accessibilityLabel("待确认事项")
+            }
+        }
+        .sheet(isPresented: $history) { NavigationStack { BusinessHome(chat: chat, identity: identity, didChangeTasks: didChangeTasks) } }
+        .sheet(isPresented: $actions) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChangeTasks) }
+    }
+}
+
 struct BusinessHome: View {
     @ObservedObject var chat: ConversationStore
     let identity: IdentityStore
     let didChangeTasks: () -> Void
-    @State private var showActions = false
-    @State private var showTasks = false
-    @Environment(\.scenePhase) private var scene
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        List {
-            ForEach(chat.list) { conversation in
-                NavigationLink {
-                    ChatDetail(store: chat, identity: identity, conversation: conversation.id, didChangeTasks: didChangeTasks)
-                } label: {
-                    Label("对话 " + conversation.id.uuidString.prefix(8), systemImage: "bubble.left")
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                PageHeading(title: "之前聊过的事", subtitle: "接着聊，或者开始新的安排。")
+                Button {
+                    Task { if await chat.create() != nil { dismiss() } }
+                } label: { Label("新建对话", systemImage: "plus").frame(maxWidth: .infinity).padding(.vertical, 7) }
+                    .buttonStyle(.borderedProminent).tint(.blue)
+                if chat.list.isEmpty { AppEmptyState(title: "还没有对话", explanation: "从一句话开始，小皮会把结果留在这里。", symbol: "bubble.left") }
+                ForEach(chat.list) { conversation in
+                    Button {
+                        chat.select(conversation.id)
+                        dismiss()
+                    } label: {
+                        AppCard {
+                            Text(conversation.title ?? "新对话").font(.headline).foregroundStyle(.primary).lineLimit(2)
+                            if let preview = conversation.preview, !preview.isEmpty {
+                                Text(preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            if let time = conversation.updatedAtMs {
+                                Text(Date(timeIntervalSince1970: Double(time) / 1000), style: .date)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
+                if chat.hasMoreConversations { Button("加载更多对话") { Task { await chat.loadMoreConversations() } } }
+                if let error = chat.error { InlineNotice(text: error) }
             }
-            if let error = chat.error { Text(error).foregroundStyle(.secondary) }
+            .padding(20)
         }
-        .navigationTitle("对话")
-        .toolbar {
-            Button("审批") { showActions = true }
-            Button("任务") { showTasks = true }
-            Button("新对话", systemImage: "plus") { Task { await chat.create() } }
-        }
-        .sheet(isPresented: $showActions) { if let account = identity.snapshot?.userID { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChangeTasks) } }
-        .sheet(isPresented: $showTasks) { TaskListView(identity: identity, didChangeTasks: didChangeTasks) }
-        .task(id: scene) {
-            guard scene == .active else { return }
-            await chat.refreshList()
-        }
+        .background(AppStyle.background)
+        .navigationTitle("历史会话").navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        .task { await chat.refreshList() }
         .refreshable { await chat.refreshList() }
     }
 }
 
-private struct ChatDetail: View {
+struct ChatDetail: View {
     @ObservedObject var store: ConversationStore
     let identity: IdentityStore
-    let conversation: UUID
+    @State var conversation: UUID
     var locator: MessageLocator? = nil
     var didChangeTasks: () -> Void = {}
     @State private var draft = ""
     @State private var confirmDelete = false
     @State private var newTask = false
+    @State private var atBottom = true
     @Environment(\.scenePhase) private var scene
 
     var body: some View {
-        VStack {
-            List {
-                ForEach(store.state.messages) { message in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(message.role == "user" ? "你" : "小皮").font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(message.fallbackText).textSelection(.enabled)
-                        if message.candidateId != nil {
-                            Menu("反馈") {
-                                Button("有用") { Task { await store.feedback(message, kind: "useful") } }
-                                Button("无用") { Task { await store.feedback(message, kind: "not_useful") } }
-                                Button("太频繁") { Task { await store.feedback(message, kind: "too_frequent") } }
-                                Button("关闭任务回顾", role: .destructive) { Task { await store.feedback(message, kind: "stop_topic") } }
-                            }
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    if store.state.messages.isEmpty && store.state.pending.isEmpty {
+                        AppEmptyState(title: "小皮在这里", explanation: "告诉我你想做的事。", symbol: "sparkles")
+                    }
+                    ForEach(store.state.messages) { message in
+                        MessageRow(message: message, store: store)
+                            .onAppear { if scene == .active { store.displayed(message) } }
+                    }
+                    ForEach(store.state.drafts ?? []) { item in
+                        VStack(alignment: .leading, spacing: 9) {
+                            MessageText(text: item.text)
+                            Label("正在生成", systemImage: "ellipsis").font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    .onAppear { if scene == .active { store.displayed(message) } }
-                }
-                ForEach(store.state.drafts ?? []) { item in
-                    Text(item.text).foregroundStyle(.secondary)
-                }
-                ForEach(store.state.pending) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.text)
-                        Text("待同步").font(.caption).foregroundStyle(.secondary)
+                    ForEach(store.state.pending) { item in
+                        VStack(alignment: .trailing, spacing: 5) {
+                            Text(item.text).padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
+                            Text("待同步").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                }
-                ForEach(store.state.runs.filter { $0.state == "failed" || $0.state == "canceled" }) { run in
-                    Text(run.state == "failed" ? "这次回复未完成" : "这次回复已取消")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(store.state.runs.filter { !["succeeded","failed","canceled"].contains($0.state) }) { run in
-                    HStack {
-                        Text(["waiting_approval":"等待审批","waiting_device":"等待设备","waiting_result":"等待操作结果"][run.state] ?? "正在处理")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("取消") { Task { await store.cancel(run) } }.font(.caption)
+                    ForEach(store.state.runs.filter { $0.state == "failed" || $0.state == "canceled" }) { run in
+                        InlineNotice(text: run.state == "failed" ? "这次回复未完成。内容已保留，可查看任务或重试同步。" : "这次回复已取消。")
                     }
+                    ForEach(store.state.runs.filter { !["succeeded", "failed", "canceled"].contains($0.state) }) { run in
+                        AppCard {
+                            HStack {
+                                ProgressView()
+                                Text(["waiting_approval": "等你确认", "waiting_device": "等待原 iPhone 执行", "waiting_result": "正在等待设备结果"][run.state] ?? "正在处理")
+                                    .font(.subheadline)
+                            }
+                            Button("取消这次回复") { Task { await store.cancel(run) } }.font(.subheadline)
+                        }
+                    }
+                    if let error = store.error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
+                    Color.clear.frame(height: 1).id("latest")
+                        .onAppear { atBottom = true }.onDisappear { atBottom = false }
                 }
-                if let error = store.error { Text(error).foregroundStyle(.secondary) }
+                .padding(20)
             }
-            HStack {
-                TextField("输入消息", text: $draft, axis: .vertical).textFieldStyle(.roundedBorder)
-                Button("发送", systemImage: "arrow.up.circle.fill") {
-                    guard store.enqueue(draft, in: conversation) else { return }
-                    draft = ""
-                    Task { await store.flush() }
+            .onChange(of: store.state.messages.count) { _, _ in
+                if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
+            }
+            .onChange(of: store.state.drafts?.last?.text) { _, _ in
+                if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom {
+                    Button { atBottom = true; scroll.scrollTo("latest", anchor: .bottom) } label: {
+                        Label("回到最新", systemImage: "arrow.down").font(.caption)
+                    }
+                    .buttonStyle(.bordered).background(.regularMaterial, in: Capsule()).padding(12)
                 }
-                .disabled(store.selected != conversation || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding()
         }
-        .navigationTitle("小皮")
+        .safeAreaInset(edge: .bottom) {
+            MessageComposer(text: $draft) {
+                guard store.enqueue(draft, in: conversation) else { return }
+                draft = ""
+                Task { await store.flush() }
+            }
+        }
+        .background(AppStyle.background)
+        .navigationTitle("小皮").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Menu {
-                Button("创建条件提醒") { newTask = true }
-                Button("重新同步") { Task { await store.flush() } }
-                Button("清除对话历史", role: .destructive) { confirmDelete = true }
-            } label: { Image(systemName: "ellipsis.circle") }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("新建对话", systemImage: "plus") {
+                        Task {
+                            if let created = await store.create() { conversation = created }
+                        }
+                    }
+                    Button("创建条件提醒", systemImage: "checkmark.square") { newTask = true }
+                    Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush() } }
+                    Button("清除对话历史", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("对话选项")
+            }
         }
         .sheet(isPresented: $newTask) { EventTaskForm(identity: identity, conversation: conversation, didSave: didChangeTasks) }
         .confirmationDialog("清除对话历史？", isPresented: $confirmDelete) {
             Button("清除历史", role: .destructive) { Task { await store.clearHistory() } }
-        } message: { Text("已独立确认的任务会保留。") }
-        .task(id: scene) {
+        } message: { Text("相关来源记忆与旧上下文会失效，已独立确认的任务会保留。") }
+        .task(id: scene == .active ? conversation : nil) {
             guard scene == .active else { return }
             store.select(conversation)
             if let locator { await store.supplement(locator) }
@@ -502,101 +625,63 @@ private struct ChatDetail: View {
     }
 }
 
-private struct TaskListView: View {
-    let identity: IdentityStore
-    let didChangeTasks: () -> Void
-    @State private var items: [ProductTask] = []
-    @State private var retryTarget: ProductTask?
-    @State private var error = false
-    @Environment(\.dismiss) private var dismiss
+private struct MessageComposer: View {
+    @Binding var text: String
+    var busy = false
+    let send: () -> Void
+    @FocusState private var editing: Bool
 
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(items) { task in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(task.instruction ?? (task.goalKind == "action" ? "日历操作" : (task.goalKind == "notify" ? "条件提醒" : "任务回顾")))
-                        Text(status(task)).font(.caption).foregroundStyle(.secondary)
-                        if task.publicationState == "failed", task.latestOccurrenceId != nil,
-                           task.operationState == "succeeded", task.disputed != true {
-                            Button("重试发布结果") { retryTarget = task }
-                        }
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if task.kind != "proactive_topic" && task.intentState != "canceled" && task.lifecycleState == "open" {
-                            Button("取消任务", role: .destructive) { Task { await update(task, command: "cancel") } }
-                        }
-                        if task.kind != "proactive_topic" && task.intentState == "active" && task.lifecycleState == "open" {
-                            Button("暂停") { Task { await update(task, command: "pause") } }.tint(.orange)
-                        } else if task.kind != "proactive_topic" && task.intentState == "paused" && task.lifecycleState == "open" {
-                            Button("恢复") { Task { await update(task, command: "resume") } }.tint(.blue)
-                        }
-                    }
-                }
-                if items.isEmpty && !error { Text("暂无任务").foregroundStyle(.secondary) }
-                if error { Text("无法同步任务，请下拉刷新。").foregroundStyle(.secondary) }
+        HStack(alignment: .bottom, spacing: 10) {
+            TextField("和小皮说说你的安排…", text: $text, axis: .vertical)
+                .lineLimit(1...6).focused($editing).padding(.vertical, 10).padding(.leading, 8)
+                .accessibilityIdentifier("chat.input")
+            Button(action: send) {
+                Image(systemName: busy ? "hourglass" : "arrow.up")
+                    .font(.headline).foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.blue, in: Circle())
             }
-            .confirmationDialog("重新发布这个结果？", isPresented: Binding(
-                get: { retryTarget != nil }, set: { if !$0 { retryTarget = nil } }
-            ), presenting: retryTarget) { task in
-                Button("发布结果") { Task { await retryPublication(task) } }
-            } message: { _ in Text("将使用已确认的日历执行结果。") }
-            .navigationTitle("任务")
-            .toolbar { Button("关闭") { dismiss() } }
-            .task { await load() }
-            .refreshable { await load() }
+            .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel("发送消息").accessibilityIdentifier("chat.send")
         }
-    }
-
-    private func status(_ item: ProductTask) -> String {
-        if item.disputed == true { return "执行结果有争议，待核对" }
-        if item.operationState == "unknown" { return "执行结果待核对" }
-        if item.publicationState == "failed" && item.operationState == "succeeded" { return "已执行，结果发布失败" }
-        if item.operationState == "failed" { return "日历操作失败" }
-        if item.lifecycleState == "completed" { return "已完成" }
-        if item.lifecycleState == "expired" { return "已过期" }
-        if item.intentState == "paused" { return "已暂停" }
-        if item.intentState == "canceled" { return "已取消" }
-        if item.listenerState == "device_inactive" { return "原设备不可用，换设备需重新确认" }
-        if item.listenerState == "blocked" { return "端侧权限或监听未就绪" }
-        if item.listenerState == "pending_config" { return "等待设备安装规则" }
-        return item.kind == "event" ? "等待条件满足" : "等待处理"
-    }
-
-    private func retryPublication(_ item: ProductTask) async {
-        guard let occurrence = item.latestOccurrenceId else { return }
-        let key = UUID()
-        do {
-            let data = try productBody(["expected_version":item.taskVersion,"mode":"publish","idempotency_key":key.uuidString.lowercased()])
-            _ = try await identity.productRequest("POST", "v1/tasks/" + item.id.uuidString.lowercased()
-                + "/occurrences/" + occurrence.uuidString.lowercased() + "/retry", payload: data, requestID: key)
-            await load()
-        } catch { self.error = true }
-    }
-
-    private func load() async {
-        do {
-            let data = try await identity.productRequest("GET", "v1/tasks")
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            items = try decoder.decode(TaskPage.self, from: data).items
-            error = false
-        } catch { self.error = true }
-    }
-
-    private func update(_ task: ProductTask, command: String) async {
-        do {
-            let key = UUID()
-            let data = try JSONSerialization.data(withJSONObject: ["expected_version": task.taskVersion,
-                "command": command, "idempotency_key": key.uuidString.lowercased()])
-            _ = try await identity.productRequest("PATCH", "v1/tasks/" + task.id.uuidString.lowercased(),
-                                                   payload: data, requestID: key)
-            didChangeTasks()
-            await load()
-        } catch { self.error = true }
+        .padding(8)
+        .background(AppStyle.surface, in: RoundedRectangle(cornerRadius: 26))
+        .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(Color.primary.opacity(0.08)))
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(AppStyle.background)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { editing = false } }
+        }
     }
 }
 
+private struct MessageRow: View {
+    let message: ChatMessage
+    @ObservedObject var store: ConversationStore
+
+    var body: some View {
+        VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 9) {
+            if message.role == "user" {
+                Text(message.fallbackText).textSelection(.enabled)
+                    .padding(.horizontal, 16).padding(.vertical, 13)
+                    .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
+                    .padding(.leading, 35)
+            } else {
+                MessageText(text: message.fallbackText)
+                if message.candidateId != nil {
+                    Menu {
+                        Button("有用") { Task { await store.feedback(message, kind: "useful") } }
+                        Button("无用") { Task { await store.feedback(message, kind: "not_useful") } }
+                        Button("太频繁") { Task { await store.feedback(message, kind: "too_frequent") } }
+                        Button("关闭任务回顾", role: .destructive) { Task { await store.feedback(message, kind: "stop_topic") } }
+                    } label: { Label("任务回顾反馈", systemImage: "hand.thumbsup").font(.caption) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: message.role == "user" ? .trailing : .leading)
+    }
+}
 
 struct NotificationConversation: View {
     @ObservedObject var store: ConversationStore

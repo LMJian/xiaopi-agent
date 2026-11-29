@@ -5499,6 +5499,129 @@
           }
         ]
       }
+    },
+    "/v1/suggestions": {
+      "get": {
+        "operationId": "get_v1_suggestions",
+        "x-implementation": "implemented",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "See D01 normative success semantics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/SuggestionList"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "description": "Published task-review messages visible to the authenticated user, newest first, at most 32 per cursor page. Clearing source history removes those messages from this query."
+      }
     }
   },
   "components": {

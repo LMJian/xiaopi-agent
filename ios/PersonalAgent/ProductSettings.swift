@@ -25,71 +25,128 @@ private struct MemoryPage: Decodable { let items: [MemoryItem]; let nextCursor: 
 
 struct MemoryPanel: View {
     let identity: IdentityStore
+    var chat: ConversationStore? = nil
     @State private var items: [MemoryItem] = []
     @State private var edit: MemoryItem?
     @State private var delete: MemoryItem?
     @State private var text = ""
     @State private var error: String?
+    @State private var source: MessageLocator?
+    @State private var cursor: String?
+    @State private var loading = false
+    @State private var saving = false
+    @State private var key = UUID()
 
     var body: some View {
-        List {
-            ForEach(items) { item in
-                Button {
-                    text = item.content
-                    edit = item
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text(item.content).foregroundStyle(.primary)
-                        Text(item.status == "candidate" ? "待确认" : "已生效").font(.caption)
-                        if let source = item.sourceRefs.first {
-                            Text("来源消息 " + String(source.split(separator: "/").last?.prefix(8) ?? "")).font(.caption)
-                        }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                PageHeading(title: "小皮记住的事", subtitle: "只有你确认的偏好，才会用于之后的对话。")
+                ForEach(items) { item in
+                    AppCard {
+                        Text(item.content).foregroundStyle(.primary).textSelection(.enabled)
+                        StatusPill(text: item.status == "candidate" ? "待你确认" : "已生效",
+                                   symbol: item.status == "candidate" ? "questionmark.circle" : "checkmark.circle",
+                                   tint: item.status == "candidate" ? .secondary : .green)
+                        Divider()
+                        HStack {
+                            Button(item.status == "candidate" ? "查看并确认" : "编辑") {
+                                text = item.content
+                                key = UUID()
+                                edit = item
+                            }
+                            if chat != nil, let locator = locator(item) { Button("查看来源") { source = locator } }
+                            Spacer()
+                            Button("删除", role: .destructive) { key = UUID(); delete = item }
+                        }.font(.subheadline)
                     }
                 }
-                .swipeActions { Button("删除", role: .destructive) { delete = item } }
+                if items.isEmpty && !loading && error == nil {
+                    AppEmptyState(title: "从你的偏好开始", explanation: "告诉小皮你喜欢怎样的安排，候选偏好会在这里等你确认。", symbol: "brain")
+                }
+                if loading { ProgressView().frame(maxWidth: .infinity) }
+                if cursor != nil { Button("加载更多记忆") { Task { await load(more: true) } } }
+                if let error { InlineNotice(text: error) }
             }
-            if items.isEmpty && error == nil { Text("暂无记忆").foregroundStyle(.secondary) }
-            if let error { Text(error).foregroundStyle(.secondary) }
+            .padding(20)
         }
-        .navigationTitle("记忆")
+        .background(AppStyle.background)
+        .navigationTitle("记忆").navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .refreshable { await load() }
-        .alert("编辑记忆", isPresented: Binding(get: { edit != nil }, set: { if !$0 { edit = nil } }), presenting: edit) { item in
-            TextField("记忆内容", text: $text)
-            Button("保存并启用") { let content = text; Task { await mutate(item, content: content) } }
-            Button("取消", role: .cancel) {}
+        .sheet(isPresented: Binding(get: { edit != nil }, set: { if !$0 { edit = nil } })) {
+            if let item = edit {
+                NavigationStack {
+                    Form {
+                        Section("偏好内容") {
+                            TextEditor(text: $text).frame(minHeight: 130)
+                                .accessibilityIdentifier("memory.content")
+                        }
+                        Section {
+                            Button(item.status == "candidate" ? "确认并启用" : "保存修改") {
+                                let content = text
+                                Task { if await mutate(item, content: content) { edit = nil } }
+                            }
+                            .disabled(saving || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if let error { Text(error).foregroundStyle(.secondary) }
+                        }
+                    }
+                    .navigationTitle("编辑记忆").navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { edit = nil }.disabled(saving) } }
+                    .onChange(of: text) { key = UUID() }
+                }
+                .interactiveDismissDisabled(saving)
+            }
         }
-        .confirmationDialog("删除这条记忆？", isPresented: Binding(get: { delete != nil }, set: { if !$0 { delete = nil } }), presenting: delete) { item in
-            Button("删除", role: .destructive) { Task { await mutate(item, content: nil) } }
-        } message: { _ in
-            Text("原对话和你确认过的任务会保留。")
+        .sheet(isPresented: Binding(get: { source != nil }, set: { if !$0 { source = nil } })) {
+            if let source, let chat {
+                NavigationStack {
+                    NotificationConversation(store: chat, identity: identity, target: source)
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { self.source = nil } } }
+                }
+            }
         }
+        .confirmationDialog("删除这条记忆？", isPresented: Binding(get: { delete != nil }, set: { if !$0 { delete = nil } })) {
+            if let item = delete { Button("删除", role: .destructive) { Task { _ = await mutate(item, content: nil) } } }
+        } message: { Text("原对话和独立确认的任务会保留，相关旧上下文会失效。") }
     }
 
-    private func load() async {
+    private func locator(_ item: MemoryItem) -> MessageLocator? {
+        guard let source = item.sourceRefs.first else { return nil }
+        let parts = source.split(separator: "/")
+        guard parts.count == 5, let conversation = UUID(uuidString: String(parts[2])),
+              let message = UUID(uuidString: String(parts[4])) else { return nil }
+        return MessageLocator(conversation: conversation, message: message)
+    }
+
+    private func load(more: Bool = false) async {
+        guard !loading, !more || cursor != nil else { return }
+        loading = true
+        defer { loading = false }
         do {
-            var cursor: String?
-            var result: [MemoryItem] = []
-            repeat {
-                let data = try await identity.productRequest("GET", "v1/memories" + (cursor.map { "?cursor=" + $0 } ?? ""))
-                let page = try productDecode(MemoryPage.self, from: data)
-                result.append(contentsOf: page.items)
-                cursor = page.nextCursor
-            } while cursor != nil && result.count < 512
-            items = result
+            let suffix = more ? cursor.map { "?cursor=" + $0 } ?? "" : ""
+            let data = try await identity.productRequest("GET", "v1/memories" + suffix)
+            let page = try productDecode(MemoryPage.self, from: data)
+            if more {
+                let known = Set(items.map(\.id))
+                items.append(contentsOf: page.items.filter { !known.contains($0.id) })
+            } else { items = page.items }
+            cursor = page.nextCursor
             error = nil
-        } catch { self.error = "暂时无法同步记忆。" }
+        } catch { self.error = productErrorText(error) }
     }
 
-    private func mutate(_ item: MemoryItem, content: String?) async {
+    private func mutate(_ item: MemoryItem, content: String?) async -> Bool {
+        guard !saving else { return false }
+        saving = true
+        defer { saving = false }
         do {
-            let key = UUID()
-            var body: [String: Any] = ["expected_version": item.version, "idempotency_key": key.uuidString.lowercased()]
+            var body: [String: Any] = ["expected_version":item.version,"idempotency_key":key.uuidString.lowercased()]
             if let content { body["content"] = content }
             _ = try await identity.productRequest(content == nil ? "DELETE" : "PATCH", "v1/memories/" + item.id.uuidString.lowercased(),
-                                                  payload: productBody(body), requestID: key)
+                                                 payload: productBody(body), requestID: key)
             await load()
-        } catch { self.error = "记忆已变化或连接中断，请刷新后重试。" }
+            return true
+        } catch { self.error = productErrorText(error); return false }
     }
 }
 
@@ -144,6 +201,7 @@ struct TopicPanel: View {
                 .disabled(version == nil || saving || (enabled && !tasks && !memories))
             if let message { Text(message).foregroundStyle(.secondary) }
         }
+        .disabled(version == nil || saving)
         .navigationTitle("主动建议")
         .task { await load() }
         .refreshable { await load() }
@@ -191,64 +249,84 @@ struct EventTaskForm: View {
     let identity: IdentityStore
     let conversation: UUID
     let didSave: () -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var useSteps = true
+    @State private var steps = 8000
     @State private var useHome = false
-    @State private var steps = 5000
-    @State private var days = 7
+    @State private var expiry = Date().addingTimeInterval(86400)
+    @State private var zone = TimeZone.current.identifier
+    @State private var delay = 15
     @State private var key = UUID()
-    @State private var expiry: Int64?
-    @State private var error: String?
     @State private var saving = false
-    @Environment(\.dismiss) private var dismiss
+    @State private var error: String?
+
+    private var valid: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (useSteps || useHome) &&
+            (!useSteps || (1...100000).contains(steps)) && TimeZone(identifier: zone) != nil && expiry > Date()
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("提醒内容", text: $name)
-                Section("同时满足所选条件") {
-                    Toggle("当天步数", isOn: $useSteps)
-                    if useSteps { Stepper("\(steps) 步", value: $steps, in: 500...100000, step: 500) }
-                    Toggle("进入家附近", isOn: $useHome)
-                    if useHome { Text("请先在「设备监听」登记家附近的位置。").foregroundStyle(.secondary) }
+                Section("想提醒你什么") {
+                    TextField("提醒内容", text: $name, axis: .vertical).lineLimit(2...5)
+                        .accessibilityIdentifier("task.instruction")
                 }
-                Stepper("有效期 \(days) 天", value: $days, in: 1...30)
+                Section("当天同时满足") {
+                    Toggle("当天步数", isOn: $useSteps)
+                    if useSteps { TextField("步数阈值", value: $steps, format: .number).keyboardType(.numberPad) }
+                    Toggle("进入家附近", isOn: $useHome)
+                    if useHome {
+                        Text("请先在「我的 → 健康与定位」设置家附近位置，并允许需要的系统权限。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                Section("有效范围") {
+                    DatePicker("截止时间", selection: $expiry,
+                               in: Date()...(Calendar.current.date(byAdding: .year, value: 1, to: Date()) ?? expiry))
+                    Stepper("允许迟到 \(delay) 分钟", value: $delay, in: 1...1440)
+                    Text("有效期内满足所选条件后提醒一次，结果保存在归属对话中。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Button("确认创建提醒") { Task { await save() } }
-                    .disabled(saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!useHome && !useSteps))
+                    .disabled(saving || !valid).accessibilityIdentifier("task.create")
                 if let error { Text(error).foregroundStyle(.secondary) }
             }
             .disabled(saving)
-            .navigationTitle("条件提醒")
-            .toolbar { Button("关闭") { dismiss() }.disabled(saving) }
-            .onChange(of: name) { reset() }
-            .onChange(of: useSteps) { reset() }
-            .onChange(of: steps) { reset() }
-            .onChange(of: useHome) { reset() }
-            .onChange(of: days) { reset() }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("创建条件提醒").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) } }
+            .onChange(of: name) { key = UUID() }
+            .onChange(of: useSteps) { key = UUID() }
+            .onChange(of: steps) { key = UUID() }
+            .onChange(of: useHome) { key = UUID() }
+            .onChange(of: expiry) { key = UUID() }
+            .onChange(of: zone) { key = UUID() }
+            .onChange(of: delay) { key = UUID() }
         }
+        .interactiveDismissDisabled(saving)
     }
 
-    private func reset() { key = UUID(); expiry = nil }
-
     private func save() async {
-        guard let device = identity.snapshot?.deviceID, !saving else { return }
+        guard !saving, valid, let device = identity.snapshot?.deviceID else { return }
         saving = true
         defer { saving = false }
-        let deadline = expiry ?? Int64(Date().addingTimeInterval(Double(days) * 86400).timeIntervalSince1970 * 1000)
-        expiry = deadline
         var conditions: [[String: Any]] = []
         if useSteps { conditions.append(["id":"steps","kind":"health.daily_steps","operator":"gte","value":steps]) }
         if useHome { conditions.append(["id":"home","kind":"location.entered","place_ref":"home"]) }
         do {
             _ = try await identity.productRequest("POST", "v1/tasks", payload: productBody([
                 "kind":"event","goal_kind":"notify","instruction":name,"conversation_id":conversation.uuidString.lowercased(),
-                "origin_device_id":device.uuidString.lowercased(),"expires_at_ms":deadline,"idempotency_key":key.uuidString.lowercased(),
-                "rule":["op":"all","window":["kind":"local_day","time_zone":TimeZone.current.identifier],
-                        "conditions":conditions,"emit":["kind":"once_per_window","on_new_subscription":"recheck"]]
+                "origin_device_id":device.uuidString.lowercased(),"expires_at_ms":Int64(expiry.timeIntervalSince1970 * 1000),
+                "max_delay_ms":delay * 60000,"idempotency_key":key.uuidString.lowercased(),
+                "rule":["op":"all","window":["kind":"local_day","time_zone":zone],"conditions":conditions,
+                        "emit":["kind":"once_per_window","on_new_subscription":"recheck"]]
             ]), requestID: key)
             didSave()
             dismiss()
-        } catch { self.error = "暂时无法创建提醒。可以用相同设置重试。" }
+        } catch { self.error = productErrorText(error) }
     }
 }
 

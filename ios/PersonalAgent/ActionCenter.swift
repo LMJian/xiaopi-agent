@@ -312,6 +312,7 @@ struct ActionCenter: View {
                         }
                     }
                 }
+                .accessibilityIdentifier("approval." + item.id.uuidString)
             }
         }
     }
@@ -320,7 +321,10 @@ struct ActionCenter: View {
         List {
             pendingApprovals
             Section("待设备执行") {
-                ForEach(inbox.commands) { item in Button(item.arguments.title) { command = item } }
+                ForEach(inbox.commands) { item in
+                    Button(item.arguments.title) { command = item }
+                        .accessibilityIdentifier("calendar.command." + item.id.uuidString)
+                }
             }
             Section("此设备的日历操作") {
                 ForEach(inbox.records) { item in
@@ -363,7 +367,13 @@ struct ActionCenter: View {
                 Button("取消", role: .cancel) {}
             } message: { _ in Text("请填写你在系统日历中核对到的情况。") }
             .navigationTitle("审批与设备")
-            .toolbar { Button("关闭") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { Task { await inbox.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("刷新待处理事项").disabled(inbox.busy)
+                }
+                ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() } }
+            }
             .refreshable { await inbox.refresh() }
             .task(id: chat.approvalListRevision) { await inbox.refresh() }
             .onChange(of: inbox.approvals.map(\.id)) { _, ids in
