@@ -61,7 +61,7 @@ func TestAcceptanceReminderApprovalRollback(t *testing.T) {
 	check(t, err)
 	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_REMINDER"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	list, err := s.Approvals(ctx, user, "pending", "")
 	check(t, err)
 	approval := list["items"].([]Approval)[0]
@@ -102,7 +102,7 @@ func TestAcceptanceCalendarPublishFailureAndRetry(t *testing.T) {
 	_, err = s.Result(ctx, device, cmd.ID, CommandResult{Operation: cmd.Operation, Digest: cmd.Digest,
 		State: "succeeded", Result: Object{"status": "synthetic-write"}, Key: id()})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	first, err := s.runtime.Claim(ctx, "control")
 	check(t, err)
 	if first == nil || first.Kind != "publish" {
@@ -190,7 +190,7 @@ func TestAcceptanceFanoutFailureKeepsOtherSubscription(t *testing.T) {
 		acceptanceCount(t, ctx, s, `SELECT count(*) FROM task_occurrences WHERE task_id=$1`, good) != 1 {
 		t.Fatal("partial fanout did not isolate a failed dispatch")
 	}
-	work(t, ctx, s, "agent", s.EventRun)
+	work(t, ctx, s, "agent-shared", s.EventRun)
 	work(t, ctx, s, "control", s.Publish)
 	done, err := s.Task(ctx, user, good)
 	check(t, err)
@@ -207,9 +207,9 @@ func TestAcceptanceParallelConversationDraftFencing(t *testing.T) {
 	check(t, err)
 	b, err := s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "second synthetic request"})
 	check(t, err)
-	left, err := s.runtime.Claim(ctx, "agent")
+	left, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
-	right, err := s.runtime.Claim(ctx, "agent")
+	right, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if left == nil || right == nil || left.RunID != a.RunID || right.RunID != b.RunID {
 		t.Fatal("same conversation did not get independent calculation slots")
@@ -252,7 +252,7 @@ func TestAcceptanceTopicQuietConflictAndIndependentTask(t *testing.T) {
 	check(t, err)
 	task := acceptanceReminder(t, ctx, s, user, device, conv.ID, acceptanceStepRule)
 	check(t, s.maintain(ctx))
-	empty, err := s.runtime.Claim(ctx, "agent")
+	empty, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if empty != nil {
 		t.Fatal("proactive topic ran without consent")
@@ -269,7 +269,7 @@ func TestAcceptanceTopicQuietConflictAndIndependentTask(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE task_id=$1`, topic.ID)
 	check(t, err)
 	check(t, s.maintain(ctx))
-	empty, err = s.runtime.Claim(ctx, "agent")
+	empty, err = s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if empty != nil || acceptanceCount(t, ctx, s, `SELECT count(*) FROM candidates WHERE task_id=$1`, topic.ID) != 0 {
 		t.Fatal("quiet hours created proactive work")
@@ -288,7 +288,7 @@ func TestAcceptanceSnapshotPaginationAndReplay(t *testing.T) {
 	conv, waiting, _ := acceptanceCalendar(t, ctx, s, user)
 	next, err := s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic draft"})
 	check(t, err)
-	l, err := s.runtime.Claim(ctx, "agent")
+	l, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if l == nil || l.RunID != next.RunID {
 		t.Fatal("draft fixture has no active Run")
@@ -350,7 +350,7 @@ func TestAcceptanceMemoryVersionFencesReviewAndSource(t *testing.T) {
 	check(t, err)
 	_, err = s.Post(ctx, user, source.ID, PostMessage{ClientID: id(), Content: "my synthetic preference"})
 	check(t, err)
-	lease, err := s.runtime.Claim(ctx, "agent")
+	lease, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if lease == nil {
 		t.Fatal("missing memory source Run")
@@ -372,7 +372,7 @@ func TestAcceptanceMemoryVersionFencesReviewAndSource(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE task_id=$1`, topic.ID)
 	check(t, err)
 	check(t, s.maintain(ctx))
-	work(t, ctx, s, "agent", s.Proactive)
+	work(t, ctx, s, "agent-shared", s.Proactive)
 	var candidate, reviewRun string
 	check(t, s.pool.QueryRow(ctx, `SELECT id::text,run_id::text FROM candidates WHERE task_id=$1 AND state='deferred'`, topic.ID).Scan(&candidate, &reviewRun))
 	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM context_manifests WHERE run_id=$1 AND memory_id=$2 AND memory_version=$3`, reviewRun, memory.ID, memory.Version) != 1 {
@@ -380,19 +380,21 @@ func TestAcceptanceMemoryVersionFencesReviewAndSource(t *testing.T) {
 	}
 	_, err = s.pool.Exec(ctx, `UPDATE jobs SET available_at=now()-interval '1 second' WHERE run_id=$1 AND state='queued'`, reviewRun)
 	check(t, err)
-	work(t, ctx, s, "agent", s.Proactive)
+	work(t, ctx, s, "agent-shared", s.Proactive)
 	mainConv, err := s.CreateConversation(ctx, user, id())
 	check(t, err)
 	main, err := s.Post(ctx, user, mainConv.ID, PostMessage{ClientID: id(), Content: "fixture preference original"})
 	check(t, err)
-	reader, err := s.runtime.Claim(ctx, "agent")
+	reader, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if reader == nil || reader.RunID != main.RunID {
 		t.Fatal("missing original Main context reader")
 	}
-	facts, err := s.memoryContext(ctx, *reader, "fixture preference")
+	facts, _, _, err := s.mainContext(ctx, *reader, mainConv.ID, main.UserMessageID, 1, nil)
 	check(t, err)
-	if len(facts) != 1 || facts[0] != memory.Content {
+	encodedFacts, err := json.Marshal(facts)
+	check(t, err)
+	if !strings.Contains(string(encodedFacts), memory.Content) {
 		t.Fatalf("Main did not read current preference: %#v", facts)
 	}
 	wait, cp, err := s.runtime.PrepareWait(ctx, *reader, "memory-fixture", "approval")
@@ -410,7 +412,7 @@ func TestAcceptanceMemoryVersionFencesReviewAndSource(t *testing.T) {
 	if run.State != "canceled" || acceptanceCount(t, ctx, s, `SELECT count(*) FROM checkpoints WHERE run_id=$1::text`, main.RunID) != 0 {
 		t.Fatal("stale Main context retained its in-flight checkpoint")
 	}
-	if _, err = s.memoryContext(ctx, *reader, "fixture preference"); !errors.Is(err, fault.Conflict) {
+	if _, _, _, err = s.mainContext(ctx, *reader, mainConv.ID, main.UserMessageID, 1, nil); err == nil {
 		t.Fatalf("old run read memory after correction: %v", err)
 	}
 	work(t, ctx, s, "control", s.Publish)
@@ -456,7 +458,7 @@ func TestAcceptanceNewWatchReferenceRechecksWithoutReplay(t *testing.T) {
 	_, err = s.Ingest(ctx, device, []DeviceEvent{match})
 	check(t, err)
 	work(t, ctx, s, "control", s.Dispatch)
-	work(t, ctx, s, "agent", s.EventRun)
+	work(t, ctx, s, "agent-shared", s.EventRun)
 	// The first reminder has already claimed this window, but its output has not committed.
 	fresh := acceptanceReminder(t, ctx, s, user, device, conv.ID, acceptanceStepRule)
 	updated := acceptanceConfig(t, ctx, s, device)
@@ -492,7 +494,7 @@ func TestAcceptanceNewWatchReferenceRechecksWithoutReplay(t *testing.T) {
 		check(t, err)
 		check(t, s.runtime.Finish(ctx, *lease, nil, nil))
 	}
-	work(t, ctx, s, "agent", s.EventRun)
+	work(t, ctx, s, "agent-shared", s.EventRun)
 	work(t, ctx, s, "control", s.Publish)
 	for _, tid := range []string{old, fresh} {
 		if acceptanceCount(t, ctx, s, `SELECT count(*) FROM task_occurrences WHERE task_id=$1 AND state='succeeded'`, tid) != 1 {
@@ -550,14 +552,14 @@ func TestAcceptanceProactiveSuppressionBeforeDelivery(t *testing.T) {
 			if acceptanceCount(t, ctx, s, `SELECT count(*) FROM task_occurrences WHERE task_id=$1`, topic.ID) != 1 {
 				t.Fatal("concurrent schedule exceeded the topic quota")
 			}
-			work(t, ctx, s, "agent", s.Proactive)
+			work(t, ctx, s, "agent-shared", s.Proactive)
 			var run, conv, grant string
 			check(t, s.pool.QueryRow(ctx, `SELECT q.run_id::text,t.conversation_id::text,ts.grant_id::text
               FROM candidates q JOIN tasks t ON t.id=q.task_id JOIN topic_settings ts ON ts.task_id=t.id WHERE q.task_id=$1`, topic.ID).
 				Scan(&run, &conv, &grant))
 			_, err = s.pool.Exec(ctx, `UPDATE jobs SET available_at=now()-interval '1 second' WHERE run_id=$1 AND state='queued'`, run)
 			check(t, err)
-			work(t, ctx, s, "agent", s.Proactive)
+			work(t, ctx, s, "agent-shared", s.Proactive)
 			steps := acceptanceCount(t, ctx, s, `SELECT count(*) FROM model_steps WHERE run_id=$1`, run)
 			switch change {
 			case "expiry":
@@ -592,7 +594,7 @@ func TestAcceptanceDisabledNotificationsStillPublishChat(t *testing.T) {
 	check(t, err)
 	run, err := s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic chat with push disabled"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM messages WHERE source_run_id=$1 AND role='assistant'`, run.RunID) != 1 ||
 		acceptanceCount(t, ctx, s, `SELECT count(*) FROM notifications WHERE user_id=$1`, user.UserID) != 0 {
@@ -606,7 +608,7 @@ func TestAcceptanceDeletingAccountFencesInFlightPublication(t *testing.T) {
 	check(t, err)
 	run, err := s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic queued private content"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	publication, err := s.runtime.Claim(ctx, "control")
 	check(t, err)
 	if publication == nil || publication.Kind != "publish" {
@@ -642,7 +644,8 @@ func TestAcceptanceMainPreservesAcceptedLongMultilingualInput(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			return nil, err
 		}
-		if len(request.Messages) != 2 || request.Messages[1].Role != "user" || request.Messages[1].Content != input {
+		if len(request.Messages) != 3 || request.Messages[0].Role != "system" || request.Messages[1].Role != "system" ||
+			!strings.HasPrefix(request.Messages[1].Content, "Current input server time: ") || request.Messages[2].Role != "user" || request.Messages[2].Content != input {
 			return nil, errors.New("the model did not receive the complete accepted input")
 		}
 		observed = true
@@ -653,7 +656,7 @@ func TestAcceptanceMainPreservesAcceptedLongMultilingualInput(t *testing.T) {
 
 	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: input})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "")
 	check(t, err)

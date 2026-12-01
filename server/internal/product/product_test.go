@@ -110,6 +110,16 @@ func work(t *testing.T, ctx context.Context, s *Service, queue string, handler j
 	t.Helper()
 	lease, err := s.runtime.Claim(ctx, queue)
 	check(t, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for lease == nil && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+		lease, err = s.runtime.Claim(ctx, queue)
+		check(t, err)
+	}
 	if lease == nil {
 		t.Fatal("expected work item for " + queue)
 	}
@@ -153,7 +163,7 @@ func TestMVPChatReplayAndDeletion(t *testing.T) {
 	if _, err = s.Post(ctx, user, conversation.ID, post); !errors.Is(err, fault.Conflict) {
 		t.Fatalf("changed body: %v", err)
 	}
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	var fragments int
 	check(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM draft_fragments WHERE run_id=$1`, accepted.RunID).Scan(&fragments))
 	if fragments != 2 {
@@ -199,7 +209,7 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 	check(t, err)
 	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_CALENDAR 2027年1月2日 17:30 开始，17:35 结束，使用北京时间"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	approvals, err := s.Approvals(ctx, user, "pending", "")
 	check(t, err)
 	items := approvals["items"].([]Approval)
@@ -244,7 +254,7 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 	if task := tasks["items"].([]Task)[0]; task.Lifecycle != "completed" {
 		t.Fatalf("operation result did not complete task: %#v", task)
 	}
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 	saved, err := s.Snapshot(ctx, user, conversation.ID, "")
 	check(t, err)
@@ -254,15 +264,15 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 }
 
 func TestMVPCalendarCancelWithdrawsApproval(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+	for _, runtimeCancel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("runtimeCancel=%t", runtimeCancel), func(t *testing.T) {
 			ctx, s, user, device := fixture(t)
 			conversation, err := s.CreateConversation(ctx, user, id())
 			check(t, err)
 			input := PostMessage{ClientID: id(), Content: "TEST_CALENDAR 2027-01-02 20:00–20:05 UTC"}
 			result, err := s.Post(ctx, user, conversation.ID, input)
 			check(t, err)
-			work(t, ctx, s, "agent", s.Main)
+			work(t, ctx, s, "agent-shared", s.Main)
 			before, err := s.Approvals(ctx, user, "pending", "")
 			check(t, err)
 			items := before["items"].([]Approval)
@@ -272,7 +282,7 @@ func TestMVPCalendarCancelWithdrawsApproval(t *testing.T) {
 
 			run, err := s.runtime.Get(ctx, user, result.RunID)
 			check(t, err)
-			if legacy {
+			if runtimeCancel {
 				check(t, s.runtime.Cancel(ctx, user, run.ID, run.Version))
 			} else {
 				check(t, s.CancelRun(ctx, user, run.ID, run.Version))
@@ -286,7 +296,7 @@ func TestMVPCalendarCancelWithdrawsApproval(t *testing.T) {
 			if len(after["items"].([]Approval)) != 0 || len(historyItems) != 1 || historyItems[0].State != "canceled" {
 				t.Fatalf("wrong pending or historical state: %#v / %#v", after, history)
 			}
-			if !legacy {
+			if !runtimeCancel {
 				var approval, op string
 				check(t, s.pool.QueryRow(ctx, `SELECT a.state,o.state FROM approvals a
 					JOIN tool_operations o ON o.id=a.operation_id WHERE a.id=$1`, items[0].ID).Scan(&approval, &op))
@@ -341,7 +351,7 @@ func TestMVPListenerEventAndProactive(t *testing.T) {
 	_, err = s.Receipt(ctx, device, ListenerReceipt{Seq: 1, Revision: installed.Revision, Results: []WatchResult{{ID: in.Watch, State: "running"}}})
 	check(t, err)
 	work(t, ctx, s, "control", s.Dispatch)
-	work(t, ctx, s, "agent", s.EventRun)
+	work(t, ctx, s, "agent-shared", s.EventRun)
 	before, err := s.Task(ctx, user, task["task_id"].(string))
 	check(t, err)
 	if before.Lifecycle != "open" {
@@ -363,12 +373,12 @@ func TestMVPListenerEventAndProactive(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE task_id=$1`, topic.ID)
 	check(t, err)
 	check(t, s.maintain(ctx))
-	work(t, ctx, s, "agent", s.Proactive)
+	work(t, ctx, s, "agent-shared", s.Proactive)
 	var deferred, parentRun string
 	check(t, s.pool.QueryRow(ctx, `SELECT id::text,run_id::text FROM candidates WHERE task_id=$1 AND state='deferred'`, topic.ID).Scan(&deferred, &parentRun))
 	_, err = s.pool.Exec(ctx, `UPDATE jobs SET available_at=now()-interval '1 second' WHERE run_id=$1 AND state='queued'`, parentRun)
 	check(t, err)
-	work(t, ctx, s, "agent", s.Proactive)
+	work(t, ctx, s, "agent-shared", s.Proactive)
 	work(t, ctx, s, "control", s.Publish)
 	var message, candidate string
 	check(t, s.pool.QueryRow(ctx, `SELECT message_id::text,id::text FROM candidates WHERE task_id=$1 AND state='published'`, topic.ID).Scan(&message, &candidate))
@@ -395,7 +405,7 @@ func TestMVPMainReminderRequiresApproval(t *testing.T) {
 	check(t, err)
 	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_REMINDER"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	tasks, err := s.Tasks(ctx, user, "")
 	check(t, err)
 	if len(tasks["items"].([]Task)) != 0 {
@@ -422,7 +432,7 @@ func TestMVPMainReminderRequiresApproval(t *testing.T) {
 	if len(commands["items"].([]Command)) != 0 {
 		t.Fatal("reminder approval created a device write command")
 	}
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 }
 
@@ -432,7 +442,7 @@ func TestMVPAccountEraseFencesDelivery(t *testing.T) {
 	check(t, err)
 	_, err = s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic private input"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	_, err = s.SaveNotificationToken(ctx, device, NotificationToken{Token: strings.Repeat("a", 64), Environment: "sandbox", AppVersion: "fixture"})
 	check(t, err)
 	check(t, s.auth.DeleteAccount(ctx, user))
@@ -479,7 +489,7 @@ func TestMVPNotificationRetryKeepsMessage(t *testing.T) {
 	check(t, err)
 	_, err = s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic notification"})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 	lease, err := s.runtime.Claim(ctx, "control")
 	check(t, err)

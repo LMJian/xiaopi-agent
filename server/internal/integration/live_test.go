@@ -98,7 +98,7 @@ func TestLiveBudget(t *testing.T) {
 	}
 	_, r, p := setup(t)
 	rid := create(t, r, p, spec("live"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	key := os.Getenv("DEEPSEEK_API_KEY")
 	if key == "" {
 		t.Fatal("personal key required")

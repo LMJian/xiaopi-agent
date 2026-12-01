@@ -35,12 +35,13 @@ func Serve(ctx context.Context, addr string, pool *pgxpool.Pool, key []byte) err
 	rt := agent.New(pool, a, key)
 	business := product.New(pool, a, rt, key)
 	workers := &jobs.Workers{Backend: rt, Handlers: map[string]jobs.Handler{
-		"run/main-v1":      business.Main,
-		"run/event-v1":     business.EventRun,
-		"run/proactive-v1": business.Proactive,
-		"dispatch":         business.Dispatch,
-		"publish":          business.Publish,
-		"notify":           business.Notify,
+		"run/main":             business.Main,
+		"run/event-v1":         business.EventRun,
+		"run/proactive-v1":     business.Proactive,
+		"run/weekly-review-v1": business.GoalReview,
+		"dispatch":             business.Dispatch,
+		"publish":              business.Publish,
+		"notify":               business.Notify,
 		"account_erase": func(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			if err := business.Erase(ctx, l.UserID); err != nil {
 				return nil, err
@@ -62,7 +63,7 @@ func Serve(ctx context.Context, addr string, pool *pgxpool.Pool, key []byte) err
 			c.JSON(503, map[string]any{"code": "dependency_unavailable", "message": "database or schema not ready", "request_id": c.GetString("request_id"), "retryable": true})
 			return
 		}
-		c.JSON(200, map[string]any{"status": "ready", "schema_version": 7})
+		c.JSON(200, map[string]any{"status": "ready", "schema_version": 11})
 	})
 	done := make(chan error, 1)
 	go func() { done <- h.Run() }()

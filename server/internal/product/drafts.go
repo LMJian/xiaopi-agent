@@ -101,6 +101,9 @@ func (d *draftWriter) append(ctx context.Context, delta string) error {
 		return err == nil, err
 	})
 	if err == nil {
+		if d.text == "" {
+			jobs.Observe(jobs.WithObservation(ctx, d.lease), "draft_first_committed", "draft_version", d.version, "fragment_seq", 1)
+		}
 		d.text = full
 	}
 	return err

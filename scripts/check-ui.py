@@ -22,6 +22,7 @@ OUTPUT.mkdir(parents=True, exist_ok=True)
 parser = argparse.ArgumentParser()
 parser.add_argument('--read-models', action='store_true')
 parser.add_argument('--serve', action='store_true')
+parser.add_argument('--only-test')
 parser.add_argument('--simulator', help='Use an explicitly supplied clean test simulator; by default create a disposable iPhone')
 args = parser.parse_args()
 env = os.environ.copy()
@@ -141,11 +142,14 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         xctestrun.write_bytes(plistlib.dumps(plan))
                         result = OUTPUT / ('ui-results-' + str(int(time.time())) + '.xcresult')
                         run(['xcodebuild','test-without-building','-xctestrun',xctestrun,'-destination','id='+args.simulator,
-                             '-resultBundlePath',result,'-parallel-testing-enabled','NO'], 'ui-tests', timeout=1200)
+                             '-resultBundlePath',result,'-parallel-testing-enabled','NO'] + (['-only-testing:PersonalAgentUITests/PersonalAgentUITests/'+args.only_test] if args.only_test else []), 'ui-tests', timeout=1200)
                         with urllib.request.urlopen(ready['control_url'] + '/status', timeout=5) as response:
                             outcome = json.load(response)
+                        container = Path(run(['xcrun','simctl','get_app_container',args.simulator,'app.personalagent.ios','data'],'app-container').read_text().strip())
+                        export_files = list((container/'tmp'/'XiaopiMemoryExports').rglob('*.md'))
+                        assert not export_files, 'temporary export file survived share/account cleanup'
                         summary = {'simulator_end_to_end':'passed','result_bundle':str(result),
-                                   'model':'deterministic HTTP fixture','persisted_after_account_deletion':outcome}
+                                   'model':'deterministic HTTP fixture','export_temp_files':len(export_files),'selected_test':args.only_test,'final_fixture_counts':outcome}
                         (OUTPUT / 'ui-outcome.json').write_text(json.dumps(summary, indent=2))
                         print(json.dumps(summary))
         finally:

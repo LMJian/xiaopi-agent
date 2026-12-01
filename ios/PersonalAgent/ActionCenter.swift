@@ -98,13 +98,17 @@ private final class CalendarInbox: ObservableObject {
     @Published private(set) var records: [CalendarRecord] = []
     @Published private(set) var error: String?
     @Published private(set) var busy = false
+    @Published private(set) var approvalsCursor: String?
+    @Published private(set) var loadingApprovals = false
     private var refreshRevision = 0
     private let identity: IdentityStore
+    private let operationFilter: UUID?
     private let calendar = EKEventStore()
     private let path: URL
 
-    init(identity: IdentityStore, account: UUID) {
+    init(identity: IdentityStore, account: UUID, operationFilter: UUID?) {
         self.identity = identity
+        self.operationFilter = operationFilter
         path = identity.localProductDirectory(account).appendingPathComponent("calendar.json")
         if let data = try? Data(contentsOf: path),
            let saved = try? JSONDecoder().decode([CalendarRecord].self, from: data) {
@@ -142,10 +146,13 @@ private final class CalendarInbox: ObservableObject {
     func refresh() async {
         refreshRevision += 1
         let revision = refreshRevision
+        loadingApprovals = false
         do {
             let data = try await identity.productRequest("GET", "v1/approvals?state=pending")
             guard revision == refreshRevision, !Task.isCancelled else { return }
-            approvals = try decode(PermissionPage.self, data).items
+            let page = try decode(PermissionPage.self, data)
+            approvals = page.items
+            approvalsCursor = page.nextCursor
             let device = try deviceBase()
             let commandData = try await identity.productRequest("GET", device, device: true)
             guard revision == refreshRevision, !Task.isCancelled else { return }
@@ -156,7 +163,8 @@ private final class CalendarInbox: ObservableObject {
             var pending: [OperationFact] = []
             let ids = Set(history.items.filter { $0.state == "allowed" }.map { $0.operationId }
                           + records.map { $0.command.operationId })
-            for id in ids.prefix(32) {
+            let selected = operationFilter.map { [$0] } ?? Array(ids.sorted { $0.uuidString < $1.uuidString }.prefix(32))
+            for id in selected {
                 guard revision == refreshRevision, !Task.isCancelled else { return }
                 let fact = try decode(OperationFact.self, await identity.productRequest("GET", "v1/operations/" + id.uuidString.lowercased()))
                 if fact.state == "unknown" || fact.disputed { pending.append(fact) }
@@ -167,6 +175,25 @@ private final class CalendarInbox: ObservableObject {
         } catch {
             guard revision == refreshRevision, !Task.isCancelled else { return }
             self.error = "暂时无法读取审批或设备命令。"
+        }
+    }
+
+    func loadMoreApprovals() async {
+        guard !loadingApprovals, let cursor = approvalsCursor else { return }
+        let revision = refreshRevision
+        loadingApprovals = true
+        defer { if revision == refreshRevision { loadingApprovals = false } }
+        do {
+            let data = try await identity.productRequest("GET", "v1/approvals?state=pending&cursor=" + cursor)
+            guard revision == refreshRevision, approvalsCursor == cursor, !Task.isCancelled else { return }
+            let page = try decode(PermissionPage.self, data)
+            let existing = Set(approvals.map(\.id))
+            approvals.append(contentsOf: page.items.filter { !existing.contains($0.id) })
+            approvalsCursor = page.nextCursor
+            error = nil
+        } catch {
+            guard revision == refreshRevision, !Task.isCancelled else { return }
+            self.error = "暂时无法读取更多审批，请重试。"
         }
     }
 
@@ -293,16 +320,18 @@ struct ActionCenter: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var chat: ConversationStore
     let didChangeTasks: () -> Void
+    let operationFilter: UUID?
 
-    init(identity: IdentityStore, account: UUID, chat: ConversationStore, didChangeTasks: @escaping () -> Void) {
+    init(identity: IdentityStore, account: UUID, chat: ConversationStore, didChangeTasks: @escaping () -> Void, operationFilter: UUID? = nil) {
         self.chat = chat
         self.didChangeTasks = didChangeTasks
-        _inbox = StateObject(wrappedValue: CalendarInbox(identity: identity, account: account))
+        self.operationFilter = operationFilter
+        _inbox = StateObject(wrappedValue: CalendarInbox(identity: identity, account: account, operationFilter: operationFilter))
     }
 
     private var pendingApprovals: some View {
         Section("等待确认") {
-            ForEach(inbox.approvals) { item in
+            ForEach(inbox.approvals.filter { operationFilter == nil || $0.operationId == operationFilter }) { item in
                 Button { approval = item } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title)
@@ -314,6 +343,11 @@ struct ActionCenter: View {
                 }
                 .accessibilityIdentifier("approval." + item.id.uuidString)
             }
+            if inbox.approvalsCursor != nil {
+                Button("加载更多审批") { Task { await inbox.loadMoreApprovals() } }
+                    .disabled(inbox.loadingApprovals)
+                    .accessibilityIdentifier("approval.loadMore")
+            }
         }
     }
 
@@ -321,13 +355,13 @@ struct ActionCenter: View {
         List {
             pendingApprovals
             Section("待设备执行") {
-                ForEach(inbox.commands) { item in
+                ForEach(inbox.commands.filter { operationFilter == nil || $0.operationId == operationFilter }) { item in
                     Button(item.arguments.title) { command = item }
                         .accessibilityIdentifier("calendar.command." + item.id.uuidString)
                 }
             }
             Section("此设备的日历操作") {
-                ForEach(inbox.records) { item in
+                ForEach(inbox.records.filter { operationFilter == nil || $0.command.operationId == operationFilter }) { item in
                     VStack(alignment: .leading) {
                         Text(item.command.arguments.title)
                         Text(item.state == "succeeded" ? (item.uploaded ? "已写入并回传" : "已写入，待回传") :
@@ -339,7 +373,7 @@ struct ActionCenter: View {
             }
             if !inbox.unresolved.isEmpty {
                 Section("结果核对") {
-                    ForEach(inbox.unresolved) { fact in
+                    ForEach(inbox.unresolved.filter { operationFilter == nil || $0.operationId == operationFilter }) { fact in
                         VStack(alignment: .leading) {
                             Text(fact.disputed ? "设备结果与已登记结果冲突" : "日历写入结果不明确")
                             if fact.resultProvenance == "user_confirmed" { Text("来源为用户核对").font(.caption) }

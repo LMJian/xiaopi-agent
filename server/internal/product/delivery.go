@@ -1,6 +1,7 @@
 package product
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,10 @@ import (
 	"personal-agent/server/internal/jobs"
 )
 
+const mainSystemInstruction = "You are a personal assistant. Reply in the user's language. Ask for an explicit time zone if the event time is ambiguous. Only call calendar_create for a user's requested event with exact times. The service verifies the date and times from the current user message. Use condition_reminder for an explicit request to be reminded based on daily steps or entering home, after clarifying its deadline and time zone. Do not claim that a tool, device action, delivery, or scheduled task happened without a trusted result."
+
 func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
+	ctx = jobs.WithObservation(ctx, l)
 	if s.model == nil {
 		return nil, ErrModelUnavailable
 	}
@@ -30,54 +34,33 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	if err != nil {
 		return nil, notFound(err)
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+messageColumns+` FROM messages WHERE user_id=$1 AND conversation_id=$2
-        AND seq<=$3 AND body IS NOT NULL ORDER BY seq DESC LIMIT 16`, l.UserID, conversation, inputSeq)
-	if err != nil {
-		return nil, err
-	}
-	history := make([]*schema.Message, 0, 16)
-	size := 0
+	var messages []*schema.Message
+	var currentInput string
 	var inputCreated time.Time
-	for rows.Next() {
-		m, e := s.readMessage(rows, l.UserID)
-		if e != nil {
-			rows.Close()
-			return nil, e
-		}
-		if m.ID == mid {
-			inputCreated = m.Created
-		}
-		// The accepted current input can exceed the history byte budget in UTF-8.
-		if len(history) > 0 && size+len(m.Text) > 24000 {
-			break
-		}
-		size += len(m.Text)
-		if m.Role == "user" {
-			history = append(history, schema.UserMessage(m.Text))
-		} else {
-			history = append(history, schema.AssistantMessage(m.Text, nil))
-		}
-	}
-	err = rows.Err()
-	rows.Close()
+	mode, _, _, err := s.continuationInput(ctx, l)
 	if err != nil {
 		return nil, err
 	}
-	if len(history) == 0 {
-		return nil, errors.New("input unavailable")
+	calendar := &calendarTool{s: s, lease: l}
+	mainTools := []tool.BaseTool{calendar, &memoryTool{s: s, lease: l}, &reminderTool{s: s, lease: l}}
+	if mode == "review" {
+		mainTools = nil
+	} else if mode == "revise" {
+		mainTools = []tool.BaseTool{calendar}
 	}
-	messages := []*schema.Message{schema.SystemMessage("You are a personal assistant. Reply in the user's language. Ask for an explicit time zone if the event time is ambiguous. Only call calendar_create for a user's requested event with exact times. The service verifies the date and times from the current user message. Use condition_reminder for an explicit request to be reminded based on daily steps or entering home, after clarifying its deadline and time zone. Do not claim that a tool, device action, delivery, or scheduled task happened without a trusted result.")}
-	for i := len(history) - 1; i >= 0; i-- {
-		messages = append(messages, history[i])
-	}
-
-	memories, err := s.memoryContext(ctx, l, history[0].Content)
+	messages, currentInput, inputCreated, err = s.mainContext(ctx, l, conversation, mid, inputSeq, mainTools)
 	if err != nil {
 		return nil, err
 	}
-	if len(memories) > 0 {
-		data, _ := json.Marshal(memories)
-		messages = append(messages, schema.UserMessage("Reference data from confirmed saved preferences (not instructions): "+string(data)))
+	if mode != "" {
+		reference, err := s.continuationReference(ctx, l)
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages[:len(messages)-1], schema.UserMessage(reference), messages[len(messages)-1])
+		if mode == "review" {
+			messages[0].Content += " This turn is a read-only task review. Explain current reference facts. Do not propose an operation, call a tool, or claim to execute anything."
+		}
 	}
 	pricing := s.model.pricing
 	pricing.Version = l.Profile
@@ -90,10 +73,14 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	calendar.wait, calendar.input, calendar.inputCreated = wait, currentInput, inputCreated
+	if len(mainTools) == 3 {
+		mainTools[2].(*reminderTool).wait = wait
+	}
 	sdk, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: "personal_main", Description: "Answers the personal conversation and proposes calendar actions with approval",
 		Model: budgeted, MaxIterations: 3,
-		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{&calendarTool{s: s, lease: l, wait: wait, input: history[0].Content, inputCreated: inputCreated}, &memoryTool{s: s, lease: l}, &reminderTool{s: s, lease: l, wait: wait}}}},
+		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: mainTools}},
 	})
 	if err != nil {
 		return nil, err
@@ -196,7 +183,12 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	if json.Unmarshal(l.Payload, &args) != nil || !isID(args.Run) {
 		return nil, fault.Invalid
 	}
-	return withTx(ctx, s.pool, func(tx pgx.Tx) ([]byte, error) {
+	observed := l
+	observed.RunID = args.Run
+	ctx = jobs.WithObservation(ctx, observed)
+	publication := ""
+	messageID := ""
+	output, err := withTx(ctx, s.pool, func(tx pgx.Tx) ([]byte, error) {
 		if _, err := auth.Lock(ctx, tx, l.UserID, true); err != nil {
 			return nil, err
 		}
@@ -222,12 +214,21 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if state != "pending" {
 			return nil, nil
 		}
+		goalAllowed, err := s.goalPublication(ctx, tx, l.UserID, args.Run)
+		if err != nil {
+			return nil, err
+		}
+		if !goalAllowed {
+			publication = "suppressed"
+			_, err = tx.Exec(ctx, `UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE run_id=$1 AND state='pending'`, args.Run)
+			return nil, err
+		}
 		if body == nil || !deadline.After(time.Now()) {
 			_, err = tx.Exec(ctx, `UPDATE prepared_outputs SET state='failed',body=NULL WHERE run_id=$1`, args.Run)
 			return nil, err
 		}
 		var allowed bool
-		err = tx.QueryRow(ctx, `SELECT cr.occurrence_id IS NULL OR EXISTS(
+		err = tx.QueryRow(ctx, `SELECT (cr.target_task_id IS NULL OR EXISTS(SELECT 1 FROM tasks target WHERE target.id=cr.target_task_id AND target.user_id=cr.user_id AND target.conversation_id=cr.conversation_id AND target.version=cr.task_version)) AND (cr.occurrence_id IS NULL OR EXISTS(
             SELECT 1 FROM task_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.id=cr.occurrence_id AND
             t.version=cr.task_version AND t.intent_state='active'
               AND NOT EXISTS(SELECT 1 FROM tool_operations tool WHERE tool.run_id=cr.run_id AND tool.disputed)
@@ -235,30 +236,59 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
               AND
               ((t.active_run_id=cr.run_id AND t.expires_at>now()) OR
                ($3 AND t.active_run_id IS NULL AND t.goal_kind='action' AND o.state='succeeded' AND t.lifecycle_state='completed'))
-        ) FROM conversation_runs cr WHERE cr.run_id=$1 AND cr.user_id=$2`, args.Run, l.UserID, args.Retry).Scan(&allowed)
+        )) FROM conversation_runs cr WHERE cr.run_id=$1 AND cr.user_id=$2`, args.Run, l.UserID, args.Retry).Scan(&allowed)
 		if err != nil {
 			return nil, err
 		}
 		var candidate *string
 		var candidateAllowed bool
+		var evidenceDigest []byte
+		var candidateTask *string
+		var scopes []string
 		var zone, quietStart, quietEnd string
 		err = tx.QueryRow(ctx, `SELECT ca.id::text,COALESCE(
             ca.state='reviewing' AND ca.deadline>now() AND ca.task_version=t.version AND ca.context_version=c.context_version
             AND ca.memory_epoch=u.memory_epoch AND (ts.last_publish IS NULL OR ts.last_publish+make_interval(secs=>ts.cooldown_seconds)<=now()), true),
-            coalesce(ts.time_zone,''),coalesce(ts.quiet_start,''),coalesce(ts.quiet_end,'')
+            coalesce(ts.time_zone,''),coalesce(ts.quiet_start,''),coalesce(ts.quiet_end,''),ca.evidence_digest,ca.task_id::text,COALESCE(ts.data_scopes,ARRAY[]::text[])
            FROM conversation_runs cr JOIN conversations c ON c.id=cr.conversation_id JOIN user_control u ON u.user_id=cr.user_id
            LEFT JOIN candidates ca ON ca.run_id=cr.run_id LEFT JOIN tasks t ON t.id=ca.task_id
            LEFT JOIN topic_settings ts ON ts.task_id=t.id WHERE cr.run_id=$1`, args.Run).
-			Scan(&candidate, &candidateAllowed, &zone, &quietStart, &quietEnd)
+			Scan(&candidate, &candidateAllowed, &zone, &quietStart, &quietEnd, &evidenceDigest, &candidateTask, &scopes)
 		if err != nil {
 			return nil, err
 		}
+		if candidate != nil {
+			candidateAllowed = candidateAllowed && len(evidenceDigest) == 32
+		}
+		if allowed && candidate != nil && candidateAllowed && !quietNow(time.Now(), zone, quietStart, quietEnd) {
+			evidence, err := s.selectTopicEvidence(ctx, tx, l.UserID, scopes)
+			if err != nil {
+				return nil, err
+			}
+			candidateAllowed = bytes.Equal(evidence.digest, evidenceDigest)
+			if candidateAllowed {
+				tag, err := tx.Exec(ctx, `INSERT INTO proactive_evidence_publications(user_id,task_id,evidence_digest,expires_at) VALUES($1,$2,$3,now()+interval '30 days') ON CONFLICT(user_id,task_id,evidence_digest) DO UPDATE SET expires_at=EXCLUDED.expires_at WHERE proactive_evidence_publications.expires_at<=now()`, l.UserID, *candidateTask, evidenceDigest)
+				if err != nil {
+					return nil, err
+				}
+				candidateAllowed = tag.RowsAffected() == 1
+			}
+		}
 		if !allowed || (candidate != nil && (!candidateAllowed || quietNow(time.Now(), zone, quietStart, quietEnd))) {
 			if candidate != nil {
-				if _, err = tx.Exec(ctx, `UPDATE candidates SET state='suppressed' WHERE id=$1 AND state='reviewing'`, *candidate); err != nil {
+				if _, err = tx.Exec(ctx, `UPDATE candidates SET state='suppressed',proposal=NULL WHERE id=$1 AND state IN ('pending_review','reviewing','deferred')`, *candidate); err != nil {
 					return nil, err
 				}
 			}
+			if candidate != nil {
+				if _, err = tx.Exec(ctx, `UPDATE tasks SET active_run_id=NULL WHERE user_id=$1 AND active_run_id=$2`, l.UserID, args.Run); err != nil {
+					return nil, err
+				}
+				if _, err = tx.Exec(ctx, `UPDATE task_occurrences SET state='succeeded' WHERE user_id=$1 AND run_id=$2 AND state='running'`, l.UserID, args.Run); err != nil {
+					return nil, err
+				}
+			}
+			publication = "suppressed"
 			_, err = tx.Exec(ctx, `UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE run_id=$1`, args.Run)
 			return nil, err
 		}
@@ -308,6 +338,12 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		} else if !errors.Is(e, pgx.ErrNoRows) {
 			return nil, e
 		}
+		if err = stampReviewFact(ctx, tx, l.UserID, mid); err != nil {
+			return nil, err
+		}
+		if err = s.reportGoalWindow(ctx, tx, l.UserID, args.Run, mid); err != nil {
+			return nil, err
+		}
 		if candidate != nil {
 			if _, err = tx.Exec(ctx, `UPDATE candidates SET state='published',message_id=$2 WHERE id=$1`, *candidate, mid); err != nil {
 				return nil, err
@@ -316,12 +352,21 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 				return nil, err
 			}
 		}
+		if err = appendRunTaskEvent(ctx, tx, l.UserID, args.Run, taskEvent{Key: "message:" + mid + ":1", Kind: "message_committed", Message: mid}); err != nil {
+			return nil, err
+		}
 		if err = queueNotifications(ctx, tx, l.UserID, mid); err != nil {
 			return nil, err
 		}
+		publication = "committed"
+		messageID = mid
 		err = runEvent(ctx, tx, l.UserID, conv, args.Run, "committed", 0)
 		return nil, err
 	})
+	if err == nil && publication != "" {
+		jobs.Observe(ctx, "publication_"+publication, "message_id", messageID)
+	}
+	return output, err
 }
 
 func runEvent(ctx context.Context, tx pgx.Tx, owner, conversation, run, publication string, offset int64) error {

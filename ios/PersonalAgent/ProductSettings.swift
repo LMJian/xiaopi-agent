@@ -12,6 +12,29 @@ func productBody(_ fields: [String: Any]) throws -> Data {
     try JSONSerialization.data(withJSONObject: fields)
 }
 
+struct SourceInvalidation {
+    let account: UUID
+    let memory: UUID?
+    let conversation: UUID?
+}
+
+extension Notification.Name {
+    static let xiaopiSourcesChanged = Notification.Name("app.personalagent.sourcesChanged")
+}
+
+struct MemorySourceReference: Decodable {
+    let kind: String
+    let availability: String
+    let conversationId: UUID?
+    let messageId: UUID?
+}
+struct MemorySourceSnapshot: Decodable {
+    let memoryId: UUID
+    let memoryVersion: Int64
+    let origin: String
+    let items: [MemorySourceReference]
+}
+
 private struct MemoryItem: Decodable, Identifiable {
     let memoryId: UUID
     let version: Int64
@@ -31,30 +54,48 @@ struct MemoryPanel: View {
     @State private var delete: MemoryItem?
     @State private var text = ""
     @State private var error: String?
-    @State private var source: MessageLocator?
+    @State private var source: MemoryItem?
     @State private var cursor: String?
     @State private var loading = false
     @State private var saving = false
     @State private var key = UUID()
+    @State private var generation = UUID()
+    @State private var editConflict = false
+    @State private var exportSelection = Set<UUID>()
+    @Environment(\.scenePhase) private var scene
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 PageHeading(title: "小皮记住的事", subtitle: "只有你确认的偏好，才会用于之后的对话。")
+                if let account = identity.snapshot?.userID {
+                    NavigationLink("导出全部已确认记忆") { MemoryExportView(identity: identity, account: account, memoryIDs: []) }
+                    if !exportSelection.isEmpty {
+                        NavigationLink("导出已选（\(exportSelection.count)条）") {
+                            MemoryExportView(identity: identity, account: account, memoryIDs: Array(exportSelection).sorted { $0.uuidString < $1.uuidString })
+                        }
+                    }
+                }
                 ForEach(items) { item in
                     AppCard {
                         Text(item.content).foregroundStyle(.primary).textSelection(.enabled)
                         StatusPill(text: item.status == "candidate" ? "待你确认" : "已生效",
                                    symbol: item.status == "candidate" ? "questionmark.circle" : "checkmark.circle",
                                    tint: item.status == "candidate" ? .secondary : .green)
+                        if item.status == "active" && item.origin == "user_explicit" {
+                            Toggle("选入导出", isOn: Binding(get: { exportSelection.contains(item.id) }, set: { selected in
+                                if selected { exportSelection.insert(item.id) } else { exportSelection.remove(item.id) }
+                            })).font(.caption)
+                        }
                         Divider()
                         HStack {
                             Button(item.status == "candidate" ? "查看并确认" : "编辑") {
                                 text = item.content
                                 key = UUID()
+                                editConflict = false
                                 edit = item
                             }
-                            if chat != nil, let locator = locator(item) { Button("查看来源") { source = locator } }
+                            if chat != nil { Button("查看来源") { source = item } }
                             Spacer()
                             Button("删除", role: .destructive) { key = UUID(); delete = item }
                         }.font(.subheadline)
@@ -71,7 +112,8 @@ struct MemoryPanel: View {
         }
         .background(AppStyle.background)
         .navigationTitle("记忆").navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
+        .task(id: scene) { if scene == .active { await load() } }
+        .onChange(of: scene) { _, phase in if phase != .active { generation = UUID(); loading = false } }
         .refreshable { await load() }
         .sheet(isPresented: Binding(get: { edit != nil }, set: { if !$0 { edit = nil } })) {
             if let item = edit {
@@ -86,7 +128,7 @@ struct MemoryPanel: View {
                                 let content = text
                                 Task { if await mutate(item, content: content) { edit = nil } }
                             }
-                            .disabled(saving || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(saving || editConflict || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if let error { Text(error).foregroundStyle(.secondary) }
                         }
                     }
@@ -97,10 +139,10 @@ struct MemoryPanel: View {
                 .interactiveDismissDisabled(saving)
             }
         }
-        .sheet(isPresented: Binding(get: { source != nil }, set: { if !$0 { source = nil } })) {
-            if let source, let chat {
+        .sheet(isPresented: Binding(get: { source != nil }, set: { if !$0 { source = nil } }), onDismiss: { Task { await load() } }) {
+            if let source, let chat, let account = identity.snapshot?.userID {
                 NavigationStack {
-                    NotificationConversation(store: chat, identity: identity, target: source)
+                    MemorySourcePanel(memory: source, identity: identity, chat: chat, account: account)
                         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { self.source = nil } } }
                 }
             }
@@ -110,29 +152,25 @@ struct MemoryPanel: View {
         } message: { Text("原对话和独立确认的任务会保留，相关旧上下文会失效。") }
     }
 
-    private func locator(_ item: MemoryItem) -> MessageLocator? {
-        guard let source = item.sourceRefs.first else { return nil }
-        let parts = source.split(separator: "/")
-        guard parts.count == 5, let conversation = UUID(uuidString: String(parts[2])),
-              let message = UUID(uuidString: String(parts[4])) else { return nil }
-        return MessageLocator(conversation: conversation, message: message)
-    }
-
     private func load(more: Bool = false) async {
         guard !loading, !more || cursor != nil else { return }
+        let request = UUID()
+        generation = request
+        let account = identity.snapshot?.userID
         loading = true
-        defer { loading = false }
+        defer { if generation == request { loading = false } }
         do {
             let suffix = more ? cursor.map { "?cursor=" + $0 } ?? "" : ""
             let data = try await identity.productRequest("GET", "v1/memories" + suffix)
             let page = try productDecode(MemoryPage.self, from: data)
+            guard generation == request, identity.snapshot?.userID == account else { return }
             if more {
                 let known = Set(items.map(\.id))
                 items.append(contentsOf: page.items.filter { !known.contains($0.id) })
             } else { items = page.items }
             cursor = page.nextCursor
             error = nil
-        } catch { self.error = productErrorText(error) }
+        } catch { if generation == request { self.error = productErrorText(error) } }
     }
 
     private func mutate(_ item: MemoryItem, content: String?) async -> Bool {
@@ -144,9 +182,92 @@ struct MemoryPanel: View {
             if let content { body["content"] = content }
             _ = try await identity.productRequest(content == nil ? "DELETE" : "PATCH", "v1/memories/" + item.id.uuidString.lowercased(),
                                                  payload: productBody(body), requestID: key)
+            generation = UUID()
+            loading = false
+            source = nil
+            if let account = identity.snapshot?.userID {
+                NotificationCenter.default.post(name: .xiaopiSourcesChanged, object: SourceInvalidation(account: account, memory: item.id, conversation: nil))
+            }
             await load()
             return true
-        } catch { self.error = productErrorText(error); return false }
+        } catch {
+            let message = productErrorText(error)
+            if (error as? IdentityError)?.status == 409 {
+                generation = UUID(); loading = false
+                editConflict = true
+                await load()
+            }
+            self.error = message
+            return false
+        }
+    }
+}
+
+private struct MemorySourcePanel: View {
+    let memory: MemoryItem
+    let identity: IdentityStore
+    @ObservedObject var chat: ConversationStore
+    let account: UUID
+    @State private var snapshot: MemorySourceSnapshot?
+    @State private var error: String?
+    @State private var generation = UUID()
+    @Environment(\.scenePhase) private var scene
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                PageHeading(title: "记忆来源", subtitle: "来源记录形成过程，当前内容以最新确认版本为准。")
+                if let snapshot {
+                    AppCard {
+                        Text(memory.origin == "user_explicit" && memory.status == "active" ? "当前确认内容" : "当前记忆内容").font(.headline)
+                        Text(verbatim: memory.content)
+                        Text("版本 \(snapshot.memoryVersion)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(snapshot.items.enumerated()), id: \.offset) { _, source in
+                        AppCard {
+                            Text("原始消息").font(.headline)
+                            if source.kind == "message", source.availability == "available", let conversation = source.conversationId, let message = source.messageId {
+                                NavigationLink("联网查看原始消息") {
+                                    SourceMessageView(identity: identity, chat: chat, account: account, conversation: conversation, message: message, sourceMemory: memory.id, sourceVersion: snapshot.memoryVersion)
+                                }
+                            } else { Text("原始来源当前不可访问。").foregroundStyle(.secondary) }
+                        }
+                    }
+                } else if let error { InlineNotice(text: error) } else { ProgressView() }
+            }.padding(20)
+        }
+        .background(AppStyle.background)
+        .navigationTitle("记忆来源").navigationBarTitleDisplayMode(.inline)
+        .task(id: scene) { if scene == .active { await load() } else { clear() } }
+        .onDisappear { clear() }
+        .onReceive(NotificationCenter.default.publisher(for: .xiaopiSourcesChanged)) { notice in
+            guard let change = notice.object as? SourceInvalidation, change.account == account,
+                  change.memory == memory.id || change.conversation != nil && snapshot?.items.contains(where: { $0.conversationId == change.conversation }) == true else { return }
+            clear()
+            Task { await load() }
+        }
+        .refreshable { await load() }
+    }
+    private func clear() { generation = UUID(); snapshot = nil }
+    private func load() async {
+        let request = UUID()
+        generation = request
+        snapshot = nil
+        error = nil
+        guard identity.snapshot?.userID == account else { return }
+        do {
+            let data = try await identity.productRequest("GET", "v1/memories/" + memory.id.uuidString.lowercased() + "/sources")
+            let result = try productDecode(MemorySourceSnapshot.self, from: data)
+            guard generation == request, identity.snapshot?.userID == account, scene == .active else { return }
+            guard result.memoryId == memory.id, result.memoryVersion == memory.version else {
+                error = "这条记忆已变化，请返回列表刷新后重试。"
+                return
+            }
+            snapshot = result
+        } catch {
+            guard generation == request, identity.snapshot?.userID == account else { return }
+            self.error = (error as? IdentityError)?.status == 404 ? "记忆或访问权限已变化，请返回刷新。" : "读取失败。" + productErrorText(error)
+        }
     }
 }
 

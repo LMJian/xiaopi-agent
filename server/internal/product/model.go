@@ -15,6 +15,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"personal-agent/server/internal/agent"
+	"personal-agent/server/internal/jobs"
 )
 
 var ErrModelUnavailable = errors.New("model is not configured")
@@ -50,7 +51,7 @@ func configuredProvider() *provider {
 		http: &http.Client{Transport: transport, Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
-func (p *provider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+func (p *provider) encodeRequest(input []*schema.Message, opts ...model.Option) ([]byte, error) {
 	messages := make([]Object, 0, len(input))
 	for _, m := range input {
 		if m == nil || !(m.Role == schema.System || m.Role == schema.User || m.Role == schema.Assistant || m.Role == schema.Tool) {
@@ -71,9 +72,6 @@ func (p *provider) Generate(ctx context.Context, input []*schema.Message, opts .
 	}
 	request := Object{"model": p.name, "messages": messages, "stream": false, "max_tokens": p.pricing.MaxOutput, "thinking": Object{"type": "disabled"}}
 	if p.draft != nil {
-		if err := p.draft.reset(ctx); err != nil {
-			return nil, err
-		}
 		request["stream"] = true
 		request["stream_options"] = Object{"include_usage": true}
 	}
@@ -90,9 +88,21 @@ func (p *provider) Generate(ctx context.Context, input []*schema.Message, opts .
 		request["tools"] = tools
 		request["parallel_tool_calls"] = false
 	}
-	body, err := json.Marshal(request)
+	return json.Marshal(request)
+}
+
+func (p *provider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (message *schema.Message, resultErr error) {
+	body, err := p.encodeRequest(input, opts...)
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > 64*1024 {
+		return nil, errors.New("model request exceeds 64 KiB")
+	}
+	if p.draft != nil {
+		if err = p.draft.reset(ctx); err != nil {
+			return nil, err
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.deepseek.com/chat/completions", bytes.NewReader(body))
 	if err != nil {
@@ -100,6 +110,21 @@ func (p *provider) Generate(ctx context.Context, input []*schema.Message, opts .
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+p.key)
+	started := time.Now()
+	round := 1
+	for _, message := range input {
+		if message.Role == schema.Tool {
+			round++
+		}
+	}
+	jobs.Observe(ctx, "model_started", "round", round, "request_bytes", len(body))
+	defer func() {
+		outcome := "succeeded"
+		if resultErr != nil {
+			outcome = "failed"
+		}
+		jobs.Observe(ctx, "model_finished", "round", round, "result", outcome, "elapsed_ms", time.Since(started).Milliseconds())
+	}()
 	response, err := p.http.Do(req)
 	if err != nil {
 		return nil, errors.New("model request unavailable")

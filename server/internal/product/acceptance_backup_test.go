@@ -32,7 +32,7 @@ func TestAcceptanceBackupRestoresPendingCalendarWithoutReplay(t *testing.T) {
 	_, err = s.Result(ctx, device, done.ID, CommandResult{Operation: done.Operation, Digest: done.Digest,
 		State: "succeeded", Result: Object{"status": "synthetic-write"}, Key: id()})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 
 	conversation, pending, approval := acceptanceCalendar(t, ctx, s, user)
@@ -95,7 +95,7 @@ func TestAcceptanceBackupRestoresPendingCalendarWithoutReplay(t *testing.T) {
 	}
 	_, err = current.Decide(ctx, user, approval.ID, Decision{Version: approval.Version, Choice: "deny", Key: id()})
 	check(t, err)
-	work(t, ctx, current, "agent", current.Main)
+	work(t, ctx, current, "agent-shared", current.Main)
 	work(t, ctx, current, "control", current.Publish)
 	page, err := current.Snapshot(ctx, user, conversation.ID, "")
 	check(t, err)

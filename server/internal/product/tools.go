@@ -64,7 +64,21 @@ func (t *calendarTool) InvokableRun(ctx context.Context, raw string, _ ...tool.O
 	if json.Unmarshal([]byte(raw), &args) != nil {
 		return "Ask the user to clarify the event title, date, start and end times, and time zone.", nil
 	}
-	args.Start, args.End = calendarTimes(t.input, t.inputCreated)
+	mode, _, _, err := t.s.continuationInput(ctx, t.lease)
+	if err != nil {
+		return "", err
+	}
+	if mode == "review" {
+		return "This is a read-only task review.", nil
+	}
+	if mode == "revise" {
+		args, err = t.s.revisedCalendarArguments(ctx, t.lease, t.input, t.inputCreated)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		args.Start, args.End = calendarTimes(t.input, t.inputCreated)
+	}
 	if !args.valid() {
 		return "Ask the user to give the event date (YYYY-MM-DD, today, tomorrow, or the day after tomorrow), both times (HH:MM), and time zone together in one message.", nil
 	}

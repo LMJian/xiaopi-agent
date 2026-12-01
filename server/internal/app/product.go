@@ -9,6 +9,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"personal-agent/server/internal/auth"
 	"personal-agent/server/internal/fault"
+	"personal-agent/server/internal/jobs"
 	"personal-agent/server/internal/product"
 )
 
@@ -56,6 +57,18 @@ func write[T any, U any](a *auth.Service, device bool, code int, handler func(co
 }
 
 func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
+	h.POST("/v1/goals", write(a, false, 201, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.CreateGoal) (product.Goal, error) {
+		return s.CreateGoal(ctx, p, in)
+	}))
+	h.GET("/v1/goals", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
+		return s.Goals(ctx, p, c.Query("cursor"))
+	}))
+	h.GET("/v1/goals/:id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Goal, error) {
+		return s.Goal(ctx, p, c.Param("id"))
+	}))
+	h.PATCH("/v1/goals/:id", write(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.UpdateGoal) (product.Goal, error) {
+		return s.UpdateGoal(ctx, p, c.Param("id"), in)
+	}))
 	h.GET("/v1/suggestions", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
 		return s.Suggestions(ctx, p, c.Query("cursor"))
 	}))
@@ -68,7 +81,7 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 		return s.Conversations(ctx, p, c.Query("cursor"))
 	}))
 	h.POST("/v1/conversations/:id/messages", write(a, false, 202, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.PostMessage) (product.Accepted, error) {
-		return s.Post(ctx, p, c.Param("id"), in)
+		return s.Post(jobs.WithRequestID(ctx, c.GetString("request_id")), p, c.Param("id"), in)
 	}))
 	h.GET("/v1/conversations/:id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
 		return s.Snapshot(ctx, p, c.Param("id"), c.Query("cursor"))
@@ -111,6 +124,9 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 	h.GET("/v1/tasks/:id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Task, error) {
 		return s.Task(ctx, p, c.Param("id"))
 	}))
+	h.GET("/v1/tasks/:id/timeline", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
+		return s.TaskTimeline(ctx, p, c.Param("id"), c.Query("after_seq"), c.Query("limit"))
+	}))
 	h.PATCH("/v1/tasks/:id", write(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.UpdateTask) (product.Object, error) {
 		return s.TaskIntent(ctx, p, c.Param("id"), in)
 	}))
@@ -134,6 +150,27 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 		return s.Result(ctx, p, c.Param("command_id"), in)
 	}))
 
+	h.POST("/v1/memories/export", func(ctx context.Context, c *hertz.RequestContext) {
+		c.Response.Header.Set("Cache-Control", "no-store")
+		p, err := actor(ctx, c, a, false)
+		var in product.ExportMemories
+		if err == nil {
+			err = bind(c, &in)
+		}
+		var data []byte
+		if err == nil {
+			data, err = s.ExportMemories(ctx, p, in)
+		}
+		if err != nil {
+			respond(c, 200, nil, err)
+			return
+		}
+		c.Response.Header.Set("Content-Disposition", `attachment; filename="xiaopi-memories.md"`)
+		c.Data(200, "text/markdown; charset=utf-8", data)
+	})
+	h.GET("/v1/memories/:id/sources", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
+		return s.MemorySources(ctx, p, c.Param("id"))
+	}))
 	h.GET("/v1/memories", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
 		return s.Memories(ctx, p, c.Query("cursor"))
 	}))

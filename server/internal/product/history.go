@@ -71,6 +71,18 @@ func (s *Service) ClearHistory(ctx context.Context, p Session, cid string, in De
 }
 
 func (s *Service) cancelConversationRuns(ctx context.Context, tx pgx.Tx, owner, cid string) error {
+	rows, err := tx.Query(ctx, `SELECT run_id::text FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2`, owner, cid)
+	if err != nil {
+		return err
+	}
+	runs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if err = timelineInvalidation(ctx, tx, owner, runs, timelineCancellation{Reason: "source_changed", Approvals: true, OperationStates: []string{"proposed", "awaiting_approval", "ready"}}); err != nil {
+		return err
+	}
+
 	for _, q := range []string{
 		`UPDATE runs SET state='canceled',version=version+1,reason='history_cleared',result=NULL,lease_token=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2) AND state NOT IN ('succeeded','failed','canceled')`,
 		`UPDATE jobs SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2) AND state IN ('queued','leased')`,
@@ -109,17 +121,24 @@ func (s *Service) Erase(ctx context.Context, owner string) error {
 			return false, fault.Conflict
 		}
 		for _, q := range []string{
+			`DELETE FROM goal_review_windows WHERE user_id=$1`,
+			`DELETE FROM goals WHERE user_id=$1`,
+			`UPDATE tasks SET review_ready_at=NULL,review_ready_message_id=NULL WHERE user_id=$1`,
+			`DELETE FROM task_timeline_events WHERE user_id=$1`,
+			`UPDATE tasks SET timeline_seq=0 WHERE user_id=$1`,
 			`UPDATE messages SET body=NULL WHERE user_id=$1`,
+			`DELETE FROM proactive_evidence_publications WHERE user_id=$1`,
+			`DELETE FROM review_decisions WHERE candidate_id IN (SELECT id FROM candidates WHERE user_id=$1)`,
+			`DELETE FROM candidates WHERE user_id=$1`,
 			`DELETE FROM notification_tokens WHERE user_id=$1`,
 			`DELETE FROM notifications WHERE user_id=$1`,
 			`DELETE FROM run_drafts WHERE user_id=$1`,
 			`DELETE FROM message_receipts WHERE user_id=$1`,
-			`UPDATE candidates SET state='canceled',proposal=NULL WHERE user_id=$1 AND state IN ('reviewing','pending_review','deferred')`,
 			`DELETE FROM event_dispatches WHERE user_id=$1`,
 			`DELETE FROM events WHERE user_id=$1`,
 			`DELETE FROM listener_configs WHERE user_id=$1`,
 			`DELETE FROM conversation_events WHERE user_id=$1`,
-			`UPDATE prepared_outputs SET body=NULL,state='suppressed' WHERE user_id=$1 AND state='pending'`,
+			`UPDATE prepared_outputs SET body=NULL,state=CASE WHEN state='pending' THEN 'suppressed' ELSE state END WHERE user_id=$1`,
 			`UPDATE tasks SET instruction=NULL,intent_state='canceled',active_run_id=NULL WHERE user_id=$1`,
 			`DELETE FROM product_commands WHERE user_id=$1`,
 			`UPDATE memories SET status='revoked',content=NULL,version=version+1 WHERE user_id=$1 AND status<>'revoked'`,

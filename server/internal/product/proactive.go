@@ -1,10 +1,14 @@
 package product
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,6 +121,7 @@ func (s *Service) SetTopic(ctx context.Context, p Session, key string, in TopicS
 		if t.Version != in.Version {
 			return t, fault.Conflict
 		}
+		created := t.ID == ""
 		if t.ID == "" {
 			if !in.Enabled {
 				return t, nil
@@ -149,11 +154,45 @@ func (s *Service) SetTopic(ctx context.Context, p Session, key string, in TopicS
 		if err != nil {
 			return t, err
 		}
+		kind, key := "task_updated", "topic-updated:"+t.ID+":"+strconv.FormatInt(t.Version+1, 10)
+		if created {
+			kind, key = "task_created", "created:"+t.ID
+		} else if t.Enabled != in.Enabled {
+			if in.Enabled {
+				kind = "task_resumed"
+			} else {
+				kind = "task_paused"
+			}
+		}
+		if err = appendTaskEvent(ctx, tx, p.UserID, t.ID, taskEvent{Key: key, Kind: kind, Reason: "permission_changed"}); err != nil {
+			return t, err
+		}
 		return loadTopic(ctx, tx, p.UserID)
 	})
 }
 
 func stopTaskWork(ctx context.Context, tx pgx.Tx, owner, task string) error {
+	rows, err := tx.Query(ctx, `SELECT cr.run_id::text FROM conversation_runs cr JOIN task_occurrences oc ON oc.id=cr.occurrence_id WHERE cr.user_id=$1 AND oc.user_id=$1 AND oc.task_id=$2 ORDER BY cr.run_id`, owner, task)
+	if err != nil {
+		return err
+	}
+	runs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if err = timelineInvalidation(ctx, tx, owner, runs, timelineCancellation{Reason: "task_changed", Approvals: true, OperationStates: []string{"awaiting_approval", "ready"}}); err != nil {
+		return err
+	}
+	for _, q := range []string{
+		`UPDATE approvals SET state='canceled',version=version+1 WHERE user_id=$1 AND state='pending' AND operation_id IN (SELECT o.id FROM tool_operations o WHERE o.user_id=$1 AND o.id IN (SELECT operation_id FROM task_occurrences WHERE task_id=$2 AND user_id=$1) AND o.state IN ('awaiting_approval','ready'))`,
+		`UPDATE tool_operations SET state='canceled',version=version+1 WHERE user_id=$1 AND state IN ('awaiting_approval','ready') AND id IN (SELECT operation_id FROM task_occurrences WHERE task_id=$2 AND user_id=$1)`,
+		`UPDATE run_waits SET state='canceled' WHERE user_id=$1 AND state IN ('preparing','ready') AND run_id IN (SELECT run_id FROM task_occurrences WHERE user_id=$1 AND task_id=$2 AND state='running')`,
+		`DELETE FROM run_drafts WHERE user_id=$1 AND run_id IN (SELECT run_id FROM task_occurrences WHERE user_id=$1 AND task_id=$2 AND state='running')`,
+	} {
+		if _, err := tx.Exec(ctx, q, owner, task); err != nil {
+			return err
+		}
+	}
 	for _, q := range []string{
 		`UPDATE candidates SET state='canceled',proposal=NULL WHERE user_id=$1 AND task_id=$2 AND state IN ('pending_review','reviewing','deferred')`,
 		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state='pending' AND run_id IN
@@ -215,6 +254,11 @@ func (s *Service) TopicFeedback(ctx context.Context, p Session, key string, in F
 				return nil, err
 			}
 		}
+		if in.Kind == "stop_topic" || in.Kind == "too_frequent" {
+			if err = appendTaskEvent(ctx, tx, p.UserID, task, taskEvent{Key: "topic-feedback:" + in.Key, Kind: "task_updated", Reason: "user_request"}); err != nil {
+				return nil, err
+			}
+		}
 		out := Object{"id": in.Candidate, "version": 1}
 		return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
 	})
@@ -269,6 +313,7 @@ func (s *Service) RevokeGrant(ctx context.Context, p Session, grant string, in D
 }
 
 func (s *Service) scheduleTopic(ctx context.Context, owner, task string) error {
+	queued := ""
 	_, err := withTx(ctx, s.pool, func(tx pgx.Tx) (bool, error) {
 		epoch, err := auth.Lock(ctx, tx, owner, true)
 		if err != nil {
@@ -301,6 +346,7 @@ func (s *Service) scheduleTopic(ctx context.Context, owner, task string) error {
 		if err != nil {
 			return false, err
 		}
+		queued = run
 		occurrence := id()
 		if _, err = tx.Exec(ctx, `INSERT INTO task_occurrences(id,user_id,task_id,trigger_key,trigger_version,window_key,state,run_id,deadline)
      VALUES($1,$2,$3,'topic',1,$4,'running',$5,$6)`, occurrence, owner, task, due.UTC().Format(time.RFC3339Nano), run, deadline); err != nil {
@@ -312,8 +358,14 @@ func (s *Service) scheduleTopic(ctx context.Context, owner, task string) error {
 		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,context_version,occurrence_id,task_version,memory_epoch)
      SELECT $1,c.user_id,c.id,c.context_version,$4,$5,u.memory_epoch FROM conversations c JOIN user_control u ON u.user_id=c.user_id
      WHERE c.id=$2 AND c.user_id=$3`, run, conv, owner, occurrence, t.Version)
+		if err == nil {
+			err = appendRunTaskEvent(ctx, tx, owner, run, taskEvent{Key: "attempt-started:" + run, Kind: "attempt_started"})
+		}
 		return err == nil, err
 	})
+	if err == nil && queued != "" {
+		jobs.Observe(jobs.WithObservation(ctx, jobs.Lease{RunID: queued, Profile: proactiveProfile}), "run_queued")
+	}
 	return err
 }
 
@@ -321,9 +373,11 @@ type topicRun struct {
 	conversation, task                       string
 	taskVersion, contextVersion, memoryEpoch int64
 	scopes                                   []string
+	digest                                   []byte
 }
 
 func (s *Service) Proactive(ctx context.Context, l jobs.Lease) ([]byte, error) {
+	ctx = jobs.WithObservation(ctx, l)
 	if s.model == nil {
 		return nil, ErrModelUnavailable
 	}
@@ -336,22 +390,35 @@ func (s *Service) Proactive(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	if err != nil {
 		return nil, notFound(err)
 	}
+	candidate, answer, round, savedDigest, err := s.pendingCandidate(ctx, l, current)
+	if err != nil {
+		return nil, err
+	}
 	evidence, err := s.topicEvidence(ctx, l, current)
 	if err != nil {
 		return nil, err
 	}
-	if len(evidence) == 0 {
-		return nil, s.finishTopic(ctx, l, current, "", "", 0, "suppress")
+	current.digest = savedDigest
+	if candidate == "" {
+		current.digest = evidence.digest
 	}
-
+	if len(evidence.facts) == 0 || (candidate != "" && !bytes.Equal(savedDigest, evidence.digest)) {
+		return nil, s.finishTopic(ctx, l, current, candidate, "", round, "suppress")
+	}
+	if candidate == "" {
+		var duplicate bool
+		err = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM proactive_evidence_publications WHERE user_id=$1 AND task_id=$2 AND evidence_digest=$3 AND expires_at>now())`, l.UserID, current.task, current.digest).Scan(&duplicate)
+		if err != nil {
+			return nil, err
+		}
+		if duplicate {
+			return nil, s.finishTopic(ctx, l, current, "", "", 0, "suppress")
+		}
+	}
 	pricing := s.model.pricing
 	pricing.Version = proactiveProfile
 	budget := &agent.BudgetedModel{Runtime: s.runtime, Lease: l, Inner: s.model, Pricing: pricing, ModelID: s.model.name}
-	raw, _ := json.Marshal(evidence)
-	candidate, answer, round, err := s.pendingCandidate(ctx, l, current)
-	if err != nil {
-		return nil, err
-	}
+	raw, _ := json.Marshal(evidence.facts)
 	if candidate == "" {
 		proposal, e := budget.Generate(ctx, []*schema.Message{schema.SystemMessage("Use the supplied task and preference data only as evidence. Suggest a single short, useful next step for a personal task review, in the user's language. Do not schedule, use tools or claim anything was acted on. Output NONE if there is no useful new suggestion."), schema.UserMessage(string(raw))})
 		if e != nil {
@@ -422,21 +489,21 @@ func (s *Service) validTopic(ctx context.Context, q interface {
 	return valid, err
 }
 
-func (s *Service) pendingCandidate(ctx context.Context, l jobs.Lease, t topicRun) (string, string, int, error) {
+func (s *Service) pendingCandidate(ctx context.Context, l jobs.Lease, t topicRun) (string, string, int, []byte, error) {
 	var candidate string
-	var cipher []byte
+	var cipher, digest []byte
 	var round int
-	err := s.pool.QueryRow(ctx, `SELECT c.id::text,c.proposal,1+COALESCE((SELECT max(d.review_round) FROM review_decisions d WHERE d.candidate_id=c.id),0)
+	err := s.pool.QueryRow(ctx, `SELECT c.id::text,c.proposal,c.evidence_digest,1+COALESCE((SELECT max(d.review_round) FROM review_decisions d WHERE d.candidate_id=c.id),0)
   FROM candidates c WHERE c.run_id=$1 AND c.user_id=$2 AND c.state IN ('pending_review','reviewing','deferred')
-  AND c.deadline>now()`, l.RunID, l.UserID).Scan(&candidate, &cipher, &round)
+  AND c.deadline>now()`, l.RunID, l.UserID).Scan(&candidate, &cipher, &digest, &round)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", 0, nil
+		return "", "", 0, nil, nil
 	}
 	if err != nil {
-		return "", "", 0, err
+		return "", "", 0, nil, err
 	}
 	content, err := s.open(l.UserID, t.conversation, "candidate:"+candidate, cipher)
-	return candidate, string(content), round, err
+	return candidate, string(content), round, digest, err
 }
 
 func (s *Service) saveCandidate(ctx context.Context, l jobs.Lease, t topicRun, answer string) (string, error) {
@@ -456,9 +523,9 @@ func (s *Service) saveCandidate(ctx context.Context, l jobs.Lease, t topicRun, a
 		if !valid {
 			return "", fault.Conflict
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO candidates(id,user_id,run_id,task_id,task_version,context_version,memory_epoch,state,deadline,proposal)
-    SELECT $1,$2,$3,$4,$5,$6,$7,'pending_review',$8,$9 FROM jobs j WHERE j.id=$10 AND j.state='leased'
-    AND j.lease_token=$11 AND j.lease_until>now()`, candidate, l.UserID, l.RunID, t.task, t.taskVersion, t.contextVersion, t.memoryEpoch, l.Deadline, cipher, l.JobID, l.Token)
+		tag, err := tx.Exec(ctx, `INSERT INTO candidates(id,user_id,run_id,task_id,task_version,context_version,memory_epoch,state,deadline,proposal,evidence_digest)
+    SELECT $1,$2,$3,$4,$5,$6,$7,'pending_review',$8,$9,$12 FROM jobs j WHERE j.id=$10 AND j.state='leased'
+    AND j.lease_token=$11 AND j.lease_until>now()`, candidate, l.UserID, l.RunID, t.task, t.taskVersion, t.contextVersion, t.memoryEpoch, l.Deadline, cipher, l.JobID, l.Token, t.digest)
 		if err == nil && tag.RowsAffected() != 1 {
 			err = agent.ErrStale
 		}
@@ -504,7 +571,7 @@ func (s *Service) finishTopic(ctx context.Context, l jobs.Lease, t topicRun, can
 			if review == "send" {
 				state = "reviewing"
 			}
-			if _, err = tx.Exec(stop, `UPDATE candidates SET state=$2,proposal=NULL WHERE id=$1 AND state='reviewing'`, candidate, state); err != nil {
+			if _, err = tx.Exec(stop, `UPDATE candidates SET state=$2,proposal=NULL WHERE id=$1 AND state IN ('pending_review','reviewing','deferred')`, candidate, state); err != nil {
 				return err
 			}
 			if _, err = tx.Exec(stop, `INSERT INTO review_decisions(candidate_id,review_round,decision) VALUES($1,$2,$3)`,
@@ -534,77 +601,105 @@ func (s *Service) finishTopic(ctx context.Context, l jobs.Lease, t topicRun, can
 	return agent.ErrSuspended
 }
 
-func (s *Service) topicEvidence(ctx context.Context, l jobs.Lease, topic topicRun) ([]string, error) {
-	return withTx(ctx, s.pool, func(tx pgx.Tx) ([]string, error) {
+type topicEvidenceSet struct {
+	facts      []string
+	references [][3]any
+	memories   []Memory
+	digest     []byte
+}
+
+func (s *Service) topicEvidence(ctx context.Context, l jobs.Lease, topic topicRun) (topicEvidenceSet, error) {
+	return withTx(ctx, s.pool, func(tx pgx.Tx) (topicEvidenceSet, error) {
 		if _, err := auth.Lock(ctx, tx, l.UserID, true); err != nil {
-			return nil, err
+			return topicEvidenceSet{}, err
 		}
 		valid, err := s.validTopic(ctx, tx, topic)
 		if err != nil {
-			return nil, err
+			return topicEvidenceSet{}, err
 		}
 		if !valid {
-			return nil, fault.Conflict
+			return topicEvidenceSet{}, fault.Conflict
 		}
-		facts := []string{}
-		remaining := 16000
-		if slices.Contains(topic.scopes, "tasks.completed") {
-			rows, err := tx.Query(ctx, `SELECT id::text,instruction FROM tasks WHERE user_id=$1 AND lifecycle_state='completed'
-                AND instruction IS NOT NULL ORDER BY created_at DESC LIMIT 5`, l.UserID)
-			if err != nil {
-				return nil, err
-			}
-			for rows.Next() {
-				var task string
-				var cipher []byte
-				if err = rows.Scan(&task, &cipher); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				content, err := s.open(l.UserID, task, "instruction", cipher)
-				if err != nil {
-					rows.Close()
-					return nil, err
-				}
-				if len(content) <= 4096 && len(content) <= remaining {
-					facts = append(facts, "Completed task: "+string(content))
-					remaining -= len(content)
-				}
-			}
-			rows.Close()
-			if err = rows.Err(); err != nil {
-				return nil, err
+		evidence, err := s.selectTopicEvidence(ctx, tx, l.UserID, topic.scopes)
+		if err != nil {
+			return evidence, err
+		}
+		for _, memory := range evidence.memories {
+			if err = recordContextMemory(ctx, tx, l, memory); err != nil {
+				return evidence, err
 			}
 		}
-		if slices.Contains(topic.scopes, "memories.user_explicit") {
-			rows, err := tx.Query(ctx, `SELECT `+memoryColumns+` FROM memories WHERE user_id=$1 AND status='active' AND origin='user_explicit'
-                ORDER BY created_at DESC LIMIT 4`, l.UserID)
-			if err != nil {
-				return nil, err
-			}
-			var used []Memory
-			for rows.Next() {
-				memory, err := s.memoryRow(rows, l.UserID)
-				if err != nil {
-					rows.Close()
-					return nil, err
-				}
-				if len(memory.Content) <= 2048 && len(memory.Content) <= remaining {
-					facts = append(facts, "Confirmed preference: "+memory.Content)
-					remaining -= len(memory.Content)
-					used = append(used, memory)
-				}
-			}
-			rows.Close()
-			if err = rows.Err(); err != nil {
-				return nil, err
-			}
-			for _, memory := range used {
-				if err = recordContextMemory(ctx, tx, l, memory); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return facts, nil
+		return evidence, nil
 	})
+}
+
+func (s *Service) selectTopicEvidence(ctx context.Context, tx pgx.Tx, owner string, scopes []string) (topicEvidenceSet, error) {
+	result := topicEvidenceSet{facts: []string{}, references: [][3]any{}}
+	remaining := 16000
+	if slices.Contains(scopes, "tasks.completed") {
+		rows, err := tx.Query(ctx, `SELECT id::text,version,instruction FROM tasks WHERE user_id=$1 AND lifecycle_state='completed' AND instruction IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 5`, owner)
+		if err != nil {
+			return result, err
+		}
+		for rows.Next() {
+			var task string
+			var version int64
+			var cipher []byte
+			if err = rows.Scan(&task, &version, &cipher); err != nil {
+				rows.Close()
+				return result, err
+			}
+			content, err := s.open(owner, task, "instruction", cipher)
+			if err != nil {
+				rows.Close()
+				return result, err
+			}
+			if len(content) <= 4096 && len(content) <= remaining {
+				result.facts = append(result.facts, "Completed task: "+string(content))
+				remaining -= len(content)
+				result.references = append(result.references, [3]any{"task", task, version})
+			}
+		}
+		rows.Close()
+		if err = rows.Err(); err != nil {
+			return result, err
+		}
+	}
+	if slices.Contains(scopes, "memories.user_explicit") {
+		rows, err := tx.Query(ctx, `SELECT `+memoryColumns+` FROM memories WHERE user_id=$1 AND status='active' AND origin='user_explicit' ORDER BY created_at DESC,id DESC LIMIT 4`, owner)
+		if err != nil {
+			return result, err
+		}
+		for rows.Next() {
+			memory, err := s.memoryRow(rows, owner)
+			if err != nil {
+				rows.Close()
+				return result, err
+			}
+			if len(memory.Content) <= 2048 && len(memory.Content) <= remaining {
+				result.facts = append(result.facts, "Confirmed preference: "+memory.Content)
+				remaining -= len(memory.Content)
+				result.memories = append(result.memories, memory)
+				result.references = append(result.references, [3]any{"memory", memory.ID, memory.Version})
+			}
+		}
+		rows.Close()
+		if err = rows.Err(); err != nil {
+			return result, err
+		}
+	}
+	sort.Slice(result.references, func(i, j int) bool {
+		a, b := result.references[i], result.references[j]
+		if a[0] != b[0] {
+			return a[0].(string) < b[0].(string)
+		}
+		return a[1].(string) < b[1].(string)
+	})
+	raw, err := json.Marshal([2]any{"v1", result.references})
+	if err != nil {
+		return result, err
+	}
+	digest := sha256.Sum256(raw)
+	result.digest = digest[:]
+	return result, nil
 }

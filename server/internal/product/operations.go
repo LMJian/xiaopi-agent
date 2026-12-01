@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +83,9 @@ const approvalColumns = `a.id::text,a.version,o.id::text,o.arguments_digest,
 
 func (s *Service) CancelRun(ctx context.Context, p auth.Principal, runID string, version int64) error {
 	return s.runtime.CancelWith(ctx, p, runID, version, func(tx pgx.Tx) error {
+		if err := timelineInvalidation(ctx, tx, p.UserID, []string{runID}, timelineCancellation{Reason: "user_canceled", Approvals: true, OperationStates: []string{"proposed", "awaiting_approval", "ready"}}); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE approvals a SET state='canceled',version=a.version+1
             FROM tool_operations o WHERE o.id=a.operation_id AND o.user_id=a.user_id
             AND o.run_id=$1 AND a.user_id=$2 AND a.state='pending'`, runID, p.UserID); err != nil {
@@ -129,6 +133,13 @@ func (s *Service) proposeAction(ctx context.Context, l jobs.Lease, wait, action 
 		}
 		if !active {
 			return "", agent.ErrStale
+		}
+		var mode *string
+		if err = tx.QueryRow(ctx, `SELECT task_continuation_mode FROM conversation_runs WHERE run_id=$1 AND user_id=$2`, l.RunID, l.UserID).Scan(&mode); err != nil {
+			return "", err
+		}
+		if mode != nil && (*mode == "review" || *mode == "revise" && action != "calendar.create") {
+			return "", fault.Conflict
 		}
 		var existing, existingHash, existingAction string
 		err = tx.QueryRow(ctx, `SELECT id::text,arguments_digest,action FROM tool_operations WHERE wait_id=$1 AND user_id=$2`, wait, l.UserID).
@@ -192,7 +203,14 @@ func (s *Service) proposeAction(ctx context.Context, l jobs.Lease, wait, action 
 		if err != nil {
 			return "", err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO approvals(id,user_id,operation_id,state,expires_at) VALUES($1,$2,$3,'pending',$4)`, id(), l.UserID, operation, l.Deadline)
+		approval := id()
+		_, err = tx.Exec(ctx, `INSERT INTO approvals(id,user_id,operation_id,state,expires_at) VALUES($1,$2,$3,'pending',$4)`, approval, l.UserID, operation, l.Deadline)
+		if err == nil && action == "calendar.create" {
+			err = s.recordCalendarTask(ctx, tx, l.UserID, operation)
+		}
+		if err == nil {
+			err = appendOperationTaskEvent(ctx, tx, l.UserID, operation, taskEvent{Key: "approval-required:" + approval, Kind: "approval_required"})
+		}
 		return operation, err
 	})
 }
@@ -299,14 +317,14 @@ func (s *Service) Decide(ctx context.Context, p Session, approval string, in Dec
 			if err = s.advanceCalendarWait(ctx, tx, wait, "device"); err != nil {
 				return nil, err
 			}
-			if err = s.recordCalendarTask(ctx, tx, p.UserID, info.Operation); err != nil {
-				return nil, err
-			}
 			_, err = tx.Exec(ctx, `INSERT INTO device_commands(id,user_id,device_id,operation_id) VALUES($1,$2,$3,$4)`, id(), p.UserID, info.Device, info.Operation)
 		} else {
 			err = s.runtime.SignalTx(ctx, tx, p.UserID, wait, id(), "denied")
 		}
 		if err != nil {
+			return nil, err
+		}
+		if err = appendOperationTaskEvent(ctx, tx, p.UserID, info.Operation, taskEvent{Key: "approval:" + approval + ":" + strconv.FormatInt(info.Version, 10), Kind: "approval_decided", Reason: info.State}); err != nil {
 			return nil, err
 		}
 		if info.State == "approved" {
@@ -402,6 +420,13 @@ func (s *Service) StartCommand(ctx context.Context, p Session, command string, i
 			if err = s.advanceCalendarWait(ctx, tx, wait, "result"); err != nil {
 				return nil, err
 			}
+			var version int64
+			if err = tx.QueryRow(ctx, `SELECT version FROM tool_operations WHERE id=$1`, in.Operation).Scan(&version); err != nil {
+				return nil, err
+			}
+			if err = appendOperationTaskEvent(ctx, tx, p.UserID, in.Operation, taskEvent{Key: "operation-started:" + in.Operation + ":" + strconv.FormatInt(version, 10), Kind: "operation_started"}); err != nil {
+				return nil, err
+			}
 			state = "executing"
 		}
 		return Object{"operation_id": in.Operation, "state": state, "granted": grant}, nil
@@ -493,7 +518,18 @@ func (s *Service) Result(ctx context.Context, p Session, command string, in Comm
 		if err = saveCommand(ctx, tx, p.UserID, scope, in.Key, in, Object{"id": in.Operation}); err != nil {
 			return Operation{}, err
 		}
-		return s.operation(ctx, tx, p.UserID, in.Operation)
+		updated, err := s.operation(ctx, tx, p.UserID, in.Operation)
+		if err != nil {
+			return Operation{}, err
+		}
+		reason := updated.State
+		if updated.Disputed {
+			reason = "disputed"
+		}
+		if err = appendOperationTaskEvent(ctx, tx, p.UserID, in.Operation, taskEvent{Key: "operation-result:" + in.Operation + ":" + strconv.FormatInt(updated.Version, 10), Kind: "operation_result", Reason: reason}); err != nil {
+			return Operation{}, err
+		}
+		return updated, nil
 	})
 }
 
@@ -545,7 +581,14 @@ func (s *Service) Resolve(ctx context.Context, p Session, op string, in Resoluti
 		if err = saveCommand(ctx, tx, p.UserID, scope, in.Key, in, Object{"id": op}); err != nil {
 			return Operation{}, err
 		}
-		return s.operation(ctx, tx, p.UserID, op)
+		updated, err := s.operation(ctx, tx, p.UserID, op)
+		if err != nil {
+			return Operation{}, err
+		}
+		if err = appendOperationTaskEvent(ctx, tx, p.UserID, op, taskEvent{Key: "operation-result:" + op + ":" + strconv.FormatInt(updated.Version, 10), Kind: "operation_result", Reason: in.Decision}); err != nil {
+			return Operation{}, err
+		}
+		return updated, nil
 	})
 }
 
@@ -557,6 +600,20 @@ func (s *Service) recordCalendarTask(ctx context.Context, tx pgx.Tx, owner, oper
 	if err != nil {
 		return err
 	}
+	var boundOccurrence *string
+	if err = tx.QueryRow(ctx, `SELECT occurrence_id::text FROM conversation_runs WHERE run_id=$1 AND user_id=$2`, run, owner).Scan(&boundOccurrence); err != nil {
+		return err
+	}
+	if boundOccurrence != nil {
+		tag, err := tx.Exec(ctx, `UPDATE task_occurrences SET operation_id=$3 WHERE id=$1 AND user_id=$2 AND (operation_id IS NULL OR operation_id=$3)`, *boundOccurrence, owner, operation)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fault.Conflict
+		}
+		return nil
+	}
 	task, occ := id(), id()
 	instruction, err := s.seal(owner, task, "instruction", []byte("创建日历日程"))
 	if err != nil {
@@ -566,21 +623,33 @@ func (s *Service) recordCalendarTask(ctx context.Context, tx pgx.Tx, owner, oper
   VALUES($1,$2,$3,$4,$5,'one_off','action',$6,$7,$8)`, task, owner, conversation, device, operation, instruction, run, expiry); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO task_occurrences(id,user_id,task_id,trigger_key,trigger_version,window_key,state,run_id,deadline)
-   VALUES($1,$2,$3,$4,1,'once','running',$5,$6)`, occ, owner, task, operation, run, expiry); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO task_occurrences(id,user_id,task_id,trigger_key,trigger_version,window_key,state,run_id,deadline,operation_id)
+   VALUES($1,$2,$3,$4,1,'once','running',$5,$6,$7)`, occ, owner, task, operation, run, expiry, operation); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM run_slots WHERE run_id=$1 AND user_id=$2`, run, owner); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE runs SET aggregate_key=$2 WHERE id=$1 AND user_id=$3`, run, "task:"+task, owner); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO run_slots(user_id,aggregate_key,run_id) VALUES($1,$2,$3)`, owner, "task:"+task, run); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE conversation_runs SET occurrence_id=$2,task_version=1 WHERE run_id=$1`, run, occ)
+	if err == nil {
+		err = appendTaskEvent(ctx, tx, owner, task, taskEvent{Key: "created:" + task, Kind: "task_created", Occurrence: occ, Run: run, Operation: operation})
+	}
 	return err
 }
 
 func (s *Service) completeCalendarTask(ctx context.Context, tx pgx.Tx, owner, operation, state string) error {
 	_, err := tx.Exec(ctx, `UPDATE task_occurrences o SET state=$3 FROM tasks t
-   WHERE o.user_id=$1 AND t.user_id=$1 AND o.task_id=t.id AND t.creation_operation_id=$2 AND o.state IN ('running','failed','canceled')`, owner, operation, state)
+   WHERE o.user_id=$1 AND t.user_id=$1 AND o.task_id=t.id AND o.operation_id=$2 AND o.state IN ('running','failed','canceled')`, owner, operation, state)
 	if err != nil || state != "succeeded" {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE tasks SET lifecycle_state='completed' WHERE user_id=$1 AND creation_operation_id=$2`, owner, operation)
+	_, err = tx.Exec(ctx, `UPDATE tasks t SET lifecycle_state='completed' WHERE user_id=$1 AND EXISTS(SELECT 1 FROM task_occurrences oc WHERE oc.task_id=t.id AND oc.operation_id=$2 AND oc.id=(SELECT latest.id FROM task_occurrences latest WHERE latest.task_id=t.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1))`, owner, operation)
 	return err
 }
 

@@ -191,6 +191,9 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if e != nil {
 			return nil, e
 		}
+		if e = appendRunTaskEvent(ctx, tx, l.UserID, run, taskEvent{Key: "attempt-started:" + run, Kind: "attempt_started"}); e != nil {
+			return nil, e
+		}
 		_, e = tx.Exec(ctx, `UPDATE event_dispatches SET state='dispatched' WHERE id=$1`, in.ID)
 		return nil, e
 	})

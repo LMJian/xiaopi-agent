@@ -34,6 +34,7 @@ func (s *Service) StartMaintenance(ctx context.Context) func() {
 }
 
 func (s *Service) maintain(ctx context.Context) error {
+	goalError := s.maintainGoals(ctx)
 	rows, err := s.pool.Query(ctx, `SELECT t.user_id::text,t.id::text FROM topic_settings s JOIN tasks t ON t.id=s.task_id
    JOIN users u ON u.id=t.user_id WHERE u.active AND t.intent_state='active' AND t.active_run_id IS NULL AND s.next_due<=now()
    ORDER BY s.next_due LIMIT 12`)
@@ -49,7 +50,7 @@ func (s *Service) maintain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var failures []error
+	failures := []error{goalError}
 	for _, t := range topics {
 		failures = append(failures, s.scheduleTopic(ctx, t.owner, t.task))
 	}
@@ -76,6 +77,9 @@ func (s *Service) maintain(ctx context.Context) error {
 	for _, owner := range owners {
 		_, e := withTx(ctx, s.pool, func(tx pgx.Tx) (bool, error) {
 			if _, err := auth.Lock(ctx, tx, owner, true); err != nil {
+				return false, err
+			}
+			if err := s.timelineMaintenance(ctx, tx, owner); err != nil {
 				return false, err
 			}
 			if err := s.expireEventSubscriptions(ctx, tx, owner); err != nil {
@@ -108,6 +112,9 @@ func (s *Service) maintain(ctx context.Context) error {
 		failures = append(failures, e)
 	}
 	if _, err = s.pool.Exec(ctx, `DELETE FROM message_receipts WHERE ctid IN (SELECT ctid FROM message_receipts WHERE recorded_at<now()-interval '90 days' LIMIT 200)`); err != nil {
+		failures = append(failures, err)
+	}
+	if _, err = s.pool.Exec(ctx, `DELETE FROM proactive_evidence_publications WHERE ctid IN (SELECT ctid FROM proactive_evidence_publications WHERE expires_at<=now() ORDER BY expires_at LIMIT 100)`); err != nil {
 		failures = append(failures, err)
 	}
 	return errors.Join(failures...)

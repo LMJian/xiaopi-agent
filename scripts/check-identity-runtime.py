@@ -2,9 +2,9 @@
 """Real local PG + OS processes. Only the external LLM is deterministic.
 No shared database, GUI, Docker daemon, company network, or real side effect.
 """
-import argparse,base64,json,os,pathlib,re,secrets,signal,socket,subprocess,sys,tempfile,time,urllib.request,urllib.error
+import argparse,base64,json,os,pathlib,re,secrets,shutil,signal,socket,subprocess,sys,tempfile,time,urllib.request,urllib.error
 repo=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--source',default='server');p.add_argument('--live',action='store_true');p.add_argument('--mvp',action='store_true');p.add_argument('--mvp-only',action='store_true');p.add_argument('--mvp-http-only',action='store_true');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--source',default='server');p.add_argument('--live',action='store_true');p.add_argument('--mvp',action='store_true');p.add_argument('--mvp-only',action='store_true');p.add_argument('--mvp-http-only',action='store_true');p.add_argument('--next-capacity',action='store_true');p.add_argument('--next',action='store_true');p.add_argument('--test-filter',default='^TestNext');args=p.parse_args()
 source=pathlib.Path(args.source).resolve(); original_repo=pathlib.Path(os.environ.get('PERSONAL_AGENT_REPO',os.getcwd()))
 env=os.environ.copy()
 for name in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):env.pop(name,None)
@@ -73,14 +73,73 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['missing_email_rejected_without_panic']=True
   env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate'])
-  assert sql('SELECT count(*) FROM schema_migrations')=='7'
+  assert sql('SELECT count(*) FROM schema_migrations')=='11'
   sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON ALL TABLES IN SCHEMA public TO agent_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO agent_runtime;')
   env['DATABASE_URL']=runtime;env['TEST_DATABASE_URL']=runtime
+  if args.next_capacity:
+   env['NEXT_CAPACITY']='1'
+   tests=command(['go','-C',source,'test','-race','-count=1','-timeout=550s','-v','./internal/app','-run=^TestNextCapacity$'],timeout=580)
+   result=next(json.loads(line.split('NEXT_CAPACITY_METRICS ',1)[1]) for line in tests.splitlines() if line.startswith('NEXT_CAPACITY_METRICS '))
+   result.update(real_hertz=True,real_postgresql=True,model_delay_ms=2000,samples=30,accounts=2)
+   evidence=original_repo/'.artifacts/current/next-capacity-tests.log';evidence.parent.mkdir(parents=True,exist_ok=True);evidence.write_text(tests+'\n')
+   output=pathlib.Path(env.get('IDENTITY_RESULTS_FILE',str(original_repo/'.artifacts/current/next-capacity-results.json')));output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(result,indent=2)+'\n')
+   if env.get('HARNESS_METRICS_FILE'):
+    measurements={'capacity.queue_p95_over_limit':{'value':result['queue_p95_ms']/result['queue_limit_ms'],'unit':'ratio'},'capacity.first_draft_delta_ms':{'value':result['first_draft_delta_ms'],'unit':'milliseconds'}}
+    pathlib.Path(env['HARNESS_METRICS_FILE']).write_text(json.dumps({'workload':{'model_delay_ms':2000,'samples':30,'accounts':2},'measurements':measurements}))
+   print(json.dumps(result));sys.exit(0)
+  if args.next:
+   # A current-schema snapshot must restore with this exact current binary.
+   sql("INSERT INTO users(id,email,password_salt,password_hash) VALUES('00000000-0000-4000-8000-000000000001','snapshot@example.invalid','synthetic','synthetic')")
+   snapshot=t/'current-schema.dump'
+   command([pg/'pg_dump','--format=custom','--file',snapshot,admin])
+   sql('CREATE DATABASE current_restore')
+   restored=admin.replace('/postgres?', '/current_restore?')
+   command([pg/'pg_restore','--exit-on-error','--dbname',restored,snapshot])
+   def restored_sql(statement):
+    return command([pg/'psql',restored,'-X','-A','-t','-v','ON_ERROR_STOP=1','-c',statement])
+   assert restored_sql('SELECT count(*) FROM schema_migrations')=='11'
+   assert restored_sql("SELECT count(*) FROM users WHERE email='snapshot@example.invalid'")=='1'
+   assert restored_sql('SELECT name||checksum FROM schema_migrations ORDER BY name')==sql('SELECT name||checksum FROM schema_migrations ORDER BY name')
+   restored_sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO agent_runtime;')
+   restored_port=freeport();restored_log=(t/'current-restore.log').open('w+')
+   restored_env={**env,'DATABASE_URL':restored.replace('agent_test:','agent_runtime:'),'HTTP_ADDR':f'127.0.0.1:{restored_port}'}
+   restored_service=subprocess.Popen([str(binary),'serve'],env=restored_env,stdout=restored_log,stderr=restored_log)
+   try:wait_for(lambda:get(f'http://127.0.0.1:{restored_port}/readyz')[0]==200)
+   finally:
+    restored_service.terminate();restored_service.wait(timeout=10);restored_log.close()
+   sql("DELETE FROM users WHERE email='snapshot@example.invalid'")
+   observed['current_schema_snapshot_and_same_binary_restore']=True
+   env['TEST_FIXTURE_ADMIN_DATABASE_URL']=admin
+   env['TEST_FIXTURE_POSTGRES_BIN']=str(pg)
+   names={name for path in (source/'internal/product').glob('*_test.go') for name in re.findall(r'^func (Test\w+)\(',path.read_text(),re.MULTILINE) if re.search(args.test_filter,name)}
+   batches=[sorted(name for name in names if name.startswith('TestNextGoal')),sorted(name for name in names if not name.startswith('TestNextGoal'))]
+   tests='\n'.join(command(['go','-C',source,'test','-race','-count=1','-timeout=120s','-v','./internal/product','-run=^('+'|'.join(batch)+')$'],timeout=150) for batch in batches if batch)
+   evidence=original_repo/'.artifacts/current/next-product-tests.log';evidence.parent.mkdir(parents=True,exist_ok=True);evidence.write_text(tests+'\n')
+   passed=[line.split()[2] for line in tests.splitlines() if line.startswith('--- PASS: Test')]
+   expected={name for path in (source/'internal/product').glob('*_test.go') for name in re.findall(r'^func (Test\w+)\(',path.read_text(),re.MULTILINE) if re.search(args.test_filter,name)}
+   assert expected and set(passed)==expected, 'missing next iteration product evidence'
+   if args.test_filter=='^TestNext':
+    http_tests=command(['go','-C',source,'test','-race','-count=1','-timeout=30s','-v','./internal/app','-run=^TestNextMemoryExportHTTP$'],timeout=45)
+    assert '--- PASS: TestNextMemoryExportHTTP' in http_tests
+    (original_repo/'.artifacts/current/next-export-http-tests.log').write_text(http_tests+'\n')
+    observed['memory_export_real_http_headers']=True
+   if env.get('HARNESS_METRICS_FILE'):
+    def metric(marker):
+     return next(json.loads(line.split(marker+' ',1)[1]) for line in tests.splitlines() if marker+' ' in line)
+    goal=metric('NEXT_GOAL_METRICS');retry=metric('NEXT_GOAL_RETRY_METRICS');export=metric('NEXT_EXPORT_METRICS');context=metric('NEXT_CONTEXT_METRICS');duplicates=metric('NEXT_DUPLICATE_METRICS')
+    measurements={
+     'next.goal.max_evidence_rows':{'value':goal['max_evidence_rows'],'unit':'records/query'},
+     'next.duplicate.external_writes':{'value':duplicates['external_writes'],'unit':'writes/replay'},
+     'next.goal.max_job_claims':{'value':retry['max_job_claims'],'unit':'claims/job'},
+     'next.export.max_bytes':{'value':export['max_bytes'],'unit':'UTF8-bytes/file'},
+     'next.context.max_wire_bytes':{'value':context['max_wire_bytes'],'unit':'bytes/request'}}
+    pathlib.Path(env['HARNESS_METRICS_FILE']).write_text(json.dumps({'workload':{'timeline_page_limit':50,'goal_evidence_limit':21,'export_memory_limit':100},'measurements':measurements}))
+   print(json.dumps({**observed,'passed':passed,'real_postgresql':True,'synthetic_model':True}));sys.exit(0)
   if args.mvp or args.mvp_only:
    env['TEST_FIXTURE_ADMIN_DATABASE_URL']=admin
    env['TEST_FIXTURE_POSTGRES_BIN']=str(pg)
    try:
-    product_tests=command(['go','-C',source,'test','-race','-count=1','-timeout=120s','-v','./internal/product'],timeout=180)
+    product_tests=command(['go','-C',source,'test','-race','-count=1','-timeout=120s','-v','./internal/product','-skip=^TestNext'],timeout=180)
    finally:
     env.pop('TEST_FIXTURE_ADMIN_DATABASE_URL',None)
     env.pop('TEST_FIXTURE_POSTGRES_BIN',None)

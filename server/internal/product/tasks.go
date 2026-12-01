@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,28 +15,30 @@ import (
 )
 
 type Task struct {
-	ID                 string  `json:"task_id"`
-	Kind               string  `json:"kind"`
-	Goal               string  `json:"goal_kind"`
-	Version            int64   `json:"task_version"`
-	Intent             string  `json:"intent_state"`
-	Lifecycle          string  `json:"lifecycle_state"`
-	Device             *string `json:"origin_device_id,omitempty"`
-	ExpiresAt          int64   `json:"expires_at_ms"`
-	MaxDelay           int64   `json:"max_delay_ms"`
-	Occurrence         *string `json:"latest_occurrence_id,omitempty"`
-	Operation          *string `json:"operation_state,omitempty"`
-	Publication        *string `json:"publication_state,omitempty"`
-	Disputed           bool    `json:"disputed,omitempty"`
-	Listener           *string `json:"listener_state,omitempty"`
-	Instruction        string  `json:"instruction,omitempty"`
-	Conversation       string  `json:"conversation_id,omitempty"`
-	Created            int64   `json:"created_at_ms,omitempty"`
-	Rule               *Rule   `json:"rule,omitempty"`
-	OperationID        *string `json:"operation_id,omitempty"`
-	LatestRun          *string `json:"latest_run_id,omitempty"`
-	OccurrenceState    *string `json:"latest_occurrence_state,omitempty"`
-	OccurrenceDeadline *int64  `json:"latest_occurrence_deadline_ms,omitempty"`
+	TimelineSeq        int64       `json:"timeline_seq"`
+	Detail             *TaskDetail `json:"detail"`
+	ID                 string      `json:"task_id"`
+	Kind               string      `json:"kind"`
+	Goal               string      `json:"goal_kind"`
+	Version            int64       `json:"task_version"`
+	Intent             string      `json:"intent_state"`
+	Lifecycle          string      `json:"lifecycle_state"`
+	Device             *string     `json:"origin_device_id,omitempty"`
+	ExpiresAt          int64       `json:"expires_at_ms"`
+	MaxDelay           int64       `json:"max_delay_ms"`
+	Occurrence         *string     `json:"latest_occurrence_id,omitempty"`
+	Operation          *string     `json:"operation_state,omitempty"`
+	Publication        *string     `json:"publication_state,omitempty"`
+	Disputed           bool        `json:"disputed,omitempty"`
+	Listener           *string     `json:"listener_state,omitempty"`
+	Instruction        string      `json:"instruction,omitempty"`
+	Conversation       string      `json:"conversation_id"`
+	Created            int64       `json:"created_at_ms"`
+	Rule               *Rule       `json:"rule,omitempty"`
+	OperationID        *string     `json:"operation_id,omitempty"`
+	LatestRun          *string     `json:"latest_run_id,omitempty"`
+	OccurrenceState    *string     `json:"latest_occurrence_state,omitempty"`
+	OccurrenceDeadline *int64      `json:"latest_occurrence_deadline_ms,omitempty"`
 }
 
 const taskColumns = `id::text,kind,goal_kind,version,intent_state,CASE WHEN lifecycle_state='open' AND expires_at<=now() THEN 'expired' ELSE lifecycle_state END,
@@ -43,25 +46,25 @@ origin_device_id::text,(extract(epoch FROM expires_at)*1000)::bigint,max_delay_m
 
 const taskReadColumns = taskColumns + `,
  (SELECT o.id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
- (SELECT o.state FROM tool_operations o WHERE o.id=tasks.creation_operation_id AND o.action='calendar.create'),
+ (SELECT o.state FROM tool_operations o WHERE o.id=` + latestTaskOperation + ` AND o.action='calendar.create'),
  (SELECT COALESCE(p.state,CASE WHEN t.state='failed' THEN 'failed' ELSE 'pending' END)
     FROM task_occurrences o LEFT JOIN prepared_outputs p ON p.run_id=o.run_id LEFT JOIN runs t ON t.id=o.run_id
     WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
- EXISTS(SELECT 1 FROM tool_operations o WHERE o.id=tasks.creation_operation_id AND o.disputed),
+ EXISTS(SELECT 1 FROM tool_operations o WHERE o.id=` + latestTaskOperation + ` AND o.disputed),
  (SELECT CASE WHEN d.active THEN sub.state ELSE 'device_inactive' END FROM subscriptions sub
    JOIN devices d ON d.id=tasks.origin_device_id WHERE sub.task_id=tasks.id),tasks.instruction,tasks.conversation_id::text,(extract(epoch FROM tasks.created_at)*1000)::bigint,
     (SELECT w.rule FROM subscriptions s JOIN watches w ON w.id=s.watch_id WHERE s.task_id=tasks.id AND s.user_id=tasks.user_id
         ORDER BY s.generation DESC,s.id DESC LIMIT 1),
-    CASE WHEN tasks.goal_kind='action' THEN tasks.creation_operation_id::text END,
+    CASE WHEN tasks.goal_kind='action' THEN ` + latestTaskOperation + `::text END,
     (SELECT o.run_id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
     (SELECT o.state FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
-    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1)`
+    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1)` + taskFactsColumn + `,tasks.timeline_seq`
 
 func (s *Service) scanTaskDetails(row pgx.Row, owner string) (Task, error) {
 	var t Task
-	var encrypted, rule []byte
+	var encrypted, rule, facts []byte
 	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay,
-		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted, &t.Conversation, &t.Created, &rule, &t.OperationID, &t.LatestRun, &t.OccurrenceState, &t.OccurrenceDeadline)
+		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted, &t.Conversation, &t.Created, &rule, &t.OperationID, &t.LatestRun, &t.OccurrenceState, &t.OccurrenceDeadline, &facts, &t.TimelineSeq)
 	if err != nil {
 		return t, notFound(err)
 	}
@@ -77,7 +80,8 @@ func (s *Service) scanTaskDetails(row pgx.Row, owner string) (Task, error) {
 		}
 		t.Instruction = string(content)
 	}
-	return t, nil
+	t.Detail, err = projectTaskDetail(t, facts)
+	return t, err
 }
 
 func scanTask(row pgx.Row) (Task, error) {
@@ -150,8 +154,26 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 		if t.Version != in.Version || t.Intent == "canceled" || t.Lifecycle != "open" || t.Kind == "proactive_topic" {
 			return nil, fault.Conflict
 		}
+		if t.Goal == "action" {
+			var protected bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tool_operations o WHERE o.user_id=$1 AND o.id IN (SELECT operation_id FROM task_occurrences WHERE task_id=$2 AND user_id=$1) AND (o.state IN ('executing','unknown') OR o.disputed))`, p.UserID, task).Scan(&protected)
+			if err != nil {
+				return nil, err
+			}
+			if protected {
+				return nil, fault.Conflict
+			}
+		}
 		if in.Command != "update" && t.Intent == next {
-			encoded, _ := json.Marshal(t)
+			t, err = s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
+			if err != nil {
+				return nil, err
+			}
+			t.Instruction, t.Rule = "", nil
+			encoded, err := json.Marshal(t)
+			if err != nil {
+				return nil, err
+			}
 			var out Object
 			if err = json.Unmarshal(encoded, &out); err != nil {
 				return nil, err
@@ -178,7 +200,20 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 				return nil, err
 			}
 		}
-		b, _ := json.Marshal(t)
+		kind := map[string]string{"pause": "task_paused", "resume": "task_resumed", "cancel": "task_canceled", "update": "task_updated"}[in.Command]
+		if err = appendTaskEvent(ctx, tx, p.UserID, task, taskEvent{Key: "task-intent:" + task + ":" + strconv.FormatInt(t.Version, 10), Kind: kind, Reason: "user_request"}); err != nil {
+			return nil, err
+		}
+		t, err = s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
+		if err != nil {
+			return nil, err
+		}
+		// Mutation receipts contain metadata. Task reads supply instruction and rule.
+		t.Instruction, t.Rule = "", nil
+		b, err := json.Marshal(t)
+		if err != nil {
+			return nil, err
+		}
 		var out Object
 		if err = json.Unmarshal(b, &out); err != nil {
 			return nil, err
@@ -343,6 +378,22 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
 			if err != nil {
 				return nil, err
 			}
+			if goal == "action" {
+				// Publication reuses a verified original result after maintenance
+				// advanced Task.version. It grants no new execution permission.
+				tag, err := tx.Exec(ctx, `UPDATE conversation_runs cr SET task_version=$3 FROM tasks t,task_occurrences oc,tool_operations op,messages source
+                  WHERE cr.user_id=$1 AND cr.run_id=$2 AND t.user_id=$1 AND t.id=$4 AND t.version=$3 AND t.intent_state='active' AND t.lifecycle_state='completed'
+                  AND oc.user_id=$1 AND oc.task_id=t.id AND oc.id=$5 AND oc.id=cr.occurrence_id AND oc.run_id=cr.run_id AND oc.state='succeeded'
+                  AND oc.id=(SELECT latest.id FROM task_occurrences latest WHERE latest.task_id=t.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+                  AND op.id=oc.operation_id AND op.user_id=$1 AND op.run_id=oc.run_id AND op.state='succeeded' AND NOT op.disputed AND op.result_provenance IN ('provider_verified','user_confirmed')
+                  AND source.id=cr.input_message_id AND source.user_id=$1 AND source.conversation_id=cr.conversation_id AND source.body IS NOT NULL`, p.UserID, run, version, task, occurrence)
+				if err != nil {
+					return nil, err
+				}
+				if tag.RowsAffected() != 1 {
+					return nil, fault.Conflict
+				}
+			}
 			if err = job(ctx, tx, p.UserID, "publish", "publish-retry:"+run+":"+in.Key, Object{"run_id": run, "retry": true}, until); err != nil {
 				return nil, err
 			}
@@ -369,6 +420,13 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
 			}
 		}
 		out := Object{"id": occurrence, "version": version}
+		kind := "publication_retried"
+		if in.Mode == "compute" {
+			kind = "attempt_started"
+		}
+		if err = appendRunTaskEvent(ctx, tx, p.UserID, run, taskEvent{Key: "retry:" + in.Key, Kind: kind, Reason: "user_request"}); err != nil {
+			return nil, err
+		}
 		return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
 	})
 }

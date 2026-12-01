@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct PersonalAgentApp: App {
+    init() { _ = MemoryExportFiles.shared }
     @UIApplicationDelegateAdaptor(CapabilityProbe.self) private var probe
     @Environment(\.scenePhase) private var scenePhase
 
@@ -44,6 +45,7 @@ struct AccountView: View {
         .confirmationDialog("删除个人账号与服务端数据？", isPresented: $confirmAccountDelete) {
             Button("删除账号", role: .destructive) {
                 run {
+                    try? MemoryExportFiles.shared.purgeAll()
                     try await identity.deleteAccount()
                     probe.deviceRules.deactivate()
                     probe.stopNotifications()
@@ -125,6 +127,7 @@ struct AccountView: View {
     }
 
     private func signOut() {
+        try? MemoryExportFiles.shared.purgeAll()
         run {
             probe.deviceRules.deactivate()
             probe.stopNotifications()
@@ -143,6 +146,7 @@ struct AccountView: View {
                 self.error = display(error)
             }
             let current = identity.snapshot
+            if current?.userID != account?.userID { try? MemoryExportFiles.shared.purgeAll() }
             if current?.userID != account?.userID || chatStore == nil {
                 chatStore = current.map { ConversationStore(identity: identity, account: $0.userID) }
             }

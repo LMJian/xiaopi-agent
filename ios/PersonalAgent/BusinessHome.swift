@@ -21,7 +21,7 @@ struct ChatMessage: Codable, Identifiable {
     let messageId: UUID
     let clientMessageId: UUID?
     let role: String
-    let messageVersion: Int64?
+    let messageVersion: Int64
     let candidateId: UUID?
     let seq: Int64
     let fallbackText: String
@@ -34,6 +34,7 @@ struct RunStatus: Codable, Identifiable {
     let state: String
     let publicationState: String
     var id: UUID { runId }
+    var displayID: String { "run." + runId.uuidString.lowercased() }
 }
 
 struct DraftStatus: Codable, Identifiable {
@@ -43,6 +44,7 @@ struct DraftStatus: Codable, Identifiable {
     let fragmentSeq: Int64
     let text: String
     var id: UUID { runId }
+    var displayID: String { "draft." + runId.uuidString.lowercased() }
 }
 private struct ConversationPage: Decodable {
     let snapshotSeq: Int64
@@ -60,19 +62,72 @@ private struct HistoryClearResult: Decodable {
 struct QueuedMessage: Codable, Identifiable {
     let id: UUID
     let text: String
+    let taskContext: TaskChatContext?
+    var conflict: Bool?
+}
+
+struct TaskAttemptDetail: Codable {
+    let occurrenceId: UUID
+    let runId: UUID?
+    let operationId: UUID?
+    let operationVersion: Int64?
+    let approvalId: UUID?
+}
+
+struct TaskDetailState: Codable {
+    let conversationId: UUID
+    let stage: String
+    let allowedActions: [String]
+    let latestOccurrence: TaskAttemptDetail?
+    let resultMessageId: UUID?
+}
+
+struct TaskContinuationPayload: Codable {
+    let mode: String
+    let expectedTaskVersion: Int64
+    let expectedOccurrenceId: UUID?
+    let expectedOperationVersion: Int64?
+
+    var request: [String: Any] {
+        var value: [String: Any] = ["mode": mode, "expected_task_version": expectedTaskVersion,
+                                    "expected_operation_version": expectedOperationVersion as Any? ?? NSNull()]
+        if let expectedOccurrenceId { value["expected_occurrence_id"] = expectedOccurrenceId.uuidString.lowercased() }
+        return value
+    }
+}
+
+struct TaskChatContext: Codable {
+    let taskId: UUID
+    let conversationId: UUID
+    let title: String
+    let expiresAtMs: Int64
+    let continuation: TaskContinuationPayload
+
+    init?(task: ProductTask, mode: String) {
+        guard task.detail.allowedActions.contains(mode) else { return nil }
+        taskId = task.id
+        conversationId = task.detail.conversationId
+        title = task.title
+        expiresAtMs = task.expiresAtMs
+        continuation = TaskContinuationPayload(mode: mode, expectedTaskVersion: task.taskVersion,
+                                               expectedOccurrenceId: task.detail.latestOccurrence?.occurrenceId,
+                                               expectedOperationVersion: task.detail.latestOccurrence?.operationVersion)
+    }
 }
 
 struct LocalConversation: Codable {
     var messages: [ChatMessage] = []
     var pending: [QueuedMessage] = []
     var runs: [RunStatus] = []
-    var drafts: [DraftStatus]?
+    var drafts: [DraftStatus] = []
     var cursor: Int64 = 0
     var contextVersion: Int64 = 0
 }
 
-struct ProductTask: Decodable, Identifiable {
+struct ProductTask: Codable, Identifiable {
     let taskId: UUID
+    let detail: TaskDetailState
+    let timelineSeq: Int64
     let taskVersion: Int64
     let kind: String
     let goalKind: String
@@ -87,8 +142,8 @@ struct ProductTask: Decodable, Identifiable {
     let expiresAtMs: Int64
     let maxDelayMs: Int64
     let originDeviceId: UUID?
-    let conversationId: UUID?
-    let createdAtMs: Int64?
+    let conversationId: UUID
+    let createdAtMs: Int64
     let rule: WatchRule?
     let operationId: UUID?
     let latestRunId: UUID?
@@ -114,11 +169,13 @@ final class ConversationStore: ObservableObject {
     private var loadingConversations = false
     private var sending = false
     private let identity: IdentityStore
+    private let account: UUID
     private let directory: URL
     private let presentations: PresentationOutbox
 
     init(identity: IdentityStore, account: UUID) {
         self.identity = identity
+        self.account = account
         directory = identity.localProductDirectory(account)
         presentations = PresentationOutbox(identity: identity, account: account)
     }
@@ -207,8 +264,8 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    func enqueue(_ text: String, in uuid: UUID) -> Bool {
-        guard selected == uuid else { return false }
+    func enqueue(_ text: String, in uuid: UUID, taskContext: TaskChatContext? = nil) -> Bool {
+        guard selected == uuid, identity.snapshot?.userID == account, taskContext == nil || taskContext?.conversationId == uuid else { return false }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return false }
         guard clean.unicodeScalars.count <= 8192 else {
@@ -221,7 +278,7 @@ final class ConversationStore: ObservableObject {
         }
         do {
             var next = state
-            next.pending.append(QueuedMessage(id: UUID(), text: clean))
+            next.pending.append(QueuedMessage(id: UUID(), text: clean, taskContext: taskContext, conflict: nil))
             try persist(next, for: uuid)
             state = next
             error = nil
@@ -240,13 +297,53 @@ final class ConversationStore: ObservableObject {
         do {
             for item in state.pending {
                 guard selected == uuid else { return }
-                _ = try await identity.productRequest("POST", path,
-                    payload: body(["client_message_id": item.id.uuidString.lowercased(), "content": item.text]), requestID: item.id)
+                guard item.conflict != true else { continue }
+                var payload: [String: Any] = ["client_message_id": item.id.uuidString.lowercased(), "content": item.text]
+                if let context = item.taskContext {
+                    payload["target_task_id"] = context.taskId.uuidString.lowercased()
+                    payload["task_continuation"] = context.continuation.request
+                }
+                do {
+                    _ = try await identity.productRequest("POST", path, payload: body(payload), requestID: item.id)
+                } catch {
+                    if (error as? IdentityError)?.status == 409, item.taskContext != nil,
+                       selected == uuid, identity.snapshot?.userID == account,
+                       let index = state.pending.firstIndex(where: { $0.id == item.id }) {
+                        var next = state
+                        next.pending[index].conflict = true
+                        try persist(next, for: uuid)
+                        state = next
+                    }
+                    throw error
+                }
             }
             await refresh()
         } catch {
             report(error)
         }
+    }
+
+    func retryContinuation(_ item: QueuedMessage, with context: TaskChatContext) async {
+        guard let uuid = selected, identity.snapshot?.userID == account,
+              context.conversationId == uuid, context.taskId == item.taskContext?.taskId,
+              let index = state.pending.firstIndex(where: { $0.id == item.id && $0.conflict == true }) else { return }
+        do {
+            var next = state
+            next.pending[index] = QueuedMessage(id: UUID(), text: item.text, taskContext: context, conflict: nil)
+            try persist(next, for: uuid)
+            state = next
+            await flush()
+        } catch { report(error) }
+    }
+
+    func discardPending(_ item: QueuedMessage) {
+        guard let uuid = selected, identity.snapshot?.userID == account, item.conflict == true else { return }
+        do {
+            var next = state
+            next.pending.removeAll { $0.id == item.id }
+            try persist(next, for: uuid)
+            state = next
+        } catch { report(error) }
     }
 
     func refresh() async {
@@ -330,11 +427,22 @@ final class ConversationStore: ObservableObject {
             try persist(next, for: locator.conversation)
             state = next
             presentations.record([receipt(fromServer, stage: "stored")])
-        } catch { report(error) }
+        } catch {
+            if (error as? IdentityError)?.status == 404, selected == locator.conversation,
+               state.contextVersion == contextVersion {
+                do {
+                    var next = state
+                    next.messages.removeAll { $0.id == locator.message }
+                    try persist(next, for: locator.conversation)
+                    state = next
+                } catch { report(error) }
+            }
+            report(error)
+        }
     }
 
     private func receipt(_ message: ChatMessage, stage: String) -> MessageReceiptEntry {
-        MessageReceiptEntry(messageId: message.id, messageVersion: message.messageVersion ?? 1,
+        MessageReceiptEntry(messageId: message.id, messageVersion: message.messageVersion,
                             stage: stage, observedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
@@ -380,11 +488,12 @@ final class ConversationStore: ObservableObject {
             if next.contextVersion < cleared.version {
                 next.messages.removeAll { $0.seq <= through }
                 next.runs = []
-                next.drafts = nil
+                next.drafts = []
                 next.contextVersion = cleared.version
                 if isSelected { state = next }
                 try persist(next, for: uuid)
             }
+            NotificationCenter.default.post(name: .xiaopiSourcesChanged, object: SourceInvalidation(account: account, memory: nil, conversation: uuid))
             if isSelected { await refresh() }
         } catch {
             report(error)
@@ -522,12 +631,25 @@ struct ChatDetail: View {
     let identity: IdentityStore
     @State var conversation: UUID
     var locator: MessageLocator? = nil
+    var taskContext: TaskChatContext? = nil
     var didChangeTasks: () -> Void = {}
     @State private var draft = ""
     @State private var confirmDelete = false
     @State private var newTask = false
     @State private var atBottom = true
+    @State private var updatedTaskContext: TaskChatContext?
+    @State private var contextEnded = false
+    @State private var retryItem: QueuedMessage?
+    @State private var retryContext: TaskChatContext?
+    @State private var taskError: String?
+    @State private var taskActions = false
+    @State private var taskRequest = UUID()
     @Environment(\.scenePhase) private var scene
+
+    private var currentTaskContext: TaskChatContext? {
+        guard !contextEnded, let value = updatedTaskContext ?? taskContext, value.conversationId == conversation else { return nil }
+        return value
+    }
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -540,7 +662,7 @@ struct ChatDetail: View {
                         MessageRow(message: message, store: store)
                             .onAppear { if scene == .active { store.displayed(message) } }
                     }
-                    ForEach(store.state.drafts ?? []) { item in
+                    ForEach(store.state.drafts, id: \.displayID) { item in
                         VStack(alignment: .leading, spacing: 9) {
                             MessageText(text: item.text)
                             Label("正在生成", systemImage: "ellipsis").font(.caption).foregroundStyle(.secondary)
@@ -549,21 +671,30 @@ struct ChatDetail: View {
                     ForEach(store.state.pending) { item in
                         VStack(alignment: .trailing, spacing: 5) {
                             Text(item.text).padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
-                            Text("待同步").font(.caption).foregroundStyle(.secondary)
+                            Text(item.conflict == true ? "任务状态已变化，原请求已保留" : "待同步").font(.caption).foregroundStyle(.secondary)
+                            if item.conflict == true {
+                                Button("刷新任务状态") { Task { await prepareRetry(item) } }
+                                Button("移除待发送消息", role: .destructive) { store.discardPending(item) }
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    ForEach(store.state.runs.filter { $0.state == "failed" || $0.state == "canceled" }) { run in
-                        InlineNotice(text: run.state == "failed" ? "这次回复未完成。内容已保留，可查看任务或重试同步。" : "这次回复已取消。")
-                    }
-                    ForEach(store.state.runs.filter { !["succeeded", "failed", "canceled"].contains($0.state) }) { run in
-                        AppCard {
-                            HStack {
-                                ProgressView()
-                                Text(["waiting_approval": "等你确认", "waiting_device": "等待原 iPhone 执行", "waiting_result": "正在等待设备结果"][run.state] ?? "正在处理")
-                                    .font(.subheadline)
+                    let endedRuns = store.state.runs.filter { $0.state == "failed" || $0.state == "canceled" }
+                    let activeRuns = store.state.runs.filter { !["succeeded", "failed", "canceled"].contains($0.state) }
+                    ForEach(endedRuns + activeRuns, id: \.displayID) { run in
+                        if run.state == "failed" || run.state == "canceled" {
+                            InlineNotice(text: run.state == "failed" ? "这次回复未完成。内容已保留，可查看任务或重试同步。" : "这次回复已取消。")
+                                .accessibilityIdentifier("chat.run." + run.id.uuidString.lowercased() + "." + run.state)
+                        } else {
+                            AppCard {
+                                HStack {
+                                    ProgressView()
+                                    Text(["waiting_approval": "等你确认", "waiting_device": "等待原 iPhone 执行", "waiting_result": "正在等待设备结果"][run.state] ?? "正在处理")
+                                        .font(.subheadline)
+                                }
+                                Button("取消这次回复") { Task { await store.cancel(run) } }.font(.subheadline)
+                                    .accessibilityIdentifier("chat.cancel." + run.id.uuidString.lowercased())
                             }
-                            Button("取消这次回复") { Task { await store.cancel(run) } }.font(.subheadline)
                         }
                     }
                     if let error = store.error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
@@ -575,7 +706,7 @@ struct ChatDetail: View {
             .onChange(of: store.state.messages.count) { _, _ in
                 if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
             }
-            .onChange(of: store.state.drafts?.last?.text) { _, _ in
+            .onChange(of: store.state.drafts.last?.text) { _, _ in
                 if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -588,10 +719,28 @@ struct ChatDetail: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            MessageComposer(text: $draft) {
-                guard store.enqueue(draft, in: conversation) else { return }
-                draft = ""
-                Task { await store.flush() }
+            VStack(alignment: .leading, spacing: 8) {
+                if let context = currentTaskContext {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(context.continuation.mode == "review" ? "只读回看 · " + context.title : "继续处理 · " + context.title).font(.subheadline.bold())
+                        if context.continuation.mode == "revise" {
+                            Text("改时间请在一条消息中写明日期、起止时间和时区。只改标题可写「只改标题为“新标题”」。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text("原截止 " + Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted()).font(.caption)
+                        }
+                        HStack {
+                            Button("刷新任务状态") { Task { await refreshTaskContext(context) } }
+                            Button("审批与设备") { taskActions = true }
+                            Button("结束此任务对话") { contextEnded = true }
+                        }.font(.caption)
+                    }.padding(.horizontal, 16)
+                }
+                if let taskError { InlineNotice(text: taskError) }
+                MessageComposer(text: $draft) {
+                    guard store.enqueue(draft, in: conversation, taskContext: currentTaskContext) else { return }
+                    draft = ""
+                    Task { await store.flush() }
+                }
             }
         }
         .background(AppStyle.background)
@@ -611,6 +760,18 @@ struct ChatDetail: View {
                 .accessibilityLabel("对话选项")
             }
         }
+        .sheet(isPresented: $taskActions) {
+            if let account = identity.snapshot?.userID { ActionCenter(identity: identity, account: account, chat: store, didChangeTasks: didChangeTasks) }
+        }
+        .confirmationDialog("任务状态已刷新，按当前版本重新提交？", isPresented: Binding(get: { retryContext != nil }, set: { if !$0 { retryContext = nil; retryItem = nil } })) {
+            if let item = retryItem, let context = retryContext {
+                Button("按当前状态重新提交") { retryContext = nil; retryItem = nil; Task { await store.retryContinuation(item, with: context) } }
+            }
+        } message: {
+            if let context = retryContext {
+                Text("任务版本 \(context.continuation.expectedTaskVersion)，操作版本 \(context.continuation.expectedOperationVersion.map(String.init) ?? "无")。原截止 \(Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted())。发送内容保持原文。")
+            }
+        }
         .sheet(isPresented: $newTask) { EventTaskForm(identity: identity, conversation: conversation, didSave: didChangeTasks) }
         .confirmationDialog("清除对话历史？", isPresented: $confirmDelete) {
             Button("清除历史", role: .destructive) { Task { await store.clearHistory() } }
@@ -623,6 +784,43 @@ struct ChatDetail: View {
             await store.follow(conversation)
         }
     }
+    @discardableResult
+    private func refreshTaskContext(_ context: TaskChatContext) async -> TaskChatContext? {
+        let request = UUID()
+        taskRequest = request
+        let account = identity.snapshot?.userID
+        do {
+            let data = try await identity.productRequest("GET", "v1/tasks/" + context.taskId.uuidString.lowercased())
+            let task = try productDecode(ProductTask.self, from: data)
+            guard taskRequest == request, identity.snapshot?.userID == account,
+                  conversation == context.conversationId else { return nil }
+            guard let next = TaskChatContext(task: task, mode: context.continuation.mode) else {
+                taskError = "当前任务阶段已变化，请返回任务详情选择下一步。"
+                return nil
+            }
+            if let older = updatedTaskContext, older.taskId == next.taskId {
+                guard next.continuation.expectedTaskVersion >= older.continuation.expectedTaskVersion else { return nil }
+                if next.continuation.expectedTaskVersion == older.continuation.expectedTaskVersion,
+                   next.continuation.expectedOccurrenceId == older.continuation.expectedOccurrenceId {
+                    guard (next.continuation.expectedOperationVersion ?? 0) >= (older.continuation.expectedOperationVersion ?? 0) else { return nil }
+                }
+            }
+            updatedTaskContext = next
+            taskError = nil
+            return next
+        } catch {
+            if taskRequest == request { taskError = productErrorText(error) }
+            return nil
+        }
+    }
+
+    private func prepareRetry(_ item: QueuedMessage) async {
+        guard let context = item.taskContext else { return }
+        guard let latest = await refreshTaskContext(context) else { return }
+        retryItem = item
+        retryContext = latest
+    }
+
 }
 
 private struct MessageComposer: View {

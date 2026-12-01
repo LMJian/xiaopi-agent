@@ -71,7 +71,9 @@ func (s *Service) MessageReceipts(ctx context.Context, p Session, items []Messag
 	if len(items) == 0 || len(items) > 32 {
 		return nil, fault.Invalid
 	}
-	return withTx(ctx, s.pool, func(tx pgx.Tx) ([]Object, error) {
+	recorded := make([]MessageReceipt, 0, len(items))
+	recordedRuns := map[string]string{}
+	results, err := withTx(ctx, s.pool, func(tx pgx.Tx) ([]Object, error) {
 		if err := s.checkDevice(ctx, tx, p); err != nil {
 			return nil, err
 		}
@@ -80,9 +82,10 @@ func (s *Service) MessageReceipts(ctx context.Context, p Session, items []Messag
 			if !isID(r.Message) || r.Version <= 0 || (r.Stage != "stored" && r.Stage != "displayed") || r.Observed <= 0 || r.Observed > time.Now().Add(time.Hour).UnixMilli() {
 				return nil, fault.Invalid
 			}
-			var exists bool
-			err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1 AND user_id=$2 AND version=$3 AND body IS NOT NULL)`, r.Message, p.UserID, r.Version).Scan(&exists)
-			if err != nil {
+			var sourceRun *string
+			err := tx.QueryRow(ctx, `SELECT source_run_id::text FROM messages WHERE id=$1 AND user_id=$2 AND version=$3 AND body IS NOT NULL`, r.Message, p.UserID, r.Version).Scan(&sourceRun)
+			exists := err == nil
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, err
 			}
 			status := "rejected"
@@ -93,14 +96,41 @@ func (s *Service) MessageReceipts(ctx context.Context, p Session, items []Messag
 					return nil, err
 				}
 				status = "accepted"
+				if tag.RowsAffected() == 1 {
+					recorded = append(recorded, r)
+					if sourceRun != nil {
+						recordedRuns[r.Message] = *sourceRun
+					}
+				}
 				if tag.RowsAffected() == 0 {
 					status = "duplicate"
 				}
 			}
 			results = append(results, Object{"id": r.Message, "status": status, "retryable": false})
 		}
+		entries := []timelineEntry{}
+		for _, receipt := range recorded {
+			var task, occurrence, run string
+			err := tx.QueryRow(ctx, `SELECT oc.task_id::text,oc.id::text,cr.run_id::text FROM messages m JOIN conversation_runs cr ON cr.run_id=m.source_run_id JOIN task_occurrences oc ON oc.id=cr.occurrence_id WHERE m.id=$1 AND m.user_id=$2 AND cr.user_id=$2 AND oc.user_id=$2`, receipt.Message, p.UserID).Scan(&task, &occurrence, &run)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			entries = append(entries, timelineEntry{Task: task, Event: taskEvent{Key: "receipt:" + receipt.Message + ":" + strconv.FormatInt(receipt.Version, 10) + ":" + receipt.Stage, Kind: "client_" + receipt.Stage, Occurrence: occurrence, Run: run, Message: receipt.Message}})
+		}
+		if err := appendTaskEvents(ctx, tx, p.UserID, entries); err != nil {
+			return nil, err
+		}
 		return results, nil
 	})
+	if err == nil {
+		for _, receipt := range recorded {
+			jobs.Observe(jobs.WithObservation(ctx, jobs.Lease{RunID: recordedRuns[receipt.Message]}), "receipt_recorded", "message_id", receipt.Message, "message_version", receipt.Version, "stage", receipt.Stage)
+		}
+	}
+	return results, err
 }
 
 type pushClient struct {
@@ -214,7 +244,7 @@ func (s *Service) Notify(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			return nil, err
 		}
 	}
-	_, err = withTx(ctx, s.pool, func(tx pgx.Tx) (bool, error) {
+	updated, err := withTx(ctx, s.pool, func(tx pgx.Tx) (bool, error) {
 		if _, e := auth.Lock(ctx, tx, l.UserID, false); e != nil {
 			return false, e
 		}
@@ -226,8 +256,20 @@ func (s *Service) Notify(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if invalid && tag.RowsAffected() == 1 {
 			_, e = tx.Exec(ctx, `DELETE FROM notification_tokens WHERE device_id=$1 AND version=$2`, device, version)
 		}
-		return true, e
+		if e == nil && tag.RowsAffected() == 1 {
+			var run *string
+			if e = tx.QueryRow(ctx, `SELECT source_run_id::text FROM messages WHERE id=$1 AND user_id=$2`, message, l.UserID).Scan(&run); e != nil {
+				return false, e
+			}
+			if run != nil {
+				e = appendRunTaskEvent(ctx, tx, l.UserID, *run, taskEvent{Key: "notification:" + in.ID, Kind: "notification_" + state, Reason: state, Message: message})
+			}
+		}
+		return tag.RowsAffected() == 1, e
 	})
+	if err == nil && updated {
+		jobs.Observe(jobs.WithObservation(ctx, l), "notification_finished", "notification_id", in.ID, "message_id", message, "result", state)
+	}
 	return nil, err
 }
 

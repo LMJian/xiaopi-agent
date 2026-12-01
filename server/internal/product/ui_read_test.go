@@ -63,9 +63,46 @@ func TestUIReadModels(t *testing.T) {
 	created, err := s.CreateTask(ctx, user, CreateTask{Kind: "event", Goal: "notify", Instruction: "合成拉伸提醒", Conversation: firstConversation,
 		Device: device.DeviceID, Expires: time.Now().Add(time.Hour).UnixMilli(), Rule: &rule, Key: id()})
 	check(t, err)
+	assertCurrentTask := func(value Object) Task {
+		t.Helper()
+		data, err := json.Marshal(value)
+		check(t, err)
+		var task Task
+		check(t, json.Unmarshal(data, &task))
+		if task.Detail == nil || task.TimelineSeq < 1 || task.Conversation != firstConversation || task.Created <= 0 {
+			t.Fatal("Task mutation omitted its required current projection")
+		}
+		return task
+	}
+	assertUnchangedIntent := func(current Task, command string) {
+		t.Helper()
+		request := UpdateTask{Version: current.Version, Command: command, Key: id()}
+		for attempt := 0; attempt < 2; attempt++ {
+			value, err := s.TaskIntent(ctx, user, current.ID, request)
+			check(t, err)
+			unchanged := assertCurrentTask(value)
+			if unchanged.ID != current.ID || unchanged.Version != current.Version || unchanged.TimelineSeq != current.TimelineSeq || unchanged.Intent != current.Intent {
+				t.Fatal("unchanged intent or its replay changed task identity, version, timeline or state")
+			}
+		}
+	}
+	current := assertCurrentTask(created)
+	paused, err := s.TaskIntent(ctx, user, current.ID, UpdateTask{Version: current.Version, Command: "pause", Key: id()})
+	check(t, err)
+	current = assertCurrentTask(paused)
+	if current.Detail.Stage != "paused" {
+		t.Fatal("Task mutation returned a stale detail projection")
+	}
+	assertUnchangedIntent(current, "pause")
+	resumed, err := s.TaskIntent(ctx, user, current.ID, UpdateTask{Version: current.Version, Command: "resume", Key: id()})
+	check(t, err)
+	assertUnchangedIntent(assertCurrentTask(resumed), "resume")
+	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM product_commands WHERE user_id=$1 AND (response ? 'instruction' OR response ? 'rule')`, user.UserID) != 0 {
+		t.Fatal("Task mutation receipt duplicated task content")
+	}
 	task, err := s.Task(ctx, user, created["task_id"].(string))
 	check(t, err)
-	if task.Conversation != firstConversation || task.Created <= 0 || task.Rule == nil || len(task.Rule.Conditions) != 2 {
+	if task.Conversation != firstConversation || task.Created <= 0 || task.Instruction != "合成拉伸提醒" || task.Rule == nil || len(task.Rule.Conditions) != 2 {
 		t.Fatalf("task detail mapping missing: %#v", task)
 	}
 	run, err := s.runtime.Create(ctx, user, agent.Spec{Aggregate: "task:" + task.ID, Profile: eventProfile, OriginDevice: device.DeviceID,
@@ -138,8 +175,8 @@ func TestUISuggestionReadIsolationAndPagination(t *testing.T) {
 		_, err = s.pool.Exec(ctx, `INSERT INTO messages(id,user_id,conversation_id,role,source_run_id,seq,body,created_at)
             SELECT $1,$2,$3,'assistant',$4,event_seq,$5,now()-make_interval(secs=>$6) FROM conversations WHERE id=$3`, message, user.UserID, conversation, run, encrypted, i)
 		check(t, err)
-		_, err = s.pool.Exec(ctx, `INSERT INTO candidates(id,user_id,run_id,task_id,task_version,context_version,memory_epoch,state,deadline,message_id)
-            SELECT $1,$2,$3,$4,1,0,memory_epoch,$5,now()+interval '1 hour',$6 FROM user_control WHERE user_id=$2`, id(), user.UserID, run, topic.ID, state, message)
+		_, err = s.pool.Exec(ctx, `INSERT INTO candidates(id,user_id,run_id,task_id,task_version,context_version,memory_epoch,state,deadline,message_id,evidence_digest)
+            SELECT $1,$2,$3,$4,1,0,memory_epoch,$5,now()+interval '1 hour',$6,decode(repeat('00',32),'hex') FROM user_control WHERE user_id=$2`, id(), user.UserID, run, topic.ID, state, message)
 		check(t, err)
 	}
 	failedContext, cancel := context.WithCancel(ctx)
@@ -198,5 +235,57 @@ func TestUISuggestionReadIsolationAndPagination(t *testing.T) {
 	check(t, err)
 	if len(empty["items"].([]Message)) != 0 {
 		t.Fatal("cleared suggestion remained visible")
+	}
+}
+
+func TestReviewApprovalReceiptsContainMetadataOnly(t *testing.T) {
+	for _, action := range []string{"calendar", "reminder"} {
+		for _, choice := range []string{"allow", "deny"} {
+			t.Run(action+"_"+choice, func(t *testing.T) {
+				ctx, s, user, _ := fixture(t)
+				var approval Approval
+				if action == "calendar" {
+					_, _, approval = acceptanceCalendar(t, ctx, s, user)
+				} else {
+					conversation, err := s.CreateConversation(ctx, user, id())
+					check(t, err)
+					_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_REMINDER"})
+					check(t, err)
+					work(t, ctx, s, "agent-shared", s.Main)
+					page, err := s.Approvals(ctx, user, "pending", "")
+					check(t, err)
+					approval = page["items"].([]Approval)[0]
+				}
+				request := Decision{Version: approval.Version, Choice: choice, Key: id()}
+				var first string
+				for attempt := 0; attempt < 2; attempt++ {
+					response, err := s.Decide(ctx, user, approval.ID, request)
+					check(t, err)
+					if _, present := response["arguments"]; present {
+						t.Fatal("approval receipt retained plaintext operation arguments")
+					}
+					for _, key := range []string{"approval_id", "version", "operation_id", "arguments_digest", "state", "expires_at_ms"} {
+						if response[key] == nil {
+							t.Fatalf("approval receipt omitted required metadata %s", key)
+						}
+					}
+					encoded, err := json.Marshal(response)
+					check(t, err)
+					if attempt == 0 {
+						first = string(encoded)
+					} else if first != string(encoded) {
+						t.Fatal("approval replay changed its metadata receipt")
+					}
+				}
+				if acceptanceCount(t, ctx, s, `SELECT count(*) FROM product_commands WHERE user_id=$1 AND response ? 'arguments'`, user.UserID) != 0 {
+					t.Fatal("persisted approval receipt retained plaintext operation arguments")
+				}
+				page, err := s.Approvals(ctx, user, "", "")
+				check(t, err)
+				if len(page["items"].([]Approval)[0].Arguments) == 0 {
+					t.Fatal("authorized approval reads lost their operation arguments")
+				}
+			})
+		}
 	}
 }

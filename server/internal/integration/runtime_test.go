@@ -176,7 +176,7 @@ func TestIdentityProofRevocationAndIsolation(t *testing.T) {
 	s := spec("bound")
 	s.OriginDevice = did
 	rid := create(t, r, p, s)
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	_, _, e = r.PrepareWait(ctx, l, "step", "device")
 	require(t, e)
 	require(t, a.RevokeDevice(ctx, p, did))
@@ -222,7 +222,7 @@ func TestLoginLockExpiryLogout(t *testing.T) {
 	s := spec("logout")
 	s.OriginDevice = did
 	rid := create(t, r, fresh, s)
-	lease := claim(t, r, "agent")
+	lease := claim(t, r, "agent-shared")
 	require(t, a.Logout(ctx, fresh))
 	_, e = a.Authenticate(ctx, token)
 	expect(t, e, fault.Unauthorized)
@@ -246,7 +246,7 @@ func TestConcurrentClaimsFencingSlotsAndAttempts(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			l, e := r.Claim(ctx, "agent")
+			l, e := r.Claim(ctx, "agent-shared")
 			if e != nil {
 				t.Error(e)
 			}
@@ -263,7 +263,7 @@ func TestConcurrentClaimsFencingSlotsAndAttempts(t *testing.T) {
 	}
 	old := got[0]
 	sql(t, "UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1", old.JobID)
-	newer := claim(t, r, "agent")
+	newer := claim(t, r, "agent-shared")
 	if newer.Token == old.Token {
 		t.Fatal("lease token reused")
 	}
@@ -280,7 +280,7 @@ func TestConcurrentClaimsFencingSlotsAndAttempts(t *testing.T) {
 		t.Fatal("old completion released new run")
 	}
 	sql(t, "UPDATE jobs SET max_attempts=0 WHERE run_id=$1", fresh)
-	l, e := r.Claim(ctx, "agent")
+	l, e := r.Claim(ctx, "agent-shared")
 	require(t, e)
 	if l != nil {
 		t.Fatal("attempt limit bypass")
@@ -297,16 +297,16 @@ func TestAgentCapacityControlAndDeadline(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		create(t, r, p, spec(fmt.Sprint(i)))
 	}
-	first := claim(t, r, "agent")
-	_ = claim(t, r, "agent")
-	none, e := r.Claim(ctx, "agent")
+	first := claim(t, r, "agent-shared")
+	_ = claim(t, r, "agent-shared")
+	none, e := r.Claim(ctx, "agent-shared")
 	require(t, e)
 	if none != nil {
 		t.Fatal("user capacity exceeded")
 	}
 	p2 := user(t, a)
 	other := create(t, r, p2, spec("other"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	if l.RunID != other {
 		t.Fatal("busy user starved other")
 	}
@@ -324,7 +324,7 @@ func TestDurableWaitEarlySignalAndIdempotency(t *testing.T) {
 	a, r, p := setup(t)
 	other := user(t, a)
 	rid := create(t, r, p, spec("wait"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	wait, cp, e := r.PrepareWait(ctx, l, "approval", "approval")
 	require(t, e)
 	if e = r.MarkWaitReady(ctx, l, wait); e == nil {
@@ -346,7 +346,7 @@ func TestDurableWaitEarlySignalAndIdempotency(t *testing.T) {
 	if count(t, "SELECT count(*) FROM jobs WHERE dedupe_key=$1", "resume:"+wait) != 1 {
 		t.Fatal("duplicate wake")
 	}
-	next := claim(t, r, "agent")
+	next := claim(t, r, "agent-shared")
 	answer, e := r.WaitDecision(ctx, next, wait)
 	require(t, e)
 	if answer != "approved" {
@@ -364,7 +364,7 @@ func TestBudgetSurvivesLeaseRestartCancelAndUnknown(t *testing.T) {
 	s.MaxSteps = 2
 	s.MaxCost = 100
 	rid := create(t, r, p, s)
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	ticket, e := r.Reserve(ctx, l, "first", 60)
 	require(t, e)
 	require(t, r.Unknown(ctx, ticket))
@@ -373,7 +373,7 @@ func TestBudgetSurvivesLeaseRestartCancelAndUnknown(t *testing.T) {
 	_, e = r.Reserve(ctx, l, "excess", 41)
 	expect(t, e, agent.ErrBudget)
 	sql(t, "UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1", l.JobID)
-	l2 := claim(t, r, "agent")
+	l2 := claim(t, r, "agent-shared")
 	_, e = r.Reserve(ctx, l2, "first", 60)
 	expect(t, e, agent.ErrUncertain)
 	second, e := r.Reserve(ctx, l2, "second", 40)
@@ -399,7 +399,7 @@ func TestBudgetSurvivesLeaseRestartCancelAndUnknown(t *testing.T) {
 	s = spec("child")
 	s.BudgetID = bid
 	child := create(t, r, p, s)
-	lc := claim(t, r, "agent")
+	lc := claim(t, r, "agent-shared")
 	if lc.RunID != child {
 		t.Fatal(lc)
 	}
@@ -440,7 +440,7 @@ func (m *deterministic) Stream(ctx context.Context, in []*schema.Message, o ...m
 func TestBudgetedModelCachesAndUnknownDoesNotRetry(t *testing.T) {
 	_, r, p := setup(t)
 	create(t, r, p, spec("model"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	m := &deterministic{}
 	bm := &agent.BudgetedModel{Runtime: r, Lease: l, Inner: m, ModelID: "synthetic", Pricing: agent.Pricing{Version: "test-v1", InputRate: 1000000, OutputRate: 1000000, MaxOutput: 32}}
 	_, e := bm.Generate(ctx, []*schema.Message{schema.UserMessage("fixed")})
@@ -498,7 +498,7 @@ func TestSDKProcess(t *testing.T) {
 	}
 	a := auth.New(pool)
 	r := agent.New(pool, a, key)
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	wait, cp, e := r.PrepareWait(ctx, l, "confirm", "approval")
 	require(t, e)
 	bm := &agent.BudgetedModel{Runtime: r, Lease: l, Inner: &deterministic{}, ModelID: "synthetic", Pricing: agent.Pricing{Version: "test-v1", InputRate: 1000000, OutputRate: 1000000, MaxOutput: 32}}
@@ -572,7 +572,7 @@ func TestEinoCrashWindowAcrossProcesses(t *testing.T) {
 	sid := uuid.NewString()
 	require(t, r.Signal(ctx, p, wait, sid, "approved"))
 	sql(t, "UPDATE jobs SET lease_until=now()-interval '1 second' WHERE run_id=$1", rid)
-	if l, e := r.Claim(ctx, "agent"); e != nil || l != nil {
+	if l, e := r.Claim(ctx, "agent-shared"); e != nil || l != nil {
 		t.Fatalf("claimed durable pending wait: %v %v", l, e)
 	}
 	require(t, r.Recover(ctx))
@@ -587,7 +587,7 @@ func TestEinoCrashWindowAcrossProcesses(t *testing.T) {
 		t.Fatal(v)
 	}
 	require(t, r.Signal(ctx, p, wait, sid, "approved"))
-	l, e := r.Claim(ctx, "agent")
+	l, e := r.Claim(ctx, "agent-shared")
 	require(t, e)
 	if l != nil {
 		t.Fatal("duplicate run resurrected")
@@ -644,7 +644,7 @@ func TestWorkersResumeRetryAndCancel(t *testing.T) {
 func TestIdentityHTTP(t *testing.T) {
 	a, rt, p := setup(t)
 	rid := create(t, rt, p, spec("http-wait"))
-	lease := claim(t, rt, "agent")
+	lease := claim(t, rt, "agent-shared")
 	wait, cp, err := rt.PrepareWait(ctx, lease, "http", "approval")
 	require(t, err)
 	require(t, (&agent.FencedStore{Runtime: rt, Lease: lease}).Set(ctx, cp, []byte("synthetic")))
@@ -800,7 +800,7 @@ func TestDeviceExpiryAndIndependentCloudRun(t *testing.T) {
 	_, e = a.Register(ctx, p, c.ID, sig, "")
 	expect(t, e, fault.Conflict)
 	rid := create(t, r, p, spec("cloud"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	require(t, a.RevokeDevice(ctx, p, did))
 	require(t, r.CheckLease(ctx, l))
 	require(t, r.Finish(ctx, l, []byte("cloud done"), nil))
@@ -821,8 +821,8 @@ func TestConcurrentSharedBudgetAndCanceledModel(t *testing.T) {
 	s.Aggregate = "race-b"
 	s.BudgetID = budget
 	create(t, r, p, s)
-	one := claim(t, r, "agent")
-	two := claim(t, r, "agent")
+	one := claim(t, r, "agent-shared")
+	two := claim(t, r, "agent-shared")
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	wins := 0
@@ -852,7 +852,7 @@ func TestConcurrentSharedBudgetAndCanceledModel(t *testing.T) {
 	require(t, e)
 	require(t, r.Cancel(ctx, p, two.RunID, v.Version))
 	create(t, r, p, spec("late-model"))
-	lease := claim(t, r, "agent")
+	lease := claim(t, r, "agent-shared")
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	bm := &agent.BudgetedModel{Runtime: r, Lease: lease, Inner: &lateModel{entered: entered, release: release}, ModelID: "synthetic", Pricing: agent.Pricing{Version: "test-v1", InputRate: 1000000, OutputRate: 1000000, MaxOutput: 32}}
@@ -889,7 +889,7 @@ func TestWaitDenialExpiryAndCorruptRecoveryDoNotBlockOthers(t *testing.T) {
 	var work []waiting
 	for _, name := range []string{"bad", "good"} {
 		rid := create(t, r, p, spec(name))
-		l := claim(t, r, "agent")
+		l := claim(t, r, "agent-shared")
 		w, cp, e := r.PrepareWait(ctx, l, "step", "approval")
 		require(t, e)
 		require(t, (&agent.FencedStore{Runtime: r, Lease: l}).Set(ctx, cp, []byte("synthetic checkpoint")))
@@ -901,7 +901,7 @@ func TestWaitDenialExpiryAndCorruptRecoveryDoNotBlockOthers(t *testing.T) {
 	}
 	sql(t, "UPDATE checkpoints SET encrypted_payload=decode('00','hex') WHERE run_id=$1", work[0].run)
 	for i := 0; i < 2; i++ {
-		l := claim(t, r, "agent")
+		l := claim(t, r, "agent-shared")
 		var w waiting
 		for _, candidate := range work {
 			if candidate.run == l.RunID {
@@ -928,7 +928,7 @@ func TestWaitDenialExpiryAndCorruptRecoveryDoNotBlockOthers(t *testing.T) {
 		t.Fatal("partial failure swallowed other run")
 	}
 	rid := create(t, r, p, spec("expired-wait"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	w, cp, e := r.PrepareWait(ctx, l, "step", "approval")
 	require(t, e)
 	require(t, (&agent.FencedStore{Runtime: r, Lease: l}).Set(ctx, cp, []byte("synthetic")))
@@ -980,7 +980,7 @@ func TestAccountCleanupRetriesAndStoredSecrets(t *testing.T) {
 func TestDatabaseErrorsAreNotAbsence(t *testing.T) {
 	a, r, p := setup(t)
 	rid := create(t, r, p, spec("dependency"))
-	l := claim(t, r, "agent")
+	l := claim(t, r, "agent-shared")
 	// Fault uses a closed private pool; real pgx error conversion is exercised, not a mocked DISABLED flag.
 	cfg, e := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
 	require(t, e)
@@ -996,7 +996,7 @@ func TestDatabaseErrorsAreNotAbsence(t *testing.T) {
 			return e
 		},
 		func() error { _, e := badRuntime.Get(ctx, p, rid); return e },
-		func() error { _, e := badRuntime.Claim(ctx, "agent"); return e },
+		func() error { _, e := badRuntime.Claim(ctx, "agent-shared"); return e },
 		func() error { return badRuntime.Recover(ctx) }, func() error { return badRuntime.Sweep(ctx) },
 		func() error { return badRuntime.CheckLease(ctx, l) },
 	}

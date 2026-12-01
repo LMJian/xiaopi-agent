@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,6 +50,11 @@ func TestUISimulatorFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Test-only fault selection, excluded from production migrations and builds.
+	if _, err = pool.Exec(ctx, `CREATE TABLE ui_event_failure_target(task_id uuid PRIMARY KEY,armed_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatal(err)
+	}
+
 	model := httptest.NewTLSServer(http.HandlerFunc(uiModelResponse))
 	defer model.Close()
 	roots := x509.NewCertPool()
@@ -72,6 +78,22 @@ func TestUISimulatorFixture(t *testing.T) {
 	var offline atomic.Bool
 	upstream, _ := url.Parse(serviceURL)
 	reverse := httputil.NewSingleHostReverseProxy(upstream)
+	var holdExport atomic.Bool
+	var heldExports atomic.Int64
+	releaseExport := make(chan struct{})
+	var releaseOnce sync.Once
+	reverse.ModifyResponse = func(response *http.Response) error {
+		if response.Request.URL.Path == "/v1/memories/export" && holdExport.Load() {
+			heldExports.Add(1)
+			select {
+			case <-releaseExport:
+			case <-response.Request.Context().Done():
+			case <-time.After(18 * time.Second):
+			}
+		}
+		return nil
+	}
+
 	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if offline.Load() {
 			http.Error(w, "synthetic network unavailable", http.StatusServiceUnavailable)
@@ -91,20 +113,66 @@ func TestUISimulatorFixture(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		}
 		switch r.URL.Path {
+		case "/approval-pagination":
+			tag, err := pool.Exec(ctx, `WITH source AS (
+ SELECT o.*,a.id AS approval_id FROM approvals a JOIN tool_operations o ON o.id=a.operation_id
+ WHERE a.user_id=$1 AND a.state='pending' AND o.arguments IS NOT NULL ORDER BY a.created_at DESC LIMIT 1
+), moved AS (
+ UPDATE approvals SET id='00000000-0000-4000-8000-000000000001' FROM source WHERE approvals.id=source.approval_id
+), added AS (
+ INSERT INTO tool_operations(id,user_id,run_id,device_id,registration_version,auth_epoch,action,arguments_digest,state,expires_at)
+ SELECT ('eeeeeeee-eeee-4eee-8eee-'||lpad(n::text,12,'0'))::uuid,user_id,run_id,device_id,registration_version,auth_epoch,action,arguments_digest,'awaiting_approval',expires_at
+ FROM source CROSS JOIN generate_series(1,32) n RETURNING id,user_id,expires_at
+) INSERT INTO approvals(id,user_id,operation_id,state,expires_at)
+ SELECT ('ffffffff-ffff-4fff-8fff-'||right(id::text,12))::uuid,user_id,id,'pending',expires_at FROM added`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			if tag.RowsAffected() != 32 {
+				fail(fmt.Errorf("expected one real approval and 32 synthetic page fillers"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"seeded": true})
+		case "/approval-pagination-clear":
+			_, err := pool.Exec(ctx, `WITH removed AS (
+ DELETE FROM approvals WHERE user_id=$1 AND operation_id::text LIKE 'eeeeeeee-eeee-4eee-8eee-%'
+) DELETE FROM tool_operations WHERE user_id=$1 AND id::text LIKE 'eeeeeeee-eeee-4eee-8eee-%'`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"cleared": true})
+		case "/export-hold":
+			holdExport.Store(true)
+			_ = json.NewEncoder(w).Encode(map[string]bool{"held": true})
+		case "/export-release":
+			holdExport.Store(false)
+			releaseOnce.Do(func() { close(releaseExport) })
+			_ = json.NewEncoder(w).Encode(map[string]bool{"released": true})
 		case "/status":
 			counts := map[string]int{}
 			for key, query := range map[string]string{
-				"assistant_messages":      `SELECT count(*) FROM messages WHERE user_id=$1 AND role='assistant' AND body IS NOT NULL`,
-				"legacy_limits_preserved": `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='event' AND version>1 AND max_delay_ms=119999 AND mod(extract(milliseconds FROM expires_at)::integer,1000)=123`,
-				"completed_tasks":         `SELECT count(*) FROM tasks WHERE user_id=$1 AND lifecycle_state='completed'`,
-				"active_users":            `SELECT count(*) FROM users WHERE id=$1 AND active`,
-				"canceled_runs":           `SELECT count(*) FROM runs WHERE user_id=$1 AND state='canceled'`,
-				"active_memories":         `SELECT count(*) FROM memories WHERE user_id=$1 AND status='active'`,
-				"published_suggestions":   `SELECT count(*) FROM candidates c JOIN tasks t ON t.id=c.task_id WHERE c.user_id=$1 AND c.state='published' AND t.topic_key='task-review'`,
-				"pending_approvals":       `SELECT count(*) FROM approvals WHERE user_id=$1 AND state='pending'`,
-				"ready_calendar":          `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='ready'`,
-				"calendar_unknown":        `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='unknown'`,
-				"calendar_success":        `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='succeeded'`,
+				"retried_reminders":           `SELECT count(*) FROM tasks t JOIN task_occurrences o ON o.task_id=t.id JOIN prepared_outputs p ON p.run_id=o.run_id WHERE t.user_id=$1 AND t.kind='event' AND o.state='succeeded' AND p.state='committed' AND EXISTS(SELECT 1 FROM runs r WHERE r.user_id=t.user_id AND r.aggregate_key='task:'||t.id::text AND r.state='failed')`,
+				"independent_event_completed": `SELECT count(*) FROM tasks t WHERE t.user_id=$1 AND t.kind='event' AND t.lifecycle_state='completed' AND t.review_ready_at>=(SELECT min(armed_at) FROM ui_event_failure_target) AND t.id NOT IN (SELECT task_id FROM ui_event_failure_target)`,
+				"failed_reminders":            `SELECT count(*) FROM task_occurrences o JOIN tasks t ON t.id=o.task_id WHERE t.user_id=$1 AND t.kind='event' AND o.state='failed' AND t.active_run_id IS NULL AND o.deadline>now()`,
+				"review_ready_tasks":          `SELECT count(*) FROM tasks WHERE user_id=$1 AND review_ready_at IS NOT NULL`,
+				"assistant_messages":          `SELECT count(*) FROM messages WHERE user_id=$1 AND role='assistant' AND body IS NOT NULL`,
+				"precise_limits_preserved":    `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='event' AND version>1 AND max_delay_ms=119999 AND mod(extract(milliseconds FROM expires_at)::integer,1000)=123`,
+				"completed_tasks":             `SELECT count(*) FROM tasks WHERE user_id=$1 AND lifecycle_state='completed'`,
+				"active_users":                `SELECT count(*) FROM users WHERE id=$1 AND active`,
+				"running_main":                `SELECT count(*) FROM runs WHERE user_id=$1 AND profile='main' AND state='running'`,
+				"latest_main_canceled":        `SELECT count(*) FROM (SELECT state FROM runs WHERE user_id=$1 AND profile='main' ORDER BY created_at DESC,id DESC LIMIT 1) latest WHERE state='canceled'`,
+				"canceled_runs":               `SELECT count(*) FROM runs WHERE user_id=$1 AND state='canceled'`,
+				"active_memories":             `SELECT count(*) FROM memories WHERE user_id=$1 AND status='active'`,
+				"published_suggestions":       `SELECT count(*) FROM candidates c JOIN tasks t ON t.id=c.task_id WHERE c.user_id=$1 AND c.state='published' AND t.topic_key='task-review'`,
+				"pending_approvals":           `SELECT count(*) FROM approvals WHERE user_id=$1 AND state='pending'`,
+				"ready_calendar":              `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='ready'`,
+				"calendar_unknown":            `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='unknown'`,
+				"calendar_tasks":              `SELECT count(*) FROM tasks WHERE user_id=$1 AND goal_kind='action'`,
+				"continued_tasks":             `SELECT count(*) FROM tasks t WHERE t.user_id=$1 AND (SELECT count(*) FROM task_occurrences oc WHERE oc.task_id=t.id)>1`,
+				"extended_calendar_deadlines": `SELECT count(*) FROM tasks t JOIN tool_operations o ON o.id=t.creation_operation_id JOIN runs r ON r.id=o.run_id WHERE t.user_id=$1 AND t.expires_at>r.deadline`,
+				"calendar_success":            `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='succeeded'`,
 			} {
 				var n int
 				if err := pool.QueryRow(ctx, query, owner).Scan(&n); err != nil {
@@ -113,8 +181,44 @@ func TestUISimulatorFixture(t *testing.T) {
 				}
 				counts[key] = n
 			}
+			counts["held_exports"] = int(heldExports.Load())
 			_ = json.NewEncoder(w).Encode(counts)
-		case "/legacy-task-limits":
+		case "/goal-due":
+			// Advance the isolated fixture window only. Production never rewrites
+			// its frozen UTC calendar boundaries.
+			if body["facts"] == "include" {
+				if _, err := pool.Exec(ctx, `UPDATE tasks SET review_ready_at=now()-interval '2 days' WHERE user_id=$1 AND review_ready_at IS NOT NULL`, owner); err != nil {
+					fail(err)
+					return
+				}
+			}
+			_, err := pool.Exec(ctx, `UPDATE goal_review_windows SET starts_at=now()-interval '8 days',ends_at=now()-interval '1 day',due_at=now()-interval '1 hour',deadline=now()+interval '47 hours' WHERE user_id=$1 AND week_no=(SELECT min(week_no) FROM goal_review_windows WHERE user_id=$1 AND state='scheduled') AND state='scheduled'`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+
+			time.Sleep(6 * time.Second)
+			_ = json.NewEncoder(w).Encode(map[string]bool{"advanced": true})
+		case "/source-tombstone":
+			_, err := pool.Exec(ctx, `UPDATE messages SET body=NULL WHERE user_id=$1 AND id IN (SELECT source_message_id FROM memories WHERE user_id=$1 AND status='active')`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"cleared": true})
+		case "/task-version-bump":
+			tag, err := pool.Exec(ctx, `UPDATE tasks SET version=version+1 WHERE id=(SELECT t.id FROM tasks t JOIN tool_operations o ON o.id=t.creation_operation_id WHERE t.user_id=$1 AND t.goal_kind='action' AND o.state='awaiting_approval' ORDER BY t.created_at DESC,t.id DESC LIMIT 1)`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				fail(fmt.Errorf("expected one pending synthetic calendar task"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"changed": true})
+		case "/precise-task-limits":
 			tag, err := pool.Exec(ctx, `UPDATE tasks SET max_delay_ms=119999,expires_at=date_trunc('second',expires_at)+interval '123 milliseconds'
                 WHERE user_id=$1 AND kind='event' AND lifecycle_state='open'`, owner)
 			if err != nil {
@@ -125,7 +229,7 @@ func TestUISimulatorFixture(t *testing.T) {
 				fail(fmt.Errorf("expected exactly one open synthetic reminder"))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]bool{"loaded_legacy_values": true})
+			_ = json.NewEncoder(w).Encode(map[string]bool{"loaded_precise_values": true})
 		case "/topic-due":
 			_, err := pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE user_id=$1`, owner)
 			if err != nil {
@@ -147,6 +251,32 @@ func TestUISimulatorFixture(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"injected": true})
+		case "/fail-next-reminder":
+			// The sequence increment survives the injected transaction rollback,
+			// so only the first real event computation fails. UI retries use the
+			// production retry endpoint and original occurrence deadline.
+			_, err := pool.Exec(ctx, `CREATE SEQUENCE ui_event_failure;
+              CREATE FUNCTION ui_event_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                IF EXISTS(SELECT 1 FROM task_occurrences o JOIN ui_event_failure_target target ON target.task_id=o.task_id WHERE o.run_id=NEW.run_id) THEN
+                  IF nextval('ui_event_failure')=1 THEN RAISE EXCEPTION 'synthetic event calculation failure'; END IF;
+                END IF;
+                RETURN NEW;
+              END $$;
+              CREATE TRIGGER ui_event_failure BEFORE INSERT ON prepared_outputs FOR EACH ROW EXECUTE FUNCTION ui_event_failure()`)
+			if err != nil {
+				fail(err)
+				return
+			}
+			selected, err := pool.Exec(ctx, `INSERT INTO ui_event_failure_target(task_id) SELECT id FROM tasks WHERE user_id=$1 AND kind='event' AND lifecycle_state='open' ORDER BY created_at DESC,id DESC LIMIT 1`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			if selected.RowsAffected() != 1 {
+				fail(fmt.Errorf("expected one target reminder"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"armed": true})
 		case "/matched-event":
 			if err := uiMatchedEvent(ctx, pool, owner, serviceURL); err != nil {
 				fail(err)
@@ -238,7 +368,7 @@ func uiModelResponse(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(4 * time.Second):
+		case <-time.After(20 * time.Second):
 		}
 	}
 	chunk, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}, "usage": usage})

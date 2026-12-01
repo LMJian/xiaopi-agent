@@ -13,6 +13,7 @@ import (
 	"personal-agent/server/internal/auth"
 	"personal-agent/server/internal/checkpoint"
 	"personal-agent/server/internal/fault"
+	"personal-agent/server/internal/jobs"
 	"time"
 )
 
@@ -164,6 +165,7 @@ func (m *BudgetedModel) Generate(ctx context.Context, messages []*schema.Message
 		return nil, e
 	}
 	if len(t.Cached) > 0 {
+		jobs.Observe(jobs.WithObservation(ctx, m.Lease), "model_finished", "result", "reused", "model_step_id", t.ID)
 		var v schema.Message
 		e = json.Unmarshal(t.Cached, &v)
 		return &v, e

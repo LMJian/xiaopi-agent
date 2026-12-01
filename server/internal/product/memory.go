@@ -137,6 +137,18 @@ func (s *Service) MutateMemory(ctx context.Context, p Session, mid string, in Up
 	})
 }
 func (s *Service) invalidateMemory(ctx context.Context, tx pgx.Tx, owner string) error {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT run_id::text FROM context_manifests WHERE user_id=$1`, owner)
+	if err != nil {
+		return err
+	}
+	runs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if err = timelineInvalidation(ctx, tx, owner, runs, timelineCancellation{Reason: "source_changed", OperationStates: []string{"awaiting_approval", "ready"}}); err != nil {
+		return err
+	}
+
 	for _, q := range []string{
 		`UPDATE user_control SET memory_epoch=memory_epoch+1 WHERE user_id=$1`,
 		`DELETE FROM run_drafts WHERE user_id=$1`,
@@ -162,64 +174,51 @@ func (s *Service) invalidateMemory(ctx context.Context, tx pgx.Tx, owner string)
 	}
 	return nil
 }
-func (s *Service) memoryContext(ctx context.Context, l jobs.Lease, input string) ([]string, error) {
-	return withTx(ctx, s.pool, func(tx pgx.Tx) ([]string, error) {
-		if _, err := auth.Lock(ctx, tx, l.UserID, true); err != nil {
-			return nil, err
+func (s *Service) selectContextMemories(ctx context.Context, tx pgx.Tx, owner, input string) ([]Memory, error) {
+	rows, err := tx.Query(ctx, `SELECT `+memoryColumns+` FROM memories WHERE user_id=$1 AND status='active' AND origin='user_explicit' ORDER BY created_at DESC,id DESC LIMIT 64`, owner)
+	if err != nil {
+		return nil, err
+	}
+	type scored struct {
+		Memory
+		Score int
+	}
+	candidates := make([]scored, 0, 64)
+	keywords := memoryKeywords(input)
+	for rows.Next() {
+		m, e := s.memoryRow(rows, owner)
+		if e != nil {
+			rows.Close()
+			return nil, e
 		}
-		var current bool
-		err := tx.QueryRow(ctx, `SELECT cr.memory_epoch=u.memory_epoch FROM conversation_runs cr JOIN user_control u ON u.user_id=cr.user_id WHERE cr.user_id=$1 AND cr.run_id=$2`, l.UserID, l.RunID).Scan(&current)
-		if err != nil {
-			return nil, notFound(err)
-		}
-		if !current {
-			return nil, fault.Conflict
-		}
-		rows, err := tx.Query(ctx, `SELECT `+memoryColumns+` FROM memories WHERE user_id=$1 AND status='active' AND origin='user_explicit' ORDER BY created_at DESC LIMIT 64`, l.UserID)
-		if err != nil {
-			return nil, err
-		}
-		type scored struct {
-			Memory
-			Score int
-		}
-		candidates := make([]scored, 0, 64)
-		keywords := memoryKeywords(input)
-		for rows.Next() {
-			m, e := s.memoryRow(rows, l.UserID)
-			if e != nil {
-				rows.Close()
-				return nil, e
-			}
-			if len(m.Content) <= 2048 {
-				normalized := strings.ToLower(m.Content)
-				score := 0
-				for term := range keywords {
-					if strings.Contains(normalized, term) {
-						score++
-					}
+		if len(m.Content) <= 2048 {
+			normalized := strings.ToLower(m.Content)
+			score := 0
+			for term := range keywords {
+				if strings.Contains(normalized, term) {
+					score++
 				}
+			}
+			if score > 0 {
 				candidates = append(candidates, scored{Memory: m, Score: score})
 			}
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-		sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Score > candidates[j].Score })
-		if len(candidates) > 4 {
-			candidates = candidates[:4]
-		}
-		output := make([]string, 0, len(candidates))
-		for _, m := range candidates {
-			if err = recordContextMemory(ctx, tx, l, m.Memory); err != nil {
-				return nil, err
-			}
-			output = append(output, m.Content)
-		}
-		return output, nil
-	})
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Score > candidates[j].Score })
+	if len(candidates) > 4 {
+		candidates = candidates[:4]
+	}
+
+	output := make([]Memory, 0, len(candidates))
+	for _, m := range candidates {
+		output = append(output, m.Memory)
+	}
+	return output, nil
 }
 
 func recordContextMemory(ctx context.Context, tx pgx.Tx, l jobs.Lease, memory Memory) error {

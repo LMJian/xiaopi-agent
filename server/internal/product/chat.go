@@ -14,10 +14,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"personal-agent/server/internal/agent"
 	"personal-agent/server/internal/fault"
+	"personal-agent/server/internal/jobs"
 )
 
 const pageSize = 32
-const mainProfile = "main-v1"
+const mainProfile = "main"
 
 type Conversation struct {
 	ID      string `json:"conversation_id"`
@@ -48,9 +49,10 @@ type Accepted struct {
 	ClientMessageID string `json:"client_message_id"`
 }
 type PostMessage struct {
-	ClientID   string `json:"client_message_id"`
-	Content    string `json:"content"`
-	TargetTask string `json:"target_task_id,omitempty"`
+	Continuation *TaskContinuation `json:"task_continuation,omitempty"`
+	ClientID     string            `json:"client_message_id"`
+	Content      string            `json:"content"`
+	TargetTask   string            `json:"target_task_id,omitempty"`
 }
 type Event struct {
 	Seq     int64  `json:"seq"`
@@ -146,7 +148,9 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		(in.TargetTask != "" && !isID(in.TargetTask)) {
 		return Accepted{}, fault.Invalid
 	}
-	return withTx(ctx, s.pool, func(tx pgx.Tx) (Accepted, error) {
+	profile := mainProfile
+	created := false
+	out, err := withTx(ctx, s.pool, func(tx pgx.Tx) (Accepted, error) {
 		epoch, err := s.auth.CheckUserTx(ctx, tx, p)
 		if err != nil {
 			return Accepted{}, err
@@ -182,17 +186,35 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		if s.model == nil {
 			return Accepted{}, ErrModelUnavailable
 		}
+		binding, err := s.bindContinuation(ctx, tx, p, conversation, in)
+		if err != nil {
+			return Accepted{}, err
+		}
+
 		out.UserMessageID = id()
 		cipher, err := s.seal(p.UserID, conversation, "message:"+out.UserMessageID, []byte(content))
 		if err != nil {
 			return Accepted{}, err
 		}
+		aggregate := "chat:" + out.UserMessageID
+		if binding.mode == "revise" {
+			aggregate = "task:" + binding.task
+		}
 		out.RunID, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, agent.Spec{
-			Aggregate: "chat:" + out.UserMessageID, Profile: mainProfile, MaxSteps: 8, MaxCost: s.model.maxCost, Deadline: time.Now().Add(5 * time.Minute),
+			Aggregate: aggregate, Profile: profile, MaxSteps: 8, MaxCost: s.model.maxCost, Deadline: binding.deadline,
 		})
 		if err != nil {
 			return Accepted{}, err
 		}
+		if binding.mode == "revise" {
+			if _, err = tx.Exec(ctx, `INSERT INTO task_occurrences(id,user_id,task_id,trigger_key,trigger_version,window_key,state,run_id,deadline) VALUES($1,$2,$3,'continuation',$4,$5,'running',$6,$7)`, binding.occurrence, p.UserID, binding.task, binding.version, out.UserMessageID, out.RunID, binding.deadline); err != nil {
+				return Accepted{}, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET active_run_id=$2 WHERE id=$1 AND user_id=$3`, binding.task, out.RunID, p.UserID); err != nil {
+				return Accepted{}, err
+			}
+		}
+		created = true
 		seq, err := addEvent(ctx, tx, p.UserID, conversation, "message_committed", Object{"message_id": out.UserMessageID, "message_version": 1})
 		if err != nil {
 			return Accepted{}, err
@@ -206,14 +228,23 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		if err != nil {
 			return Accepted{}, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch)
-            VALUES($1,$2,$3,$4,$5,(SELECT memory_epoch FROM user_control WHERE user_id=$2))`, out.RunID, p.UserID, conversation, out.UserMessageID, contextVersion+1)
+		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch,target_task_id,task_continuation_mode,occurrence_id,task_version)
+            VALUES($1,$2,$3,$4,$5,(SELECT memory_epoch FROM user_control WHERE user_id=$2),NULLIF($6,'')::uuid,NULLIF($7,''),NULLIF($8,'')::uuid,NULLIF($9::bigint,0))`, out.RunID, p.UserID, conversation, out.UserMessageID, contextVersion+1, binding.task, binding.mode, binding.occurrence, binding.version)
 		if err != nil {
 			return Accepted{}, err
+		}
+		if binding.mode == "revise" {
+			if err = appendRunTaskEvent(ctx, tx, p.UserID, out.RunID, taskEvent{Key: "continuation:" + binding.occurrence, Kind: "continuation_accepted"}); err != nil {
+				return Accepted{}, err
+			}
 		}
 		_, err = addEvent(ctx, tx, p.UserID, conversation, "run_state_changed", Object{"run_id": out.RunID, "run_version": 1, "state": "queued", "publication_state": "pending"})
 		return out, err
 	})
+	if err == nil && created {
+		jobs.Observe(jobs.WithObservation(ctx, jobs.Lease{RunID: out.RunID, Profile: profile}), "run_queued", "message_id", out.UserMessageID)
+	}
+	return out, err
 }
 
 const messageColumns = `id::text,version,conversation_id::text,role,seq,client_message_id::text,source_run_id::text,reply_to::text,created_at,body,(SELECT c.id::text FROM candidates c WHERE c.message_id=messages.id AND c.state='published')`

@@ -20,7 +20,7 @@ func acceptanceCalendar(t *testing.T, ctx context.Context, s *Service, user Sess
 	check(t, err)
 	run, err := s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: acceptanceCalendarText})
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	page, err := s.Approvals(ctx, user, "pending", "")
 	check(t, err)
 	items := page["items"].([]Approval)
@@ -94,7 +94,7 @@ func TestAcceptanceCalendarUnknownReconciliation(t *testing.T) {
 			check(t, err)
 			_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: acceptanceCalendarText})
 			check(t, err)
-			lease, err := s.runtime.Claim(ctx, "agent")
+			lease, err := s.runtime.Claim(ctx, "agent-shared")
 			check(t, err)
 			if lease == nil {
 				t.Fatal("missing follow-up run")
@@ -261,7 +261,7 @@ func TestAcceptanceSharedWatchRevisionRecoveryAndMixedBatch(t *testing.T) {
 		t.Fatal("offline event revision was rewritten")
 	}
 	work(t, ctx, s, "control", s.Dispatch)
-	work(t, ctx, s, "agent", s.EventRun)
+	work(t, ctx, s, "agent-shared", s.EventRun)
 	work(t, ctx, s, "control", s.Publish)
 	var count int
 	check(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM task_occurrences WHERE user_id=$1 AND state='succeeded'`, user.UserID).Scan(&count))
@@ -289,7 +289,7 @@ func TestAcceptanceCalendarReadyCheckpointRecovery(t *testing.T) {
 	decision := Decision{Version: approval.Version, Choice: "deny", Key: id()}
 	_, err = s.Decide(ctx, user, approval.ID, decision)
 	check(t, err)
-	lease, err := s.runtime.Claim(ctx, "agent")
+	lease, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if lease != nil {
 		t.Fatal("approval signal woke the Run before its checkpoint hand-off")
@@ -300,7 +300,7 @@ func TestAcceptanceCalendarReadyCheckpointRecovery(t *testing.T) {
 	check(t, runtime.Recover(ctx))
 	_, err = s.Decide(ctx, user, approval.ID, decision)
 	check(t, err)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 	page, err := s.Snapshot(ctx, user, conversation.ID, "")
 	check(t, err)
@@ -322,7 +322,7 @@ func TestAcceptanceExpiredLeaseCannotProposeCalendar(t *testing.T) {
 	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: acceptanceCalendarText})
 	check(t, err)
 	var lease *jobs.Lease
-	lease, err = s.runtime.Claim(ctx, "agent")
+	lease, err = s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if lease == nil {
 		t.Fatal("missing calendar run")
@@ -378,12 +378,12 @@ func TestAcceptanceProactiveReviewLeaseRecovery(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE task_id=$1`, topic.ID)
 	check(t, err)
 	check(t, s.maintain(ctx))
-	work(t, ctx, s, "agent", s.Proactive)
+	work(t, ctx, s, "agent-shared", s.Proactive)
 	var candidate, run string
 	check(t, s.pool.QueryRow(ctx, `SELECT id::text,run_id::text FROM candidates WHERE task_id=$1 AND state='deferred'`, topic.ID).Scan(&candidate, &run))
 	_, err = s.pool.Exec(ctx, `UPDATE jobs SET available_at=now()-interval '1 second' WHERE run_id=$1 AND state='queued'`, run)
 	check(t, err)
-	crashed, err := s.runtime.Claim(ctx, "agent")
+	crashed, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if crashed == nil || crashed.RunID != run {
 		t.Fatal("deferred review was not ready")
@@ -394,7 +394,7 @@ func TestAcceptanceProactiveReviewLeaseRecovery(t *testing.T) {
 	_, err = s.pool.Exec(ctx, `UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1`, crashed.JobID)
 	check(t, err)
 	s.runtime = agent.New(s.pool, s.auth, []byte("01234567890123456789012345678901"))
-	work(t, ctx, s, "agent", s.Proactive)
+	work(t, ctx, s, "agent-shared", s.Proactive)
 	work(t, ctx, s, "control", s.Publish)
 	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM candidates WHERE id=$1 AND state='published'`, candidate) != 1 ||
 		acceptanceCount(t, ctx, s, `SELECT count(*) FROM model_steps WHERE run_id=$1 AND state='settled'`, run) != 3 ||
@@ -409,7 +409,7 @@ func TestAcceptanceEarlyDecisionBeforeCheckpoint(t *testing.T) {
 	check(t, err)
 	run, err := s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: acceptanceCalendarText})
 	check(t, err)
-	lease, err := s.runtime.Claim(ctx, "agent")
+	lease, err := s.runtime.Claim(ctx, "agent-shared")
 	check(t, err)
 	if lease == nil {
 		t.Fatal("missing original calendar run")
@@ -433,8 +433,8 @@ func TestAcceptanceEarlyDecisionBeforeCheckpoint(t *testing.T) {
 	check(t, err)
 	s.runtime = agent.New(s.pool, s.auth, []byte("01234567890123456789012345678901"))
 	check(t, s.runtime.Recover(ctx))
-	work(t, ctx, s, "agent", s.Main)
-	work(t, ctx, s, "agent", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
+	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
 	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM resume_signals WHERE wait_id=$1 AND consumed`, wait) != 1 ||
 		acceptanceCount(t, ctx, s, `SELECT count(*) FROM tool_operations WHERE run_id=$1`, run.RunID) != 1 ||

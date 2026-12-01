@@ -148,10 +148,87 @@
       "proof": "runtime",
       "tier": "critical",
       "timeout_seconds": 1800
+    },
+    "next-capacity": {
+      "argv": [
+        "python3",
+        "scripts/check-identity-runtime.py",
+        "--next-capacity"
+      ],
+      "proof": "runtime",
+      "tier": "critical",
+      "timeout_seconds": 600,
+      "budget": {
+        "workload": {
+          "model_delay_ms": 2000,
+          "samples": 30,
+          "accounts": 2
+        },
+        "metrics": {
+          "capacity.queue_p95_over_limit": {
+            "area": "performance",
+            "unit": "ratio",
+            "max": 1
+          },
+          "capacity.first_draft_delta_ms": {
+            "area": "performance",
+            "unit": "milliseconds",
+            "max": 1000
+          }
+        },
+        "inputs": []
+      }
+    },
+    "next-iteration-go": {
+      "argv": [
+        "python3",
+        "scripts/check-identity-runtime.py",
+        "--next"
+      ],
+      "proof": "runtime",
+      "tier": "critical",
+      "timeout_seconds": 600,
+      "budget": {
+        "workload": {
+          "timeline_page_limit": 50,
+          "goal_evidence_limit": 21,
+          "export_memory_limit": 100
+        },
+        "metrics": {
+          "next.goal.max_evidence_rows": {
+            "area": "io",
+            "unit": "records/query",
+            "max": 21
+          },
+          "next.duplicate.external_writes": {
+            "area": "retry",
+            "unit": "writes/replay",
+            "max": 0
+          },
+          "next.goal.max_job_claims": {
+            "area": "loops",
+            "unit": "claims/job",
+            "max": 3
+          },
+          "next.export.max_bytes": {
+            "area": "data_size",
+            "unit": "UTF8-bytes/file",
+            "max": 262144
+          },
+          "next.context.max_wire_bytes": {
+            "area": "data_size",
+            "unit": "bytes/request",
+            "max": 65536
+          }
+        },
+        "inputs": []
+      }
     }
   },
   "stage_checks": {
     "review": [
+      "next-capacity",
+      "next-iteration-go",
       "ui-e2e",
       "m0-ios",
       "mvp-go",

@@ -24,11 +24,12 @@ type Principal struct {
 	TokenHash        []byte
 }
 type Service struct {
-	Pool    *pgxpool.Pool
-	hashing chan struct{}
+	BeforeInvalidRuns func(context.Context, pgx.Tx, string) error
+	Pool              *pgxpool.Pool
+	hashing           chan struct{}
 }
 
-func New(p *pgxpool.Pool) *Service { return &Service{p, make(chan struct{}, 2)} }
+func New(p *pgxpool.Pool) *Service { return &Service{Pool: p, hashing: make(chan struct{}, 2)} }
 func Digest(token string) []byte   { v := sha256.Sum256([]byte(token)); return v[:] }
 func token(prefix string) (string, error) {
 	b := make([]byte, 32)
@@ -420,7 +421,7 @@ func (s *Service) RevokeDevice(ctx context.Context, p Principal, id string) erro
 	if _, e = tx.Exec(ctx, "UPDATE runs SET state='canceled',reason='device_revoked',version=version+1 WHERE origin_device=$1 AND state NOT IN ('succeeded','failed','canceled')", id); e != nil {
 		return e
 	}
-	if e = cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
+	if e = s.cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
 		return e
 	}
 	return tx.Commit(ctx)
@@ -439,7 +440,7 @@ func (s *Service) Logout(ctx context.Context, p Principal) error {
 			return e
 		}
 	}
-	if e = cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
+	if e = s.cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
 		return e
 	}
 	return tx.Commit(ctx)
@@ -458,7 +459,7 @@ func (s *Service) DeleteAccount(ctx context.Context, p Principal) error {
 			return e
 		}
 	}
-	if e = cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
+	if e = s.cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
 		return e
 	}
 	if _, e = tx.Exec(ctx, `INSERT INTO jobs(id,user_id,queue,kind,dedupe_key,state,deadline) VALUES($1,$2,'control','account_erase','account_erase','queued',now()+interval '1 day') ON CONFLICT(user_id,dedupe_key) DO NOTHING`, uuid.NewString(), p.UserID); e != nil {
@@ -491,7 +492,13 @@ func (s *Service) Erase(ctx context.Context, userID string) error {
 }
 
 // Caller already holds user_control; revoke the entire bound execution atomically.
-func cancelInvalidRuns(ctx context.Context, tx pgx.Tx, user string) error {
+func (s *Service) cancelInvalidRuns(ctx context.Context, tx pgx.Tx, user string) error {
+	if s.BeforeInvalidRuns != nil {
+		if err := s.BeforeInvalidRuns(ctx, tx, user); err != nil {
+			return err
+		}
+	}
+
 	for _, q := range []string{
 		`UPDATE runs r SET state='canceled',reason='identity_revoked',version=version+1 WHERE r.user_id=$1 AND r.state NOT IN ('succeeded','failed','canceled') AND (NOT EXISTS(SELECT 1 FROM users u WHERE u.id=r.user_id AND u.active) OR (r.origin_device IS NOT NULL AND NOT EXISTS(SELECT 1 FROM devices d WHERE d.id=r.origin_device AND d.active AND d.registration_version=r.device_version)))`,
 		`UPDATE jobs SET state='canceled',lease_token=NULL WHERE user_id=$1 AND run_id IN (SELECT id FROM runs WHERE user_id=$1 AND state='canceled') AND state IN ('queued','leased')`,

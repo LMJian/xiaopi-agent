@@ -13,6 +13,7 @@ var ErrStale = errors.New("stale execution lease")
 
 type Lease struct {
 	JobID, UserID, RunID, Token, Kind, Profile string
+	Attempt                                    int
 	Payload                                    []byte
 	Deadline                                   time.Time
 }
@@ -62,7 +63,8 @@ func (w *Workers) Start(ctx context.Context) func() {
 	}
 	w.active = map[string]running{}
 	var wg sync.WaitGroup
-	for _, queue := range []string{"agent", "agent", "control"} {
+	queues := []string{"agent-interactive", "agent-shared", "control"}
+	for _, queue := range queues {
 		wg.Add(1)
 		go func(q string) {
 			defer wg.Done()
@@ -110,6 +112,9 @@ func (w *Workers) Start(ctx context.Context) func() {
 	return wg.Wait
 }
 func (w *Workers) execute(parent context.Context, l Lease) {
+	parent = WithObservation(parent, l)
+	Observe(parent, "job_claimed", "kind", l.Kind, "attempt", l.Attempt)
+	started := time.Now()
 	ctx, cancel := context.WithDeadline(parent, l.Deadline)
 	defer cancel()
 	if l.RunID != "" {
@@ -153,6 +158,15 @@ func (w *Workers) execute(parent context.Context, l Lease) {
 	} else {
 		result, e = handler(ctx, l)
 	}
+	outcome := "succeeded"
+	if errors.Is(e, ErrSuspended) {
+		outcome = "suspended"
+	} else if errors.Is(e, ErrStale) {
+		outcome = "stale"
+	} else if e != nil {
+		outcome = "failed"
+	}
+	Observe(ctx, "job_execution_finished", "kind", l.Kind, "elapsed_ms", time.Since(started).Milliseconds(), "result", outcome)
 	cancel()
 	<-done
 	if errors.Is(e, ErrSuspended) || errors.Is(e, ErrStale) {

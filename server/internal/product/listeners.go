@@ -186,8 +186,23 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	if _, err = s.writeConfig(ctx, tx, owner, in.Device, revision); err != nil {
 		return nil, err
 	}
-	out := Object{"task_id": t.ID, "task_version": t.Version, "kind": t.Kind, "goal_kind": t.Goal, "intent_state": t.Intent,
-		"lifecycle_state": t.Lifecycle, "origin_device_id": in.Device, "expires_at_ms": t.ExpiresAt, "max_delay_ms": t.MaxDelay}
+	if err = appendTaskEvent(ctx, tx, owner, t.ID, taskEvent{Key: "created:" + t.ID, Kind: "task_created"}); err != nil {
+		return nil, err
+	}
+	t, err = s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, owner, task), owner)
+	if err != nil {
+		return nil, err
+	}
+	// Mutation receipts contain metadata. Task reads supply instruction and rule.
+	t.Instruction, t.Rule = "", nil
+	body, err = json.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	var out Object
+	if err = json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

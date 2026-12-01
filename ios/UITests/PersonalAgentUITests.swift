@@ -24,13 +24,73 @@ final class PersonalAgentUITests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if testRun?.hasSucceeded == false {
+        if (testRun?.failureCount ?? 0) > 0 {
             capture("失败现场")
             let tree = XCTAttachment(string: app.debugDescription)
             tree.name = "失败控件树"
             tree.lifetime = .keepAlways
             add(tree)
         }
+    }
+
+    func testApprovalPaginationReachesOriginalDecision() throws {
+        send("2027-01-02 20:00 to 20:15 UTC create calendar.")
+        dismissKeyboard()
+        try waitForCount("pending_approvals", minimum: 1)
+        try control("/approval-pagination")
+        defer { try? control("/approval-pagination-clear") }
+        tap("待确认事项")
+        let more = app.buttons["approval.loadMore"]
+        for _ in 0..<12 {
+            if more.exists && more.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        XCTAssertTrue(more.isHittable)
+        more.tap()
+        let target = app.buttons["approval.00000000-0000-4000-8000-000000000001"]
+        XCTAssertTrue(target.waitForExistence(timeout: 10))
+        for _ in 0..<3 {
+            if target.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(target.isHittable)
+        target.tap()
+        tap("允许")
+        XCTAssertTrue(target.waitForNonExistence(timeout: 10))
+        try waitForCount("ready_calendar", minimum: 1)
+        try control("/calendar-unknown")
+        try waitForCount("calendar_unknown", minimum: 1)
+        tap("关闭")
+        tab("任务")
+        tap("创建日历日程")
+        tap("日历执行与结果核对")
+        XCTAssertTrue(app.buttons["已查看系统日历，登记核对结果"].waitForExistence(timeout: 10))
+        tap("已查看系统日历，登记核对结果")
+        replace(app.alerts.textFields.firstMatch, with: "Synthetic scoped reconciliation beyond the first history page.")
+        tap("未写入")
+        try waitForCount("calendar_unknown", minimum: 0, maximum: 0)
+        try control("/approval-pagination-clear")
+        try waitForCount("pending_approvals", minimum: 0, maximum: 0)
+        capture("第二页审批与目标操作核对")
+        tap("关闭")
+        back()
+        tab("对话")
+    }
+
+    func testCancelResponseUpdatesConversation() throws {
+        send("Reply slowly so I can cancel this run.")
+        dismissKeyboard()
+        try waitForCount("running_main", minimum: 1)
+        tap("对话选项")
+        tap("重新同步")
+        let cancellation = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.cancel.'")).firstMatch
+        XCTAssertTrue(cancellation.waitForExistence(timeout: 8))
+        let runID = String(cancellation.identifier.dropFirst("chat.cancel.".count))
+        cancellation.tap()
+        try waitForCount("latest_main_canceled", minimum: 1)
+        let canceled = app.descendants(matching: .any)["chat.run." + runID + ".canceled"].firstMatch
+        XCTAssertTrue(canceled.waitForExistence(timeout: 8))
     }
 
     func testCompleteExistingBusinessJourney() throws {
@@ -67,7 +127,7 @@ final class PersonalAgentUITests: XCTestCase {
         replace(instruction, with: "UI stretch reminder")
         tap("确认创建提醒")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'UI stretch reminder'")).firstMatch.waitForExistence(timeout: 8))
-        try control("/legacy-task-limits")
+        try control("/precise-task-limits")
         let task = app.buttons.containing(.staticText, identifier: "UI stretch reminder").firstMatch
         if task.waitForExistence(timeout: 8), task.isHittable { task.tap() }
         else { tap("UI stretch reminder") }
@@ -80,7 +140,7 @@ final class PersonalAgentUITests: XCTestCase {
         replace(edit, with: "UI stretch reminder updated")
         tap("保存修改")
         XCTAssertTrue(app.staticTexts["UI stretch reminder updated"].waitForExistence(timeout: 8))
-        try waitForCount("legacy_limits_preserved", minimum: 1)
+        try waitForCount("precise_limits_preserved", minimum: 1)
         tap("暂停任务")
         XCTAssertTrue(app.staticTexts["已暂停"].waitForExistence(timeout: 7))
         tap("恢复任务")
@@ -115,7 +175,10 @@ final class PersonalAgentUITests: XCTestCase {
         back()
         tap("小皮记住的事")
         tap("查看来源")
+        XCTAssertTrue(app.staticTexts["当前确认内容"].waitForExistence(timeout: 8))
+        tap("联网查看原始消息")
         XCTAssertTrue(app.staticTexts["Please remember to give three points first."].waitForExistence(timeout: 8))
+        back()
         tap("关闭")
         tap("删除")
         app.sheets.buttons["删除"].tap()
@@ -158,8 +221,18 @@ final class PersonalAgentUITests: XCTestCase {
         tap("关闭")
 
         send("Reply slowly so I can cancel this run.")
-        tap("取消这次回复")
+        dismissKeyboard()
+        try waitForCount("running_main", minimum: 1)
+        tap("对话选项")
+        tap("重新同步")
+        let cancellation = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.cancel.'")).firstMatch
+        XCTAssertTrue(cancellation.waitForExistence(timeout: 8))
+        let runID = String(cancellation.identifier.dropFirst("chat.cancel.".count))
+        cancellation.tap()
         try waitForCount("canceled_runs", minimum: 1)
+        try waitForCount("latest_main_canceled", minimum: 1)
+        let canceled = app.descendants(matching: .any)["chat.run." + runID + ".canceled"].firstMatch
+        XCTAssertTrue(canceled.waitForExistence(timeout: 8))
         try control("/network", body: ["state":"offline"])
         send("Please keep this queued message until reconnect.")
         dismissKeyboard()
@@ -204,8 +277,7 @@ final class PersonalAgentUITests: XCTestCase {
         let text = "Synthetic message in the newly created conversation"
         let input = field("chat.input")
         XCTAssertTrue(input.waitForExistence(timeout: 8))
-        replace(input, with: text)
-        tap("发送消息")
+        send(text)
         dismissKeyboard()
         XCTAssertNotEqual(input.value as? String, text, "Sending must clear the active conversation's composer")
         XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
@@ -218,6 +290,207 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 8))
         capture("新会话消息冷启动后补读成功")
+    }
+
+    func testNextTaskContinuationPersistsConflictAndReapproval() throws {
+        send("2027-01-02 20:00 to 20:15 UTC create calendar.")
+        dismissKeyboard()
+        try waitForCount("pending_approvals", minimum: 1)
+        tab("任务")
+        tap("创建日历日程")
+        tap("task.continue")
+        try control("/network", body: ["state":"offline"])
+        send("只改标题为“续办合成标题” create calendar")
+        dismissKeyboard()
+        XCTAssertTrue(app.staticTexts["待同步"].waitForExistence(timeout: 8))
+        app.terminate()
+        try control("/task-version-bump")
+        try control("/network", body: ["state":"online"])
+        app.launch()
+        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 12))
+        tap("历史会话")
+        tap("2027-01-02 20:00 to 20:15 UTC create calendar.")
+        XCTAssertTrue(app.staticTexts["任务状态已变化，原请求已保留"].waitForExistence(timeout: 15))
+        tap("刷新任务状态")
+        tap("按当前状态重新提交")
+        try waitForCount("continued_tasks", minimum: 1)
+        try waitForCount("pending_approvals", minimum: 1)
+        try waitForCount("extended_calendar_deadlines", minimum: 0, maximum: 0)
+        tap("审批与设备")
+        tap("刷新待处理事项")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "续办合成标题")).firstMatch.waitForExistence(timeout: 10))
+        capture("续办离线重启冲突与新审批")
+        tap("续办合成标题")
+        tap("拒绝")
+        tap("关闭")
+        tab("任务")
+        tap("创建日历日程")
+        tap("task.timeline")
+        XCTAssertTrue(app.staticTexts["任务已建立"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["已受理续办"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["你已拒绝"].waitForExistence(timeout: 8))
+        capture("任务时间线区分续办审批与实际结果")
+    }
+
+    func testNextMemorySourcesReadAndUnavailable() throws {
+        let original = "Please remember this source boundary preference."
+        send(original)
+        waitForAssistant()
+        dismissKeyboard()
+        tab("我的")
+        tap("小皮记住的事")
+        tap("查看并确认")
+        let text = app.textViews["memory.content"]
+        replace(text, with: "Confirmed source boundary preference.")
+        tap("确认并启用")
+        XCTAssertTrue(app.staticTexts["已生效"].waitForExistence(timeout: 8))
+        tap("查看来源")
+        XCTAssertTrue(app.staticTexts["当前确认内容"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Confirmed source boundary preference."].exists)
+        tap("联网查看原始消息")
+        XCTAssertTrue(app.staticTexts[original].waitForExistence(timeout: 8))
+        capture("记忆当前确认内容与原始来源分开")
+        back()
+        tap("关闭")
+        try control("/source-tombstone")
+        tap("查看来源")
+        XCTAssertTrue(app.staticTexts["原始来源当前不可访问。"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["联网查看原始消息"].exists)
+        XCTAssertTrue(app.staticTexts["Confirmed source boundary preference."].exists)
+        capture("来源清除后不返回原消息定位")
+        tap("关闭")
+    }
+
+    func testNextReadonlyGoalAndMemoryExport() throws {
+        send("2027-01-03 10:00 to 10:15 Asia/Shanghai create calendar.")
+        dismissKeyboard()
+        try waitForCount("pending_approvals", minimum: 1)
+        tap("待确认事项")
+        tap("刷新待处理事项")
+        tapApproval()
+        tap("允许")
+        tap("刷新待处理事项")
+        let calendar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.command.'")).firstMatch
+        XCTAssertTrue(calendar.waitForExistence(timeout: 10))
+        calendar.tap()
+        tap("写入")
+        let permission = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+        if permission.waitForExistence(timeout: 5) {
+            permission.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Add' OR label CONTAINS '添加' OR label == '允许'")).firstMatch.tap()
+        }
+        XCTAssertTrue(app.staticTexts["已写入并回传"].waitForExistence(timeout: 12))
+        tap("关闭")
+        try waitForCount("review_ready_tasks", minimum: 1)
+        send("Please remember this export preview preference.")
+        waitForAssistant()
+        dismissKeyboard()
+        tab("我的")
+        tap("小皮记住的事")
+        tap("查看并确认")
+        replace(app.textViews["memory.content"], with: "Synthetic export preview content.")
+        tap("确认并启用")
+        XCTAssertTrue(app.staticTexts["Synthetic export preview content."].waitForExistence(timeout: 8))
+        tap("导出全部已确认记忆")
+        switchOn("export.confirm")
+        tap("export.generate")
+        let preview = app.staticTexts["export.preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        XCTAssertTrue(preview.label.contains("Synthetic export preview content."))
+        capture("已确认记忆同步导出纯文本预览")
+        tap("export.share")
+        let close = app.buttons["Close"].firstMatch
+        if close.waitForExistence(timeout: 5) { close.tap() }
+        else if app.buttons["关闭"].firstMatch.exists { app.buttons["关闭"].firstMatch.tap() }
+        else { app.swipeDown() }
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.staticTexts["export.preview"])
+        waitForExpectations(timeout: 8)
+        capture("取消分享后清除临时预览")
+        try control("/export-hold")
+        tap("export.generate")
+        try waitForCount("held_exports", minimum: 1)
+        back()
+        tab("我的")
+        tap("账号与连接")
+        tap("退出登录")
+        tap("退出登录")
+        XCTAssertTrue(app.buttons["开始使用小皮"].waitForExistence(timeout: 10))
+        try control("/export-release")
+        let environment = ProcessInfo.processInfo.environment
+        replace(app.textFields["login.address"], with: try XCTUnwrap(environment["UI_G02_URL"]))
+        replace(app.textFields["login.email"], with: try XCTUnwrap(environment["UI_EMAIL"]))
+        replace(app.secureTextFields["login.password"], with: try XCTUnwrap(environment["UI_PASSWORD"]))
+        tap("开始使用小皮")
+        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 12))
+        capture("导出下载途中退出后丢弃迟到响应")
+        tab("任务")
+        tap("长期目标")
+        tap("创建四周回顾")
+        switchOn("goal.authorize")
+        tap("确认创建四周回顾")
+        tap("连续四周做周回顾")
+        XCTAssertTrue(app.staticTexts["已结束 0/4 期 · 已发布 0 份总结"].waitForExistence(timeout: 8))
+        capture("四周目标授权与固定周期")
+        tap("暂停目标")
+        tap("确认更改")
+        XCTAssertTrue(app.buttons["恢复目标"].waitForExistence(timeout: 8))
+        tap("恢复目标")
+        tap("确认更改")
+        XCTAssertTrue(app.buttons["暂停目标"].waitForExistence(timeout: 8))
+        try control("/goal-due")
+        back()
+        tap("连续四周做周回顾")
+        let reason = app.staticTexts["本期没有符合范围的新结果。"]
+        for _ in 0..<4 { if reason.exists { break }; app.swipeDown() }
+        XCTAssertTrue(reason.waitForExistence(timeout: 12))
+        capture("四周目标无更新与独立周期进度")
+        try control("/goal-due", body: ["facts":"include"])
+        back()
+        tap("连续四周做周回顾")
+        tap("查看本期总结")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "第 2 周回顾")).firstMatch.waitForExistence(timeout: 10))
+        capture("四周目标复核已验证任务后发布原生消息")
+        back()
+        tap("取消并撤销授权")
+        tap("确认撤销授权")
+        for _ in 0..<4 { app.swipeDown() }
+        XCTAssertTrue(app.staticTexts["已结束 4/4 期 · 已发布 1 份总结"].waitForExistence(timeout: 8))
+        capture("目标取消后释放授权并结束剩余周期")
+    }
+
+    func testNextReminderPausedEditAndRetryCompute() throws {
+        tab("任务")
+        tap("创建条件提醒")
+        tap("为提醒新建对话")
+        replace(field("task.instruction"), with: "UI independent shared-rule reminder")
+        tap("确认创建提醒")
+        tap("创建条件提醒")
+        tap("为提醒新建对话")
+        replace(field("task.instruction"), with: "UI retry reminder")
+        tap("确认创建提醒")
+        tap("UI retry reminder")
+        tap("暂停任务")
+        XCTAssertTrue(app.staticTexts["已暂停"].waitForExistence(timeout: 8))
+        tap("编辑提醒")
+        replace(field("task.edit.instruction"), with: "UI retry reminder edited")
+        tap("保存修改")
+        XCTAssertTrue(app.staticTexts["UI retry reminder edited"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["已暂停"].exists)
+        capture("暂停中编辑保留暂停状态")
+        tap("恢复任务")
+        try control("/fail-next-reminder")
+        try control("/matched-event")
+        try waitForCount("failed_reminders", minimum: 1)
+        try waitForCount("independent_event_completed", minimum: 1)
+        back()
+        tap("UI retry reminder edited")
+        tap("重新执行失败的提醒")
+        tap("重新执行")
+        try waitForCount("retried_reminders", minimum: 1)
+        back()
+        tap("已结束")
+        tap("UI retry reminder edited")
+        XCTAssertTrue(app.staticTexts["已完成"].waitForExistence(timeout: 8))
+        capture("真实计算故障后保留原期限重算并发布")
     }
 
     func testSystemCalendarAndAccountDeletion() throws {
@@ -281,10 +554,26 @@ final class PersonalAgentUITests: XCTestCase {
         let input = field("chat.input")
         XCTAssertTrue(input.waitForExistence(timeout: 6))
         replace(input, with: text)
-        tap("发送消息")
+        dismissKeyboard()
+        let button = app.buttons["chat.send"]
+        let ready = NSPredicate { _, _ in button.exists && button.isEnabled && button.isHittable }
+        let visible = XCTNSPredicateExpectation(predicate: ready, object: nil)
+        guard XCTWaiter.wait(for: [visible], timeout: 8) == .completed else {
+            XCTFail("Send button did not become enabled and hittable")
+            return
+        }
+        button.tap()
     }
     private func dismissKeyboard() {
-        if app.buttons["完成"].exists && app.buttons["完成"].isHittable { app.buttons["完成"].tap() }
+        guard app.keyboards.firstMatch.exists else { return }
+        let done = app.buttons["完成"].firstMatch
+        let visible = NSPredicate { _, _ in
+            guard done.exists else { return false }
+            let frame = done.frame
+            return !frame.isEmpty && frame.minX.isFinite && frame.minY.isFinite && frame.intersects(self.app.frame)
+        }
+        let ready = XCTNSPredicateExpectation(predicate: visible, object: nil)
+        if XCTWaiter.wait(for: [ready], timeout: 3) == .completed { done.tap() }
     }
     private func waitForAssistant() {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "已收到操作结果")).firstMatch.waitForExistence(timeout:15))

@@ -6,23 +6,13 @@ extension ProductTask {
     var title: String { instruction ?? (goalKind == "action" ? "日历安排" : kind == "proactive_topic" ? "任务回顾" : "条件提醒") }
     var ended: Bool { lifecycleState != "open" || intentState == "canceled" }
     var statusText: String {
-        if disputed == true { return "执行结果有争议，待核对" }
-        if operationState == "unknown" { return "日历结果待核对" }
-        if publicationState == "failed" && operationState == "succeeded" { return "已执行，回复待同步" }
-        if operationState == "failed" { return "日历操作失败" }
-        if lifecycleState == "completed" { return "已完成" }
-        if lifecycleState == "expired" { return "已过期" }
-        if intentState == "paused" { return "已暂停" }
-        if intentState == "canceled" { return "已取消" }
-        if listenerState == "device_inactive" { return "原 iPhone 当前不可用" }
-        if listenerState == "blocked" { return "需要检查权限或监听" }
-        if listenerState == "pending_config" { return "正在同步到原 iPhone" }
-        return kind == "event" ? "等待条件满足" : "等待处理"
+        let stage = detail.stage
+        return ["awaiting_approval":"等你确认", "waiting_device":"等待原设备", "working":"正在处理", "needs_reconciliation":"结果待核对", "publication_failed":"结果待同步", "waiting_condition":"等待条件满足", "needs_input":"需要补充信息", "blocked":"需要检查权限或设备", "completed":"已完成", "paused":"已暂停", "canceled":"已取消", "expired":"已过期", "failed":"本次尝试未完成"][stage] ?? "状态待确认"
     }
-    var canRetryCompute: Bool {
-        kind == "event" && goalKind == "notify" && intentState == "active" && !ended &&
-            latestOccurrenceState == "failed" && (latestOccurrenceDeadlineMs ?? 0) > Int64(Date().timeIntervalSince1970 * 1000)
+    func allows(_ action: String) -> Bool {
+        detail.allowedActions.contains(action)
     }
+    var canRetryCompute: Bool { allows("retry_compute") }
 }
 
 @MainActor
@@ -86,6 +76,11 @@ struct TasksHome: View {
                 PageHeading(title: "帮你跟进", subtitle: "想做的事，都有清楚的下一步。")
                 Button { actions = true } label: {
                     AppCard { FeatureLabel(title: "待处理事项", subtitle: "审批、原设备执行与结果核对", symbol: "checkmark.bubble") }
+                }.buttonStyle(.plain)
+                NavigationLink {
+                    GoalsHome(identity: identity, chat: chat, account: account)
+                } label: {
+                    AppCard { FeatureLabel(title: "长期目标", subtitle: "四周只读回顾与周期进度", symbol: "flag") }
                 }.buttonStyle(.plain)
                 Picker("任务状态", selection: $filter) {
                     Text("进行中").tag("active")
@@ -189,6 +184,11 @@ private struct TaskRunInfo: Decodable {
     let reason: String?
 }
 
+private struct CachedTaskDetail: Codable {
+    let task: ProductTask
+    let updatedAt: Date
+}
+
 struct TaskDetail: View {
     @State var task: ProductTask
     let identity: IdentityStore
@@ -202,12 +202,30 @@ struct TaskDetail: View {
     @State private var actions = false
     @State private var confirmCancel = false
     @State private var retry: String?
+    @State private var generation = UUID()
+    @State private var updatedAt: Date?
+    @State private var showingCache = false
+    @Environment(\.scenePhase) private var scene
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 PageHeading(title: task.title, subtitle: task.kind == "event" ? "有效期内满足约定条件后提醒一次。" : "查看这件事的实际进展。")
                 StatusPill(text: task.statusText)
+                if let updatedAt {
+                    Text((showingCache ? "缓存 · " : "已同步 · ") + updatedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let context = TaskChatContext(task: task, mode: "revise") {
+                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: context.conversationId, taskContext: context, didChangeTasks: didChange) } label: {
+                        AppCard { FeatureLabel(title: "继续处理这件事", subtitle: "保留原任务，修改后重新确认", symbol: "arrow.triangle.branch") }
+                    }.buttonStyle(.plain).accessibilityIdentifier("task.continue")
+                }
+                if let context = TaskChatContext(task: task, mode: "review") {
+                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: context.conversationId, taskContext: context, didChangeTasks: didChange) } label: {
+                        AppCard { FeatureLabel(title: "回看任务", subtitle: "根据当前事实解释进展", symbol: "text.bubble") }
+                    }.buttonStyle(.plain).accessibilityIdentifier("task.review")
+                }
                 if let rule = task.rule {
                     AppCard {
                         Text("提醒条件").font(.headline)
@@ -218,24 +236,24 @@ struct TaskDetail: View {
                 AppCard {
                     Text("有效期与设备").font(.headline)
                     LabeledContent("截止", value: date(task.expiresAtMs))
+                    if task.goalKind == "action" { Text("续办与审批共用首次确定的截止时间。").font(.caption).foregroundStyle(.secondary) }
                     LabeledContent("允许迟到", value: "\(task.maxDelayMs / 60000) 分钟")
                     if let device = task.originDeviceId {
-                        LabeledContent("执行设备", value: device == identity.snapshot?.deviceID ? "当前 iPhone" : "原 iPhone")
+                        LabeledContent(task.goalKind == "action" ? "最初设备" : "执行设备", value: device == identity.snapshot?.deviceID ? "当前 iPhone" : "原 iPhone")
                     }
-                    if let created = task.createdAtMs { LabeledContent("创建于", value: date(created)) }
+                    LabeledContent("创建于", value: date(task.createdAtMs))
                 }.font(.subheadline)
                 if task.kind == "proactive_topic" {
                     NavigationLink { TopicPanel(identity: identity) } label: {
                         AppCard { FeatureLabel(title: "任务回顾设置", subtitle: "授权、频率与静默时段", symbol: "sparkles") }
                     }.buttonStyle(.plain)
-                } else if !task.ended {
+                } else if ["edit_reminder", "pause", "resume", "cancel"].contains(where: task.allows) {
                     AppCard {
                         Text("管理任务").font(.headline)
-                        if task.kind == "event" { Button("编辑提醒") { editing = true } }
-                        Button(task.intentState == "paused" ? "恢复任务" : "暂停任务") {
-                            Task { await command(task.intentState == "paused" ? "resume" : "pause") }
-                        }
-                        Button("取消任务", role: .destructive) { confirmCancel = true }
+                        if task.allows("edit_reminder") { Button("编辑提醒") { editing = true } }
+                        if task.allows("pause") { Button("暂停任务") { Task { await command("pause") } } }
+                        if task.allows("resume") { Button("恢复任务") { Task { await command("resume") } } }
+                        if task.allows("cancel") { Button("取消任务", role: .destructive) { confirmCancel = true } }
                     }
                 }
                 AppCard {
@@ -250,7 +268,7 @@ struct TaskDetail: View {
                     if let publication = task.publicationState {
                         LabeledContent("消息", value: ["pending":"等待发布", "committed":"已发布", "failed":"发布失败", "suppressed":"已停止发布"][publication] ?? publication)
                     }
-                    if task.publicationState == "failed" && task.operationState != "unknown" && task.disputed != true {
+                    if task.allows("retry_publication") {
                         Button("重试发布结果") { retry = "publish" }
                     }
                     if task.canRetryCompute { Button("重新执行失败的提醒") { retry = "compute" } }
@@ -258,11 +276,19 @@ struct TaskDetail: View {
                         Button("日历执行与结果核对") { actions = true }
                     }
                 }.font(.subheadline)
-                if let conversation = task.conversationId {
-                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: conversation) } label: {
-                        AppCard { FeatureLabel(title: "打开相关对话", subtitle: "查看讨论与持久结果", symbol: "bubble.left") }
+                if task.allows("open_approval") { Button("处理当前审批") { actions = true }.accessibilityIdentifier("task.openApproval") }
+                NavigationLink { TaskTimelineView(identity: identity, chat: chat, account: account, task: task) } label: {
+                    AppCard { FeatureLabel(title: "任务时间线", subtitle: "审批、实际结果、消息与展示记录", symbol: "list.bullet.rectangle") }
+                }.buttonStyle(.plain).accessibilityIdentifier("task.timeline")
+                if let message = task.detail.resultMessageId {
+                    let conversation = task.detail.conversationId
+                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: conversation, locator: MessageLocator(conversation: conversation, message: message)) } label: {
+                        AppCard { FeatureLabel(title: "查看原始结果", subtitle: "联网补读仍可见的业务消息", symbol: "doc.text.magnifyingglass") }
                     }.buttonStyle(.plain)
                 }
+                NavigationLink { ChatDetail(store: chat, identity: identity, conversation: task.conversationId) } label: {
+                    AppCard { FeatureLabel(title: "打开相关对话", subtitle: "查看讨论与持久结果", symbol: "bubble.left") }
+                }.buttonStyle(.plain)
                 if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
             }
             .padding(20)
@@ -270,10 +296,11 @@ struct TaskDetail: View {
         .background(AppStyle.background)
         .navigationTitle("任务详情").navigationBarTitleDisplayMode(.inline)
         .disabled(busy)
-        .task { await reload() }
+        .task(id: scene) { if scene == .active { loadCache(); await reload() } }
+        .onDisappear { generation = UUID() }
         .refreshable { await reload() }
         .sheet(isPresented: $editing) { TaskEditForm(task: task, identity: identity) { Task { await reload() }; didChange() } }
-        .sheet(isPresented: $actions) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChange) }
+        .sheet(isPresented: $actions, onDismiss: { Task { await reload(); didChange() } }) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChange, operationFilter: task.detail.latestOccurrence?.operationId) }
         .confirmationDialog("取消这项任务？", isPresented: $confirmCancel) {
             Button("取消任务", role: .destructive) { Task { await command("cancel") } }
         } message: { Text("未开始的工作会按现有规则撤销，已开始的日历操作仍需核对实际结果。") }
@@ -286,16 +313,63 @@ struct TaskDetail: View {
         Date(timeIntervalSince1970: Double(milliseconds) / 1000).formatted(date: .abbreviated, time: .shortened)
     }
 
+    private var cacheURL: URL {
+        identity.localProductDirectory(account).appendingPathComponent("task-" + task.id.uuidString.lowercased() + ".json")
+    }
+
+    private func accepts(_ incoming: ProductTask) -> Bool {
+        guard incoming.id == task.id, incoming.taskVersion >= task.taskVersion else { return false }
+        if incoming.taskVersion == task.taskVersion, let old = task.detail.latestOccurrence {
+            guard incoming.detail.latestOccurrence?.occurrenceId == old.occurrenceId else { return false }
+            if let operation = old.operationId {
+                guard incoming.detail.latestOccurrence?.operationId == operation,
+                      (incoming.detail.latestOccurrence?.operationVersion ?? 0) >= (old.operationVersion ?? 0) else { return false }
+            }
+        }
+        return true
+    }
+
+    private func loadCache() {
+        guard identity.snapshot?.userID == account, updatedAt == nil,
+              let data = try? Data(contentsOf: cacheURL),
+              let saved = try? JSONDecoder().decode(CachedTaskDetail.self, from: data), accepts(saved.task) else { return }
+        task = saved.task
+        updatedAt = saved.updatedAt
+        showingCache = true
+    }
+
     private func reload() async {
+        let request = UUID()
+        generation = request
+        guard identity.snapshot?.userID == account else { return }
         do {
             let data = try await identity.productRequest("GET", "v1/tasks/" + task.id.uuidString.lowercased())
-            task = try productDecode(ProductTask.self, from: data)
-            if let runID = task.latestRunId {
+            let incoming = try productDecode(ProductTask.self, from: data)
+            guard generation == request, identity.snapshot?.userID == account, accepts(incoming) else { return }
+            task = incoming
+            run = nil
+            let now = Date()
+            updatedAt = now
+            showingCache = false
+            error = nil
+            do {
+                try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(CachedTaskDetail(task: incoming, updatedAt: now)).write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                var url = cacheURL
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try url.setResourceValues(values)
+            } catch { self.error = "当前状态已同步，本机缓存暂未保存。" }
+            if let runID = incoming.latestRunId {
                 let result = try await identity.productRequest("GET", "v1/runs/" + runID.uuidString.lowercased())
+                guard generation == request, identity.snapshot?.userID == account, task.latestRunId == runID else { return }
                 run = try productDecode(TaskRunInfo.self, from: result)
             }
-            error = nil
-        } catch { self.error = productErrorText(error) }
+        } catch {
+            guard generation == request, identity.snapshot?.userID == account else { return }
+            showingCache = updatedAt != nil
+            self.error = productErrorText(error)
+        }
     }
 
     private func command(_ command: String) async {
@@ -308,7 +382,7 @@ struct TaskDetail: View {
                 payload: productBody(["expected_version":task.taskVersion,"command":command,"idempotency_key":key.uuidString.lowercased()]), requestID: key)
             await reload()
             didChange()
-        } catch { self.error = productErrorText(error) }
+        } catch { let message = productErrorText(error); if (error as? IdentityError)?.status == 409 { await reload() }; self.error = message }
     }
 
     private func retryOccurrence(_ mode: String) async {
@@ -321,7 +395,7 @@ struct TaskDetail: View {
                 payload: productBody(["expected_version":task.taskVersion,"mode":mode,"idempotency_key":key.uuidString.lowercased()]), requestID: key)
             await reload()
             didChange()
-        } catch { self.error = productErrorText(error) }
+        } catch { let message = productErrorText(error); if (error as? IdentityError)?.status == 409 { await reload() }; self.error = message }
     }
 }
 
@@ -383,5 +457,212 @@ private struct TaskEditForm: View {
             didSave()
             dismiss()
         } catch { self.error = productErrorText(error) }
+    }
+}
+
+private struct TaskTimelineItem: Codable, Identifiable {
+    let seq: Int64
+    let kind: String
+    let recordedAtMs: Int64
+    let reason: String
+    let occurrenceId: UUID?
+    let operationId: UUID?
+    let resultMessageId: UUID?
+    var id: Int64 { seq }
+    private var titleMap: [String: String] {
+        ["task_created":"任务已建立", "continuation_accepted":"已受理续办", "attempt_started":"开始本次处理", "attempt_ended":"本次处理已结束", "task_paused":"任务已暂停", "task_resumed":"任务已恢复", "task_canceled":"任务已取消", "task_expired":"任务已到期", "task_updated":"任务设置已调整", "approval_required":"等待你确认", "approval_decided":"审批状态已更新", "operation_started":"设备取得执行许可", "operation_result":"操作结果已更新", "message_committed":"结果消息已发布", "notification_accepted":"通知渠道已受理", "notification_failed":"通知发送失败", "notification_suppressed":"未发送通知", "client_stored":"客户端已存储", "client_displayed":"客户端已展示", "publication_retried":"已受理结果发布重试"]
+    }
+    var known: Bool { titleMap[kind] != nil }
+    var title: String {
+        if kind == "approval_decided" {
+            return ["approved":"你已允许", "denied":"你已拒绝", "expired":"审批已到期", "canceled":"审批已失效"][reason] ?? "审批状态已更新"
+        }
+        if kind == "operation_result" {
+            return ["succeeded":"操作结果已确认完成", "confirmed_done":"用户已核对完成", "failed":"操作结果为未完成", "confirmed_not_done":"用户已核对未完成", "unknown":"等待核对实际结果", "uncertain":"仍需核对实际结果", "disputed":"操作结果存在争议", "canceled":"操作许可已失效"][reason] ?? "操作结果已更新"
+        }
+        return titleMap[kind] ?? "状态更新"
+    }
+}
+
+private struct TaskTimelinePage: Codable {
+    let lastSeq: Int64
+    let items: [TaskTimelineItem]
+    let nextAfterSeq: Int64?
+}
+private struct TimelineCache: Codable {
+    let page: TaskTimelinePage
+    let updatedAt: Date
+}
+
+@MainActor
+private final class TaskTimelineStore: ObservableObject {
+    @Published var items: [TaskTimelineItem] = []
+    @Published var updatedAt: Date?
+    @Published var error: String?
+    @Published var loading = false
+    @Published var more = false
+    private var after: Int64 = 0
+    private var last: Int64 = 0
+    private var generation = UUID()
+    private let identity: IdentityStore
+    private let account: UUID
+    private let task: UUID
+    private var cacheURL: URL { identity.localProductDirectory(account).appendingPathComponent("timeline-" + task.uuidString.lowercased() + ".json") }
+
+    init(identity: IdentityStore, account: UUID, task: UUID) {
+        self.identity = identity
+        self.account = account
+        self.task = task
+    }
+    func invalidate() { generation = UUID(); loading = false }
+    func loadCache() {
+        guard identity.snapshot?.userID == account, updatedAt == nil,
+              let data = try? Data(contentsOf: cacheURL),
+              let saved = try? JSONDecoder().decode(TimelineCache.self, from: data) else { return }
+        items = saved.page.items.sorted { $0.seq < $1.seq }
+        last = saved.page.lastSeq
+        updatedAt = saved.updatedAt
+    }
+    func load(more: Bool = false) async {
+        guard !loading, !more || self.more, identity.snapshot?.userID == account else { return }
+        let request = UUID()
+        generation = request
+        loading = true
+        defer { if generation == request { loading = false } }
+        do {
+            let cursor = more ? after : 0
+            let data = try await identity.productRequest("GET", "v1/tasks/" + task.uuidString.lowercased() + "/timeline?after_seq=\(cursor)&limit=20")
+            let page = try productDecode(TaskTimelinePage.self, from: data)
+            guard generation == request, identity.snapshot?.userID == account, page.lastSeq >= last else { return }
+            var merged = Dictionary(uniqueKeysWithValues: items.map { ($0.seq, $0) })
+            for item in page.items { merged[item.seq] = item }
+            items = merged.values.sorted { $0.seq < $1.seq }
+            after = page.nextAfterSeq ?? cursor
+            self.more = page.nextAfterSeq != nil && after < page.lastSeq
+            last = page.lastSeq
+            let now = Date()
+            updatedAt = now
+            error = nil
+            let cache = TaskTimelinePage(lastSeq: last, items: items, nextAfterSeq: page.nextAfterSeq)
+            try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(TimelineCache(page: cache, updatedAt: now)).write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            var url = cacheURL
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+        } catch {
+            if generation == request, identity.snapshot?.userID == account { self.error = productErrorText(error) }
+        }
+    }
+}
+
+private struct TaskTimelineView: View {
+    let identity: IdentityStore
+    @ObservedObject var chat: ConversationStore
+    let account: UUID
+    let task: ProductTask
+    @StateObject private var store: TaskTimelineStore
+    @Environment(\.scenePhase) private var scene
+
+    init(identity: IdentityStore, chat: ConversationStore, account: UUID, task: ProductTask) {
+        self.identity = identity
+        self.chat = chat
+        self.account = account
+        self.task = task
+        _store = StateObject(wrappedValue: TaskTimelineStore(identity: identity, account: account, task: task.id))
+    }
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                PageHeading(title: "任务时间线", subtitle: "批准、实际结果、发布与展示分别记录。")
+                if let date = store.updatedAt { Text("缓存更新时间 " + date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary) }
+                ForEach(store.items) { item in
+                    AppCard {
+                        Text(item.title).font(.headline)
+                        Text(Date(timeIntervalSince1970: Double(item.recordedAtMs) / 1000).formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if item.known, let message = item.resultMessageId {
+                            let conversation = task.detail.conversationId
+                            NavigationLink("查看仍可见的结果") {
+                                SourceMessageView(identity: identity, chat: chat, account: account, conversation: conversation, message: message)
+                            }
+                        }
+                    }.accessibilityIdentifier("timeline.event.\(item.seq)")
+                }
+                if store.items.isEmpty && !store.loading { Text("暂无时间线记录").foregroundStyle(.secondary) }
+                if store.loading { ProgressView() }
+                if store.more { Button("加载更多记录") { Task { await store.load(more: true) } } }
+                if let error = store.error { InlineNotice(text: error) }
+            }.padding(20)
+        }
+        .background(AppStyle.background)
+        .navigationTitle("任务时间线").navigationBarTitleDisplayMode(.inline)
+        .task(id: scene) { if scene == .active { store.loadCache(); await store.load() } }
+        .onDisappear { store.invalidate() }
+        .refreshable { await store.load() }
+    }
+}
+
+struct SourceMessageView: View {
+    let identity: IdentityStore
+    @ObservedObject var chat: ConversationStore
+    let account: UUID
+    let conversation: UUID
+    let message: UUID
+    var sourceMemory: UUID? = nil
+    var sourceVersion: Int64? = nil
+    @State private var content: ChatMessage?
+    @State private var error: String?
+    @State private var generation = UUID()
+    @Environment(\.scenePhase) private var scene
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if let content {
+                    Text(verbatim: content.fallbackText).textSelection(.enabled)
+                        .onAppear { chat.displayed(content) }
+                    NavigationLink("在对话中查看") {
+                        ChatDetail(store: chat, identity: identity, conversation: conversation, locator: MessageLocator(conversation: conversation, message: message))
+                    }
+                } else if let error { InlineNotice(text: error) } else { ProgressView() }
+            }.padding(20)
+        }
+        .navigationTitle("原始消息").navigationBarTitleDisplayMode(.inline)
+        .task(id: scene) { if scene == .active { await load() } else { clear() } }
+        .onDisappear { clear() }
+        .onReceive(NotificationCenter.default.publisher(for: .xiaopiSourcesChanged)) { notice in
+            guard let change = notice.object as? SourceInvalidation, change.account == account,
+                  change.conversation == conversation || sourceMemory != nil && change.memory == sourceMemory else { return }
+            clear()
+            Task { await load() }
+        }
+        .refreshable { await load() }
+    }
+    private func clear() { generation = UUID(); content = nil }
+    private func load() async {
+        let request = UUID()
+        generation = request
+        content = nil
+        error = nil
+        guard identity.snapshot?.userID == account else { return }
+        do {
+            if let sourceMemory {
+                let data = try await identity.productRequest("GET", "v1/memories/" + sourceMemory.uuidString.lowercased() + "/sources")
+                let source = try productDecode(MemorySourceSnapshot.self, from: data)
+                guard generation == request, identity.snapshot?.userID == account, scene == .active else { return }
+                guard source.memoryId == sourceMemory, source.memoryVersion == sourceVersion,
+                      source.items.contains(where: { $0.kind == "message" && $0.availability == "available" && $0.conversationId == conversation && $0.messageId == message }) else {
+                    error = "记忆或原始来源已变化，请返回刷新。"
+                    return
+                }
+            }
+            let data = try await identity.productRequest("GET", "v1/conversations/" + conversation.uuidString.lowercased() + "/messages/" + message.uuidString.lowercased())
+            guard generation == request, identity.snapshot?.userID == account, scene == .active else { return }
+            content = try productDecode(ChatMessage.self, from: data)
+        } catch {
+            guard generation == request, identity.snapshot?.userID == account else { return }
+            self.error = (error as? IdentityError)?.status == 404 ? "来源消息已不可用。" : "读取失败。" + productErrorText(error)
+        }
     }
 }

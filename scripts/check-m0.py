@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['empty_schema_ready_status']=503
   saved=env['DATABASE_URL'];env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate']);env['DATABASE_URL']=saved
-  assert sql('SELECT count(*) FROM schema_migrations')=='7','migration repeated'
+  assert sql('SELECT count(*) FROM schema_migrations')=='11','migration repeated'
   checksum=sql("SELECT checksum FROM schema_migrations WHERE name='001_checkpoints.sql'")
   sql("UPDATE schema_migrations SET checksum='intentional-test-mismatch' WHERE name='001_checkpoints.sql'")
   rejected=subprocess.run([str(binary),'migrate'],env={**env,'DATABASE_URL':admin},capture_output=True,text=True,timeout=10)

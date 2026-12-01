@@ -27,7 +27,10 @@ type Service struct {
 }
 
 func New(pool *pgxpool.Pool, identity *auth.Service, runtime *agent.Runtime, key []byte) *Service {
-	return &Service{pool: pool, auth: identity, runtime: runtime, key: key, model: configuredProvider(), push: configuredPush()}
+	service := &Service{pool: pool, auth: identity, runtime: runtime, key: key, model: configuredProvider(), push: configuredPush()}
+	runtime.OnTerminal = service.recordRunTerminal
+	identity.BeforeInvalidRuns = service.recordIdentityRevoked
+	return service
 }
 
 type Object = map[string]any
