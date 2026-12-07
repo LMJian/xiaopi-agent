@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"personal-agent/server/internal/testutil"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +32,10 @@ func TestNextMemoryExportHTTP(t *testing.T) {
 	defer pool.Close()
 	identity := auth.New(pool)
 	email := uuid.NewString() + "@example.invalid"
-	if _, err = identity.CreateUser(ctx, email, "synthetic-http-password"); err != nil {
+	if _, err = testutil.CreateAccount(ctx, identity.Pool, email); err != nil {
 		t.Fatal(err)
 	}
-	login, err := identity.Login(ctx, email, "synthetic-http-password")
+	login, err := testutil.SignIn(ctx, identity.Pool, email)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +46,9 @@ func TestNextMemoryExportHTTP(t *testing.T) {
 	address := listener.Addr().String()
 	listener.Close()
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, address, pool, []byte("01234567890123456789012345678901")) }()
+	go func() {
+		done <- Serve(ctx, address, pool, []byte("01234567890123456789012345678901"), testutil.Apple().Provider())
+	}()
 	defer func() {
 		cancel()
 		select {
@@ -68,8 +71,8 @@ func TestNextMemoryExportHTTP(t *testing.T) {
 			decodeError := json.NewDecoder(response.Body).Decode(&ready)
 			response.Body.Close()
 			if response.StatusCode == 200 && decodeError == nil {
-				if ready.Version != 11 {
-					t.Fatal("readyz did not expose schema 011")
+				if ready.Version != 12 {
+					t.Fatal("readyz did not expose schema 012")
 				}
 				break
 			}

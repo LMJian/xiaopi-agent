@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"personal-agent/server/internal/testutil"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,7 +46,7 @@ func TestUISimulatorFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	account := auth.New(pool)
-	owner, err := account.CreateUser(ctx, os.Getenv("UI_TEST_EMAIL"), os.Getenv("UI_TEST_PASSWORD"))
+	owner, err := testutil.CreateAccount(ctx, account.Pool, os.Getenv("UI_APPLE_SUBJECT"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,8 +75,9 @@ func TestUISimulatorFixture(t *testing.T) {
 	address := os.Getenv("HTTP_ADDR")
 	serviceURL := "http://" + address
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, address, pool, key) }()
+	go func() { done <- Serve(ctx, address, pool, key, testutil.Apple().Provider()) }()
 	var offline atomic.Bool
+	var cancelApple atomic.Bool
 	upstream, _ := url.Parse(serviceURL)
 	reverse := httputil.NewSingleHostReverseProxy(upstream)
 	var holdExport atomic.Bool
@@ -113,6 +115,24 @@ func TestUISimulatorFixture(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		}
 		switch r.URL.Path {
+		case "/apple-unlinked-account":
+			// Model a current authenticated account awaiting its explicit Apple binding.
+			if _, err := pool.Exec(ctx, "DELETE FROM apple_identities WHERE user_id=$1", owner); err != nil {
+				fail(err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"unlinked": true})
+		case "/apple-authorize":
+			if cancelApple.Load() {
+				http.Error(w, "synthetic authorization cancelled", 409)
+				return
+			}
+			if body["nonce"] == "" || body["subject"] == "" {
+				http.Error(w, "missing synthetic authorization fields", 400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(testutil.Apple().Grant(body["subject"], body["nonce"]))
+
 		case "/approval-pagination":
 			tag, err := pool.Exec(ctx, `WITH source AS (
  SELECT o.*,a.id AS approval_id FROM approvals a JOIN tool_operations o ON o.id=a.operation_id
@@ -153,6 +173,7 @@ func TestUISimulatorFixture(t *testing.T) {
 		case "/status":
 			counts := map[string]int{}
 			for key, query := range map[string]string{
+				"linked_apple_identities":     `SELECT count(*) FROM apple_identities WHERE user_id=$1 AND state='active'`,
 				"retried_reminders":           `SELECT count(*) FROM tasks t JOIN task_occurrences o ON o.task_id=t.id JOIN prepared_outputs p ON p.run_id=o.run_id WHERE t.user_id=$1 AND t.kind='event' AND o.state='succeeded' AND p.state='committed' AND EXISTS(SELECT 1 FROM runs r WHERE r.user_id=t.user_id AND r.aggregate_key='task:'||t.id::text AND r.state='failed')`,
 				"independent_event_completed": `SELECT count(*) FROM tasks t WHERE t.user_id=$1 AND t.kind='event' AND t.lifecycle_state='completed' AND t.review_ready_at>=(SELECT min(armed_at) FROM ui_event_failure_target) AND t.id NOT IN (SELECT task_id FROM ui_event_failure_target)`,
 				"failed_reminders":            `SELECT count(*) FROM task_occurrences o JOIN tasks t ON t.id=o.task_id WHERE t.user_id=$1 AND t.kind='event' AND o.state='failed' AND t.active_run_id IS NULL AND o.deadline>now()`,
@@ -237,6 +258,9 @@ func TestUISimulatorFixture(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"scheduled": true})
+		case "/apple-authorization-mode":
+			cancelApple.Store(body["state"] == "cancel")
+			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
 		case "/network":
 			offline.Store(body["state"] == "offline")
 			_ = json.NewEncoder(w).Encode(map[string]bool{"offline": offline.Load()})

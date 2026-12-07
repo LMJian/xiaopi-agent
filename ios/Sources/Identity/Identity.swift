@@ -63,6 +63,7 @@ struct KeychainVault: Vault {
 
 @MainActor
 public final class IdentityStore {
+    public static let defaultAddress = "https://43.143.59.152"
     private let vault: Vault
     private let defaults: UserDefaults
     private var busy = false
@@ -79,7 +80,9 @@ public final class IdentityStore {
         self.defaults = defaults
     }
 
-    public var address: String { defaults.string(forKey: "server-address") ?? "" }
+    public var operationInProgress: Bool { busy }
+
+    public var address: String { defaults.string(forKey: "server-address") ?? Self.defaultAddress }
 
     public func localProductDirectory(_ account: UUID) -> URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -131,19 +134,44 @@ public final class IdentityStore {
         busy = true
     }
 
-    public func login(address: String, email: String, password: String) async throws {
+    public func login(address: String, authorize: @MainActor (String) async throws -> AppleAuthorization) async throws {
         try lock()
         defer { busy = false }
         guard try vault.read() == nil else { throw IdentityError.busy }
         let endpoint = try Endpoint(address)
-        let session: Session = try await API(endpoint: endpoint).request(
-            "POST", "v1/auth/sessions", body: ["email": email, "password": password])
+        let api = API(endpoint: endpoint)
+        let challenge: AppleLoginChallenge = try await api.request(
+            "POST", "v1/auth/apple/challenges", body: ["purpose": "login"])
+        let authorization = try await authorize(challenge.nonce)
+        let session: Session = try await api.request("POST", "v1/auth/apple/sessions", body: [
+            "challenge_token": challenge.challengeToken, "identity_token": authorization.identityToken,
+            "authorization_code": authorization.authorizationCode])
         let identity = StoredIdentity(endpoint: endpoint, installationID: installationID, session: session,
                                       signingKey: Curve25519.Signing.PrivateKey().rawRepresentation)
         try vault.write(identity)
         hasStoredSession = true
         defaults.set(endpoint.address, forKey: "server-address")
         try await resume(identity)
+    }
+
+    public func accountProfile() async throws -> AccountProfile {
+        let body = try await productRequest("GET", "v1/account")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(AccountProfile.self, from: body)
+    }
+
+    public func linkApple(authorize: @MainActor (String) async throws -> AppleAuthorization) async throws {
+        try lock()
+        defer { busy = false }
+        guard let identity = try vault.read(), identity.pendingLogout == nil else { throw IdentityError.busy }
+        let api = API(endpoint: identity.endpoint)
+        let challenge: AppleLoginChallenge = try await api.request("POST", "v1/auth/apple/challenges",
+            token: identity.session.accessToken, body: ["purpose": "link"])
+        let authorization = try await authorize(challenge.nonce)
+        _ = try await api.send("POST", "v1/account/apple", token: identity.session.accessToken, body: [
+            "challenge_token": challenge.challengeToken, "identity_token": authorization.identityToken,
+            "authorization_code": authorization.authorizationCode])
     }
 
     public func restore() async throws {
@@ -182,6 +210,20 @@ public final class IdentityStore {
         try? FileManager.default.removeItem(at: localProductDirectory(identity.session.userId))
         revocationPending = true
         try await revoke(identity, requestID: requestID)
+    }
+
+    public func disconnectPendingLogout() throws {
+        try lock()
+        defer { busy = false }
+        guard let identity = try vault.read(), identity.pendingLogout != nil else {
+            throw IdentityError.busy
+        }
+        let directory = localProductDirectory(identity.session.userId)
+        try clearStoredSession()
+        snapshot = nil
+        revocationPending = false
+        defaults.removeObject(forKey: "server-address")
+        try? FileManager.default.removeItem(at: directory)
     }
 
     public func deleteAccount() async throws {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"personal-agent/server/internal/testutil"
 	"strings"
 	"testing"
 	"time"
@@ -122,9 +123,9 @@ func TestUIReadModels(t *testing.T) {
 	}
 
 	otherEmail := id() + "@example.invalid"
-	_, err = s.auth.CreateUser(ctx, otherEmail, "synthetic-password-2026")
+	_, err = testutil.CreateAccount(ctx, s.auth.Pool, otherEmail)
 	check(t, err)
-	otherLogin, err := s.auth.Login(ctx, otherEmail, "synthetic-password-2026")
+	otherLogin, err := testutil.SignIn(ctx, s.auth.Pool, otherEmail)
 	check(t, err)
 	other, err := s.auth.Authenticate(ctx, otherLogin["access_token"].(string))
 	check(t, err)
@@ -208,9 +209,9 @@ func TestUISuggestionReadIsolationAndPagination(t *testing.T) {
 		}
 	}
 	otherEmail := id() + "@example.invalid"
-	_, err = s.auth.CreateUser(ctx, otherEmail, "synthetic-password-2026")
+	_, err = testutil.CreateAccount(ctx, s.auth.Pool, otherEmail)
 	check(t, err)
-	login, err := s.auth.Login(ctx, otherEmail, "synthetic-password-2026")
+	login, err := testutil.SignIn(ctx, s.auth.Pool, otherEmail)
 	check(t, err)
 	other, err := s.auth.Authenticate(ctx, login["access_token"].(string))
 	check(t, err)

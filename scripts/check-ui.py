@@ -92,8 +92,7 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                             './internal/product', '-run', '^TestUI(ReadModels|SuggestionReadIsolationAndPagination)$'], 'read-models')
                 print(path.read_text()[-1800:])
             else:
-                env.update(UI_FIXTURE_SERVER='1', UI_FIXTURE_READY_FILE=str(tmp / 'ready.json'), UI_TEST_EMAIL='ui@example.invalid',
-                           UI_TEST_PASSWORD=secrets.token_urlsafe(24), DEEPSEEK_API_KEY='synthetic-ui-test-key', MODEL_NAME='deepseek-flash',
+                env.update(UI_FIXTURE_SERVER='1', UI_FIXTURE_READY_FILE=str(tmp / 'ready.json'), UI_APPLE_SUBJECT='ui@example.invalid', DEEPSEEK_API_KEY='synthetic-ui-test-key', MODEL_NAME='deepseek-flash',
                            MODEL_INPUT_MICRO_USD_PER_MTOK='1000', MODEL_OUTPUT_MICRO_USD_PER_MTOK='1000', MODEL_RUN_BUDGET_MICRO_USD='100000')
                 testbinary = tmp / 'ui-fixture.test'
                 run(['scripts/go-public', '-C', 'server', 'test', '-c', '-o', testbinary, './internal/app'], 'fixture-build')
@@ -106,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                             return response.status == 200
                     wait(available)
                     if args.serve:
-                        info = dict(ready, email=env['UI_TEST_EMAIL'], password=env['UI_TEST_PASSWORD'])
+                        info = dict(ready, subject=env['UI_APPLE_SUBJECT'])
                         path = OUTPUT / 'fixture-private.json'
                         path.write_text(json.dumps(info, indent=2))
                         path.chmod(0o600)
@@ -123,17 +122,17 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         derived = ROOT / 'ios/DerivedData/ui-e2e'
                         entitlement = OUTPUT / 'simulator.entitlements'
                         props = plistlib.loads((ROOT / 'ios/PersonalAgent/PersonalAgent.entitlements').read_bytes())
-                        props.update({'aps-environment':'development','application-identifier':'XIAOPIUI.app.personalagent.ios',
-                                      'com.apple.developer.team-identifier':'XIAOPIUI','keychain-access-groups':['XIAOPIUI.app.personalagent.ios']})
+                        props.update({'aps-environment':'development','application-identifier':'XIAOPIUI.app.personalagent.ios.bp5264ss8h',
+                                      'com.apple.developer.team-identifier':'XIAOPIUI','keychain-access-groups':['XIAOPIUI.app.personalagent.ios.bp5264ss8h']})
                         entitlement.write_bytes(plistlib.dumps(props))
                         run(['xcodebuild','-project','ios/PersonalAgent.xcodeproj','-scheme','PersonalAgent','-configuration','Debug',
                              '-destination','id='+args.simulator,'-derivedDataPath',derived,'ARCHS=arm64','ONLY_ACTIVE_ARCH=YES',
                              'CODE_SIGN_IDENTITY=-','CODE_SIGN_ENTITLEMENTS=$(UI_SIM_ENTITLEMENTS_$(TARGET_NAME))',
-                             'UI_SIM_ENTITLEMENTS_PersonalAgent='+str(entitlement),'build-for-testing'], 'ui-build', timeout=300)
+                             'UI_SIM_ENTITLEMENTS_PersonalAgent='+str(entitlement),'SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG UI_TESTING','build-for-testing'], 'ui-build', timeout=300)
                         xctestrun = next((derived / 'Build/Products').glob('*.xctestrun'))
                         plan = plistlib.loads(xctestrun.read_bytes())
                         testenv = {'UI_G02_URL':ready['service_url'],'UI_CONTROL_URL':ready['control_url'],
-                                   'UI_EMAIL':env['UI_TEST_EMAIL'],'UI_PASSWORD':env['UI_TEST_PASSWORD']}
+                                   'UI_APPLE_SUBJECT':env['UI_APPLE_SUBJECT']}
                         targets = [t for c in plan.get('TestConfigurations',[]) for t in c.get('TestTargets',[])]
                         if not targets:
                             targets = [v for k,v in plan.items() if isinstance(v,dict) and k!='__xctestrun_metadata__']
@@ -145,10 +144,10 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                              '-resultBundlePath',result,'-parallel-testing-enabled','NO'] + (['-only-testing:PersonalAgentUITests/PersonalAgentUITests/'+args.only_test] if args.only_test else []), 'ui-tests', timeout=1200)
                         with urllib.request.urlopen(ready['control_url'] + '/status', timeout=5) as response:
                             outcome = json.load(response)
-                        container = Path(run(['xcrun','simctl','get_app_container',args.simulator,'app.personalagent.ios','data'],'app-container').read_text().strip())
+                        container = Path(run(['xcrun','simctl','get_app_container',args.simulator,'app.personalagent.ios.bp5264ss8h','data'],'app-container').read_text().strip())
                         export_files = list((container/'tmp'/'XiaopiMemoryExports').rglob('*.md'))
                         assert not export_files, 'temporary export file survived share/account cleanup'
-                        summary = {'simulator_end_to_end':'passed','result_bundle':str(result),
+                        summary = {'apple_provider':'signed_synthetic_upstream', 'simulator_end_to_end':'passed','result_bundle':str(result),
                                    'model':'deterministic HTTP fixture','export_temp_files':len(export_files),'selected_test':args.only_test,'final_fixture_counts':outcome}
                         (OUTPUT / 'ui-outcome.json').write_text(json.dumps(summary, indent=2))
                         print(json.dumps(summary))

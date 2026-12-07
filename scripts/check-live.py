@@ -9,7 +9,7 @@ if config.exists():
    if k in ('DEEPSEEK_API_KEY','MODEL_NAME','MODEL_PROVIDER'):env.setdefault(k,v)
 if not env.get('DEEPSEEK_API_KEY'):raise SystemExit('DEEPSEEK_API_KEY missing: real model test NOT executed')
 for k in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):env.pop(k,None)
-env.update(GOPROXY='https://proxy.golang.org,direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
+env.update(GOPROXY='https://proxy.golang.org|https://goproxy.cn|direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
 start=time.monotonic()
 with tempfile.TemporaryDirectory(prefix='personal-agent-live-') as t:
  binary=pathlib.Path(t)/'recovery'

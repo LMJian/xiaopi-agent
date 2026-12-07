@@ -3,6 +3,7 @@ package product
 import (
 	"errors"
 	"io"
+	"personal-agent/server/internal/testutil"
 	"testing"
 	"time"
 
@@ -15,9 +16,9 @@ func TestNextGoalIndependentMaintenanceAndAccountErase(t *testing.T) {
 	_, _, _ = acceptanceCalendar(t, ctx, s, user)
 	bad := nextDueGoal(t, s, user)
 	email := id() + "@example.invalid"
-	_, err := s.auth.CreateUser(ctx, email, "synthetic-other-password")
+	_, err := testutil.CreateAccount(ctx, s.auth.Pool, email)
 	check(t, err)
-	login, err := s.auth.Login(ctx, email, "synthetic-other-password")
+	login, err := testutil.SignIn(ctx, s.auth.Pool, email)
 	check(t, err)
 	other, err := s.auth.Authenticate(ctx, login["access_token"].(string))
 	check(t, err)
@@ -60,7 +61,7 @@ func TestNextGoalIndependentMaintenanceAndAccountErase(t *testing.T) {
 	}
 	var ownerEmail string
 	check(t, s.pool.QueryRow(ctx, `SELECT email FROM users WHERE id=$1`, user.UserID).Scan(&ownerEmail))
-	login, err = s.auth.Login(ctx, ownerEmail, "fixture-password-2026")
+	login, err = testutil.SignIn(ctx, s.auth.Pool, ownerEmail)
 	check(t, err)
 	renewed, err := s.auth.Authenticate(ctx, login["access_token"].(string))
 	check(t, err)

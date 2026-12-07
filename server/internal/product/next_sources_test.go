@@ -3,6 +3,7 @@ package product
 import (
 	"encoding/json"
 	"errors"
+	"personal-agent/server/internal/testutil"
 	"testing"
 
 	"personal-agent/server/internal/fault"
@@ -79,9 +80,9 @@ func TestNextMemorySourcesForeignAndMalformedLinks(t *testing.T) {
 	ctx, s, user, _ := fixture(t)
 	memory, _, _ := nextConfirmedMemory(t, s, user, "Owned confirmed preference")
 	email := id() + "@example.invalid"
-	_, err := s.auth.CreateUser(ctx, email, "synthetic-foreign-password")
+	_, err := testutil.CreateAccount(ctx, s.auth.Pool, email)
 	check(t, err)
-	login, err := s.auth.Login(ctx, email, "synthetic-foreign-password")
+	login, err := testutil.SignIn(ctx, s.auth.Pool, email)
 	check(t, err)
 	other, err := s.auth.Authenticate(ctx, login["access_token"].(string))
 	check(t, err)

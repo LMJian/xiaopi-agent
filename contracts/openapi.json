@@ -4795,105 +4795,6 @@
         }
       }
     },
-    "/v1/auth/sessions": {
-      "post": {
-        "operationId": "post__v1_auth_sessions",
-        "x-implementation": "implemented",
-        "responses": {
-          "201": {
-            "description": "D02 durable identity/runtime outcome",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Session"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "D02 stable error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "./mvp-v1.schema.json#/$defs/PasswordLogin"
-              }
-            }
-          }
-        }
-      }
-    },
     "/v1/auth/sessions/current": {
       "delete": {
         "operationId": "delete__v1_auth_sessions_current",
@@ -5057,6 +4958,87 @@
           },
           "503": {
             "description": "D02 stable error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "get": {
+        "operationId": "getAccountProfile",
+        "x-implementation": "implemented",
+        "responses": {
+          "200": {
+            "description": "Current Apple identity outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/AccountProfile"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable identity error",
             "content": {
               "application/json": {
                 "schema": {
@@ -6220,6 +6202,353 @@
                 "schema": {
                   "$ref": "./mvp-v1.schema.json#/$defs/Error"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/apple/challenges": {
+      "post": {
+        "operationId": "createAppleChallenge",
+        "x-implementation": "implemented",
+        "responses": {
+          "201": {
+            "description": "Current Apple identity outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/AppleChallenge"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/AppleChallengeRequest"
+              }
+            }
+          }
+        },
+        "description": "purpose=link requires a user session and binds the challenge to that account."
+      }
+    },
+    "/v1/auth/apple/sessions": {
+      "post": {
+        "operationId": "createAppleSession",
+        "x-implementation": "implemented",
+        "responses": {
+          "201": {
+            "description": "Current Apple identity outcome",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid Apple authorization, including iat not strictly later than the last processed revocation event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/AppleLogin"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/account/apple": {
+      "post": {
+        "operationId": "linkAppleAccount",
+        "x-implementation": "implemented",
+        "responses": {
+          "204": {
+            "description": "Current Apple identity outcome"
+          },
+          "400": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid Apple authorization, including iat not strictly later than the last processed revocation event",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/AppleLogin"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/auth/apple/notifications": {
+      "post": {
+        "operationId": "processAppleNotification",
+        "x-implementation": "implemented",
+        "responses": {
+          "204": {
+            "description": "Current Apple identity outcome"
+          },
+          "400": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable identity error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/AppleNotification"
               }
             }
           }

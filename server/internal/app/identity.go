@@ -63,18 +63,6 @@ func identityRoutes(h *server.Hertz, a *auth.Service, rt *agent.Runtime, workers
 		}
 		return id, nil
 	}
-	h.POST("/v1/auth/sessions", func(ctx context.Context, c *app.RequestContext) {
-		var in struct {
-			Email    string `json:"email"`
-			Password string `json:"password"`
-		}
-		e := bind(c, &in)
-		var out map[string]any
-		if e == nil {
-			out, e = a.Login(ctx, in.Email, in.Password)
-		}
-		respond(c, 201, out, e)
-	})
 	h.DELETE("/v1/auth/sessions/current", func(ctx context.Context, c *app.RequestContext) {
 		p, e := principal(ctx, c, true)
 		if e == nil {

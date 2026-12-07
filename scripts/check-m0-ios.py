@@ -84,18 +84,21 @@ with tempfile.TemporaryDirectory(prefix="personal-agent-ios-") as directory:
         wait(lambda: subprocess.run([PG / "pg_isready", "-h", "127.0.0.1", "-p", str(pgport)],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0)
         command([tmp / "personal-agent", "migrate"], "migrate", env=local)
-        email = "m0-ios@example.invalid"
-        account_password = secrets.token_urlsafe(24)
-        command([tmp / "personal-agent", "create-user", email], "account", env=local,
-                user_input=account_password + "\n")
+        ready_file = tmp / "apple-fixture-ready.json"
+        local.update(TEST_DATABASE_URL=local["DATABASE_URL"], UI_FIXTURE_SERVER="1",
+                     UI_FIXTURE_READY_FILE=str(ready_file), UI_APPLE_SUBJECT="m0-ios@example.invalid",
+                     DEEPSEEK_API_KEY="synthetic-test-key", MODEL_NAME="deepseek-flash",
+                     MODEL_INPUT_MICRO_USD_PER_MTOK="1000", MODEL_OUTPUT_MICRO_USD_PER_MTOK="1000",
+                     MODEL_RUN_BUDGET_MICRO_USD="100000")
+        fixture = tmp / "apple-fixture.test"
+        command(["scripts/go-public", "-C", "server", "test", "-c", "-o", fixture, "./internal/app"], "fixture-build")
         with (tmp / "server.log").open("w") as output:
-            service = subprocess.Popen([tmp / "personal-agent", "serve"], env=local, stdout=output, stderr=output)
-        url = f"http://127.0.0.1:{httpport}"
-        def ready():
-            with urlopen(url + "/readyz", timeout=1) as response:
-                return response.status == 200
-        wait(ready)
-        test_env = dict(env, M0_G02_URL=url, M0_G02_EMAIL=email, M0_G02_PASSWORD=account_password)
+            service = subprocess.Popen([fixture, "-test.run=^TestUISimulatorFixture$", "-test.timeout=5m"],
+                                       env=local, stdout=output, stderr=output)
+        wait(lambda: ready_file.exists())
+        ready = json.loads(ready_file.read_text())
+        test_env = dict(env, M0_G02_URL=ready["service_url"], M0_APPLE_CONTROL_URL=ready["control_url"],
+                        M0_APPLE_SUBJECT="m0-ios@example.invalid")
         result = command(["swift", "test", "--package-path", "ios"], "swift-test", env=test_env)
         if not re.search(r"testRealG02LoginRestoreRenewAndRevoke\]?' passed", result):
             raise SystemExit("Swift G02 integration was not observed to pass")
@@ -112,7 +115,13 @@ for name, platform, config in (("simulator", "iOS Simulator", "Debug"), ("device
     command(["xcodebuild", "-project", "ios/PersonalAgent.xcodeproj", "-scheme", "PersonalAgent",
              "-configuration", config, "-destination", f"generic/platform={platform}",
              "-derivedDataPath", f"ios/DerivedData/{name}", "CODE_SIGNING_ALLOWED=NO", "build"], name)
-result = {"g02_real_http_postgresql": "passed", "signing_challenge_and_token_rotation": "passed",
+for platform, configuration in (("simulator", "Debug-iphonesimulator"), ("device", "Release-iphoneos")):
+    executable = ROOT / "ios/DerivedData" / platform / "Build/Products" / configuration / "PersonalAgent.app/PersonalAgent"
+    binary = executable.read_bytes()
+    if b"UI_APPLE_CONTROL_URL" in binary or b"UI_APPLE_SUBJECT" in binary:
+        raise SystemExit("production app contains test Apple authorization injection")
+
+result = {"g02_real_http_postgresql": "passed", "apple_provider": "signed_synthetic_upstream", "signing_challenge_and_token_rotation": "passed",
           "restored_identity_and_pending_logout": "passed_with_test_vault", "ios_simulator_build": "passed",
           "iphoneos_release_build": "passed_unsigned", "physical_permissions_and_background": "pending"}
 (OUTPUT / "m0-ios-results.json").write_text(json.dumps(result, indent=2) + "\n")

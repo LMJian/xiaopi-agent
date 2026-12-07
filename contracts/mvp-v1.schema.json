@@ -1874,25 +1874,6 @@
       ],
       "additionalProperties": false
     },
-    "Login": {
-      "type": "object",
-      "properties": {
-        "email": {
-          "type": "string",
-          "format": "email"
-        },
-        "password": {
-          "type": "string",
-          "minLength": 12,
-          "maxLength": 128
-        }
-      },
-      "required": [
-        "email",
-        "password"
-      ],
-      "additionalProperties": false
-    },
     "Session": {
       "type": "object",
       "properties": {
@@ -2296,25 +2277,6 @@
         "action",
         "content",
         "reason"
-      ],
-      "additionalProperties": false
-    },
-    "PasswordLogin": {
-      "type": "object",
-      "properties": {
-        "email": {
-          "type": "string",
-          "format": "email"
-        },
-        "password": {
-          "type": "string",
-          "minLength": 12,
-          "maxLength": 128
-        }
-      },
-      "required": [
-        "email",
-        "password"
       ],
       "additionalProperties": false
     },
@@ -3054,6 +3016,115 @@
           "description": "Omitted or empty selects all. At most 100 distinct IDs."
         }
       },
+      "additionalProperties": false
+    },
+    "AppleChallengeRequest": {
+      "type": "object",
+      "properties": {
+        "purpose": {
+          "enum": [
+            "login",
+            "link"
+          ]
+        }
+      },
+      "required": [
+        "purpose"
+      ],
+      "additionalProperties": false
+    },
+    "AppleChallenge": {
+      "type": "object",
+      "properties": {
+        "challenge_token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "challenge_token",
+        "nonce",
+        "expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "AppleLogin": {
+      "type": "object",
+      "properties": {
+        "challenge_token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "identity_token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "authorization_code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        }
+      },
+      "required": [
+        "challenge_token",
+        "identity_token",
+        "authorization_code"
+      ],
+      "additionalProperties": false
+    },
+    "AccountProfile": {
+      "type": "object",
+      "properties": {
+        "user_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "apple_user_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 255
+        },
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 254
+        }
+      },
+      "required": [
+        "user_id",
+        "apple_user_id",
+        "email"
+      ],
+      "additionalProperties": false
+    },
+    "AppleNotification": {
+      "type": "object",
+      "properties": {
+        "payload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        }
+      },
+      "required": [
+        "payload"
+      ],
       "additionalProperties": false
     }
   }

@@ -55,6 +55,7 @@
         "-C",
         "server",
         "test",
+        "-count=1",
         "./internal/contracts"
       ],
       "proof": "artifact",
@@ -227,6 +228,7 @@
   },
   "stage_checks": {
     "review": [
+      "identity-runtime",
       "next-capacity",
       "next-iteration-go",
       "ui-e2e",

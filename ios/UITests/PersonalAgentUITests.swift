@@ -8,17 +8,16 @@ final class PersonalAgentUITests: XCTestCase {
         continueAfterFailure = false
         guard let address = ProcessInfo.processInfo.environment["UI_G02_URL"],
               let control = ProcessInfo.processInfo.environment["UI_CONTROL_URL"],
-              let email = ProcessInfo.processInfo.environment["UI_EMAIL"],
-              let password = ProcessInfo.processInfo.environment["UI_PASSWORD"] else {
+              let subject = ProcessInfo.processInfo.environment["UI_APPLE_SUBJECT"] else {
             throw XCTSkip("Run scripts/check-ui.py with the disposable production-server fixture")
         }
         controlURL = control
+        app.launchEnvironment["UI_APPLE_CONTROL_URL"] = control
+        app.launchEnvironment["UI_APPLE_SUBJECT"] = subject
         app.launch()
         if app.textFields["login.address"].waitForExistence(timeout: 10) {
             replace(app.textFields["login.address"], with: address)
-            replace(app.textFields["login.email"], with: email)
-            replace(app.secureTextFields["login.password"], with: password)
-            tap("开始使用小皮")
+            tap("login.apple")
         }
         XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 15))
     }
@@ -31,6 +30,75 @@ final class PersonalAgentUITests: XCTestCase {
             tree.lifetime = .keepAlways
             add(tree)
         }
+    }
+
+    func testAppleAccountLinkKeepsCurrentAccount() throws {
+        try control("/apple-unlinked-account")
+        tab("我的")
+        tap("账号与连接")
+        XCTAssertTrue(app.staticTexts["连接 Apple 账号后，可通过系统授权登录这个小皮账号。"].waitForExistence(timeout: 10))
+        tap("login.apple")
+        XCTAssertTrue(app.staticTexts["已连接 Apple 账号"].waitForExistence(timeout: 10))
+        try waitForCount("linked_apple_identities", minimum: 1)
+        capture("当前账号主动连接Apple后保留身份")
+    }
+
+    func testAppleAuthorizationCancellationAndRetry() throws {
+        tab("我的")
+        tap("账号与连接")
+        tap("退出登录")
+        tap("退出登录")
+        XCTAssertTrue(app.buttons["login.apple"].waitForExistence(timeout: 10))
+        var target = try XCTUnwrap(URLComponents(string: try XCTUnwrap(
+            ProcessInfo.processInfo.environment["UI_G02_URL"])))
+        target.host = "localhost"
+        let customAddress = try XCTUnwrap(target.string)
+        replace(app.textFields["login.address"], with: customAddress)
+        try control("/apple-authorization-mode", body: ["state": "cancel"])
+        defer { try? control("/apple-authorization-mode", body: ["state": "authorize"]) }
+        tap("login.apple")
+        XCTAssertTrue(app.staticTexts["正在同步"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.textFields["login.address"].exists)
+        XCTAssertEqual(app.textFields["login.address"].value as? String,
+                       customAddress)
+        XCTAssertFalse(app.tabBars.buttons["对话"].exists)
+        XCTAssertFalse(app.staticTexts["身份同步失败，请重试。"].exists)
+        capture("取消Apple授权后保留登录页")
+        try control("/apple-authorization-mode", body: ["state": "authorize"])
+        tap("login.apple")
+        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 15))
+        capture("重新Apple授权后进入首页")
+    }
+
+    func testOfflineLogoutCanConnectAnotherService() throws {
+        tab("我的")
+        tap("账号与连接")
+        tap("退出登录")
+        try control("/network", body: ["state": "offline"])
+        defer { try? control("/network", body: ["state": "online"]) }
+        tap("退出登录")
+        let pending = app.staticTexts["已停止使用本地身份，等待服务端确认退出。"]
+        XCTAssertTrue(pending.waitForExistence(timeout: 8))
+        let disconnect = app.buttons["login.disconnect"]
+        XCTAssertTrue(disconnect.waitForExistence(timeout: 5))
+        disconnect.tap()
+        tap("取消")
+        XCTAssertTrue(pending.exists)
+        XCTAssertFalse(app.textFields["login.address"].exists)
+
+        disconnect.tap()
+        tap("清除本机登录并继续")
+        let address = app.textFields["login.address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        XCTAssertEqual(address.value as? String, "https://43.143.59.152")
+        capture("离线退出后恢复新服务登录表单")
+
+        try control("/network", body: ["state": "online"])
+        let env = ProcessInfo.processInfo.environment
+        replace(address, with: try XCTUnwrap(env["UI_G02_URL"]))
+        tap("login.apple")
+        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 15))
+        capture("明确断开旧登录后重新登录成功")
     }
 
     func testApprovalPaginationReachesOriginalDecision() throws {
@@ -255,7 +323,7 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["已停止使用本地身份，等待服务端确认退出。"].waitForExistence(timeout: 8))
         try control("/network", body:["state":"online"])
         tap("重试同步")
-        XCTAssertTrue(app.buttons["开始使用小皮"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["login.apple"].waitForExistence(timeout: 12))
         capture("离线退出与重连撤销")
     }
 
@@ -413,13 +481,11 @@ final class PersonalAgentUITests: XCTestCase {
         tap("账号与连接")
         tap("退出登录")
         tap("退出登录")
-        XCTAssertTrue(app.buttons["开始使用小皮"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["login.apple"].waitForExistence(timeout: 10))
         try control("/export-release")
         let environment = ProcessInfo.processInfo.environment
         replace(app.textFields["login.address"], with: try XCTUnwrap(environment["UI_G02_URL"]))
-        replace(app.textFields["login.email"], with: try XCTUnwrap(environment["UI_EMAIL"]))
-        replace(app.secureTextFields["login.password"], with: try XCTUnwrap(environment["UI_PASSWORD"]))
-        tap("开始使用小皮")
+        tap("login.apple")
         XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 12))
         capture("导出下载途中退出后丢弃迟到响应")
         tab("任务")
@@ -523,7 +589,7 @@ final class PersonalAgentUITests: XCTestCase {
         tap("账号与连接")
         tap("删除账号与数据")
         tap("删除账号")
-        XCTAssertTrue(app.buttons["开始使用小皮"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["login.apple"].waitForExistence(timeout: 12))
         try waitForCount("active_users", minimum: 0, maximum: 0)
         try waitForCount("assistant_messages", minimum: 0, maximum: 0)
         capture("合成账号删除完成")

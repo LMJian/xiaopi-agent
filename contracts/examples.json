@@ -50,5 +50,26 @@
     "expected_version": 1,
     "mode": "publish",
     "idempotency_key": "00000000-0000-4000-8000-000000000001"
+  },
+  "AppleChallengeRequest": {
+    "purpose": "login"
+  },
+  "AppleChallenge": {
+    "challenge_token": "synthetic-encrypted-challenge",
+    "nonce": "synthetic-random-nonce",
+    "expires_at_ms": 1900000000000
+  },
+  "AppleLogin": {
+    "challenge_token": "synthetic-encrypted-challenge",
+    "identity_token": "synthetic.signed.identity",
+    "authorization_code": "synthetic-once-only-code"
+  },
+  "AccountProfile": {
+    "user_id": "00000000-0000-4000-8000-000000000001",
+    "apple_user_id": "synthetic-apple-user",
+    "email": "synthetic@example.invalid"
+  },
+  "AppleNotification": {
+    "payload": "synthetic.signed.event"
   }
 }

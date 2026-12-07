@@ -5,15 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/argon2"
-	"net/mail"
 	"personal-agent/server/internal/fault"
 	"strings"
 	"time"
@@ -26,10 +23,9 @@ type Principal struct {
 type Service struct {
 	BeforeInvalidRuns func(context.Context, pgx.Tx, string) error
 	Pool              *pgxpool.Pool
-	hashing           chan struct{}
 }
 
-func New(p *pgxpool.Pool) *Service { return &Service{Pool: p, hashing: make(chan struct{}, 2)} }
+func New(p *pgxpool.Pool) *Service { return &Service{Pool: p} }
 func Digest(token string) []byte   { v := sha256.Sum256([]byte(token)); return v[:] }
 func token(prefix string) (string, error) {
 	b := make([]byte, 32)
@@ -38,55 +34,7 @@ func token(prefix string) (string, error) {
 	}
 	return prefix + base64.RawURLEncoding.EncodeToString(b), nil
 }
-func normalize(email string) (string, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
-	a, e := mail.ParseAddress(email)
-	if e != nil || a.Address != email || len(email) > 254 {
-		return "", fault.Invalid
-	}
-	return email, nil
-}
 func validID(s string) bool { _, e := uuid.Parse(s); return e == nil }
-func (s *Service) hash(ctx context.Context, password string, salt []byte) ([]byte, error) {
-	select {
-	case s.hashing <- struct{}{}:
-		defer func() { <-s.hashing }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-		return nil, fault.Limited
-	}
-	return argon2.IDKey([]byte(password), salt, 3, 64*1024, 1, 32), nil
-}
-func (s *Service) CreateUser(ctx context.Context, email, password string) (string, error) {
-	email, e := normalize(email)
-	if e != nil || len(password) < 12 || len(password) > 128 {
-		return "", fault.Invalid
-	}
-	salt := make([]byte, 16)
-	if _, e = rand.Read(salt); e != nil {
-		return "", e
-	}
-	hash, e := s.hash(ctx, password, salt)
-	if e != nil {
-		return "", e
-	}
-	id := uuid.NewString()
-	tx, e := s.Pool.Begin(ctx)
-	if e != nil {
-		return "", e
-	}
-	defer tx.Rollback(ctx)
-	if _, e = tx.Exec(ctx, "INSERT INTO users(id,email,password_salt,password_hash) VALUES($1,$2,$3,$4)", id, email, salt, hash); e != nil {
-		return "", e
-	}
-	if _, e = tx.Exec(ctx, "INSERT INTO user_control(user_id) VALUES($1)", id); e != nil {
-		return "", e
-	}
-	return id, tx.Commit(ctx)
-}
-
-// Lock is the common user_control-first transaction order; not an authorization result from a model.
 func Lock(ctx context.Context, tx pgx.Tx, userID string, active bool) (int64, error) {
 	var enabled bool
 	var epoch int64
@@ -134,86 +82,6 @@ func (s *Service) CheckUserTx(ctx context.Context, tx pgx.Tx, p Principal) (int6
 		return 0, fault.Unauthorized
 	}
 	return epoch, nil
-}
-func (s *Service) Login(ctx context.Context, email, password string) (map[string]any, error) {
-	email, e := normalize(email)
-	if e != nil || len(password) > 128 {
-		return nil, fault.Unauthorized
-	}
-	var id string
-	var salt, stored []byte
-	var version int64
-	e = s.Pool.QueryRow(ctx, "SELECT id::text,password_salt,password_hash,version FROM users WHERE email=$1 AND active", email).Scan(&id, &salt, &stored, &version)
-	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
-		return nil, e
-	}
-	missing := errors.Is(e, pgx.ErrNoRows)
-	if missing {
-		salt = make([]byte, 16)
-		stored = make([]byte, 32)
-	}
-	hash, e := s.hash(ctx, password, salt)
-	if e != nil {
-		return nil, e
-	}
-	good := subtle.ConstantTimeCompare(hash, stored) == 1 && !missing
-	if missing {
-		return nil, fault.Unauthorized
-	}
-	tx, e := s.Pool.Begin(ctx)
-	if e != nil {
-		return nil, e
-	}
-	defer tx.Rollback(ctx)
-	if _, e = Lock(ctx, tx, id, true); e != nil {
-		return nil, e
-	}
-	var failures int
-	var locked *time.Time
-	var current int64
-	e = tx.QueryRow(ctx, "SELECT failed_logins,locked_until,version FROM users WHERE id=$1", id).Scan(&failures, &locked, &current)
-	if e != nil {
-		return nil, e
-	}
-	if current != version {
-		return nil, fault.Unauthorized
-	}
-	if locked != nil && locked.After(time.Now()) {
-		return nil, fault.Unauthorized
-	}
-	if locked != nil {
-		failures = 0
-	}
-	if !good {
-		failures++
-		var until *time.Time
-		if failures >= 5 {
-			v := time.Now().Add(5 * time.Minute)
-			until = &v
-		}
-		if _, e = tx.Exec(ctx, "UPDATE users SET failed_logins=$2,locked_until=$3 WHERE id=$1", id, failures, until); e != nil {
-			return nil, e
-		}
-		if e = tx.Commit(ctx); e != nil {
-			return nil, e
-		}
-		return nil, fault.Unauthorized
-	}
-	raw, e := token("usr_")
-	if e != nil {
-		return nil, e
-	}
-	expires := time.Now().Add(7 * 24 * time.Hour)
-	if _, e = tx.Exec(ctx, "UPDATE users SET failed_logins=0,locked_until=NULL WHERE id=$1", id); e != nil {
-		return nil, e
-	}
-	if _, e = tx.Exec(ctx, "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,$3)", Digest(raw), id, expires); e != nil {
-		return nil, e
-	}
-	if e = tx.Commit(ctx); e != nil {
-		return nil, e
-	}
-	return map[string]any{"access_token": raw, "user_id": id, "expires_at_ms": expires.UnixMilli()}, nil
 }
 
 type Challenge struct {
@@ -454,18 +322,36 @@ func (s *Service) DeleteAccount(ctx context.Context, p Principal) error {
 	if _, e = s.CheckUserTx(ctx, tx, p); e != nil {
 		return e
 	}
-	for _, q := range []string{"UPDATE users SET active=false,version=version+1 WHERE id=$1", "UPDATE user_control SET auth_epoch=auth_epoch+1 WHERE user_id=$1", "UPDATE sessions SET revoked=true WHERE user_id=$1", "UPDATE devices SET active=false,registration_version=registration_version+1 WHERE user_id=$1", "UPDATE runs SET state='canceled',reason='account_deleted',version=version+1 WHERE user_id=$1 AND state NOT IN ('succeeded','failed','canceled')", "UPDATE jobs SET state='canceled' WHERE user_id=$1 AND queue='agent' AND state IN ('queued','leased')"} {
-		if _, e = tx.Exec(ctx, q, p.UserID); e != nil {
-			return e
-		}
-	}
-	if e = s.cancelInvalidRuns(ctx, tx, p.UserID); e != nil {
-		return e
-	}
-	if _, e = tx.Exec(ctx, `INSERT INTO jobs(id,user_id,queue,kind,dedupe_key,state,deadline) VALUES($1,$2,'control','account_erase','account_erase','queued',now()+interval '1 day') ON CONFLICT(user_id,dedupe_key) DO NOTHING`, uuid.NewString(), p.UserID); e != nil {
+	if e = s.deactivateTx(ctx, tx, p.UserID, true); e != nil {
 		return e
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Service) deactivateTx(ctx context.Context, tx pgx.Tx, userID string, deleting bool) error {
+	for _, q := range []string{"UPDATE users SET active=false,version=version+1 WHERE id=$1", "UPDATE user_control SET auth_epoch=auth_epoch+1 WHERE user_id=$1", "UPDATE sessions SET revoked=true WHERE user_id=$1", "UPDATE devices SET active=false,registration_version=registration_version+1 WHERE user_id=$1", "UPDATE jobs SET state='canceled' WHERE user_id=$1 AND queue='agent' AND state IN ('queued','leased')"} {
+		if _, e := tx.Exec(ctx, q, userID); e != nil {
+			return e
+		}
+	}
+	reason := "identity_revoked"
+	if deleting {
+		reason = "account_deleted"
+	}
+	if _, e := tx.Exec(ctx, "UPDATE runs SET state='canceled',reason=$2,version=version+1 WHERE user_id=$1 AND state NOT IN ('succeeded','failed','canceled')", userID, reason); e != nil {
+		return e
+	}
+	if e := s.cancelInvalidRuns(ctx, tx, userID); e != nil {
+		return e
+	}
+	if deleting {
+		if _, e := tx.Exec(ctx, "UPDATE apple_identities SET state='deleting' WHERE user_id=$1", userID); e != nil {
+			return e
+		}
+		_, e := tx.Exec(ctx, `INSERT INTO jobs(id,user_id,queue,kind,dedupe_key,state,deadline) VALUES($1,$2,'control','account_erase','account_erase','queued',now()+interval '1 day') ON CONFLICT(user_id,dedupe_key) DO NOTHING`, uuid.NewString(), userID)
+		return e
+	}
+	return nil
 }
 func (s *Service) Erase(ctx context.Context, userID string) error {
 	tx, e := s.Pool.Begin(ctx)
@@ -483,7 +369,7 @@ func (s *Service) Erase(ctx context.Context, userID string) error {
 	if active {
 		return fault.Conflict
 	}
-	for _, q := range []string{"DELETE FROM device_tokens WHERE device_id IN (SELECT id FROM devices WHERE user_id=$1)", "DELETE FROM device_challenges WHERE user_id=$1", "DELETE FROM sessions WHERE user_id=$1", "UPDATE users SET email='deleted:'||id::text,password_hash=''::bytea,password_salt=''::bytea WHERE id=$1", "UPDATE devices SET public_key=decode(repeat('00',32),'hex') WHERE user_id=$1", "UPDATE runs SET result=NULL WHERE user_id=$1", "UPDATE model_steps SET result=NULL WHERE user_id=$1", "DELETE FROM checkpoints WHERE user_id=$1::text"} {
+	for _, q := range []string{"DELETE FROM apple_identities WHERE user_id=$1", "DELETE FROM device_tokens WHERE device_id IN (SELECT id FROM devices WHERE user_id=$1)", "DELETE FROM device_challenges WHERE user_id=$1", "DELETE FROM sessions WHERE user_id=$1", "UPDATE users SET email=NULL WHERE id=$1", "UPDATE devices SET public_key=decode(repeat('00',32),'hex') WHERE user_id=$1", "UPDATE runs SET result=NULL WHERE user_id=$1", "UPDATE model_steps SET result=NULL WHERE user_id=$1", "DELETE FROM checkpoints WHERE user_id=$1::text"} {
 		if _, e = tx.Exec(ctx, q, userID); e != nil {
 			return e
 		}

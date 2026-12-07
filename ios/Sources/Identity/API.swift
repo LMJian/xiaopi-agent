@@ -1,5 +1,27 @@
 import Foundation
 
+public struct AppleAuthorization: Codable, Sendable {
+    public let identityToken: String
+    public let authorizationCode: String
+
+    public init(identityToken: String, authorizationCode: String) {
+        self.identityToken = identityToken
+        self.authorizationCode = authorizationCode
+    }
+}
+
+struct AppleLoginChallenge: Decodable {
+    let challengeToken: String
+    let nonce: String
+    let expiresAtMs: Int64
+}
+
+public struct AccountProfile: Decodable, Sendable {
+    public let userId: UUID
+    public let appleUserId: String?
+    public let email: String?
+}
+
 public struct Session: Codable, Sendable {
     public let accessToken: String
     public let userId: UUID

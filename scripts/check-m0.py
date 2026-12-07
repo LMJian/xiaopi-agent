@@ -9,7 +9,7 @@ source=pathlib.Path(args.source).resolve(); original_repo=pathlib.Path(os.enviro
 env=os.environ.copy()
 for name in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'):env.pop(name,None)
 env['TZ']='GMT'
-env.update(GOPROXY='https://proxy.golang.org,direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
+env.update(GOPROXY='https://proxy.golang.org|https://goproxy.cn|direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
 pg=pathlib.Path(env.get('PG_BIN','/opt/homebrew/opt/postgresql@17/bin'))
 if not (pg/'initdb').exists():
  pg=original_repo/'.tools/pg-bottles/postgresql@17/17.12/bin'
@@ -57,6 +57,13 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   binary=t/'personal-agent';probe=t/'recovery'
   command(['go','-C',source,'build','-o',binary,'./cmd/personal-agent'],timeout=240)
   command(['go','-C',source,'build','-o',probe,'./experiments/recovery'],timeout=240)
+  # Readiness uses disposable signing configuration and makes no Apple authentication requests.
+  apple_key=t/'readiness-only-apple-key.p8'
+  command(['openssl','genpkey','-algorithm','EC','-pkeyopt','ec_paramgen_curve:P-256',
+           '-pkeyopt','ec_param_enc:named_curve','-out',apple_key])
+  apple_key.chmod(0o600)
+  env.update(APPLE_TEAM_ID='SYNTHETIC1',APPLE_KEY_ID='SYNTHETIC2',
+             APPLE_CLIENT_ID='app.personalagent.ios.bp5264ss8h',APPLE_PRIVATE_KEY_FILE=str(apple_key))
   api_log=(t/'service.log').open('w+')
   service=subprocess.Popen([str(binary),'serve'],env=env,stdout=api_log,stderr=api_log)
   wait_for(lambda:get('http://'+env['HTTP_ADDR']+'/healthz')[0]==200)
@@ -64,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['empty_schema_ready_status']=503
   saved=env['DATABASE_URL'];env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate']);env['DATABASE_URL']=saved
-  assert sql('SELECT count(*) FROM schema_migrations')=='11','migration repeated'
+  assert sql('SELECT count(*) FROM schema_migrations')=='12','migration repeated'
   checksum=sql("SELECT checksum FROM schema_migrations WHERE name='001_checkpoints.sql'")
   sql("UPDATE schema_migrations SET checksum='intentional-test-mismatch' WHERE name='001_checkpoints.sql'")
   rejected=subprocess.run([str(binary),'migrate'],env={**env,'DATABASE_URL':admin},capture_output=True,text=True,timeout=10)

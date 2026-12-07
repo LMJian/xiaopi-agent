@@ -5,7 +5,7 @@
 | 任务 | 当前实现 | 验收入口 |
 | --- | --- | --- |
 | D01/G01（保留） | 共享Schema/OpenAPI，serve/migrate，配置与健康检查；迁移001保持原样，002增量 | contracts、m0-runtime |
-| G02 | 本地create-user；Argon2id/账号锁定；用户会话、Ed25519单次挑战、设备短凭证轮换；会话注销、设备撤销、账号异步清理 | identity-runtime 的 HTTP/真实PG身份场景 |
+| G02 | Apple自动注册、显式绑定和授权生命周期；用户会话、Ed25519单次挑战、设备短凭证轮换；会话注销、设备撤销、账号异步清理 | identity-runtime 的 HTTP/真实PG身份场景 |
 | G03 | jobs/lease fencing、每用户2计算槽、独立control、稳定aggregate运行槽、deadline/attempt上限、等待preparing/ready与早到signal、恢复扫描 | identity-runtime 并发16次领取、旧lease拒绝、控制推进、等待恢复与撤销 |
 | G04 | Eino v0.9.23真实Runner/FencedStore，Profile版本固定；共享预算预留/usage幂等结算/unknown保留；取消与迟到结果隔离 | identity-runtime 的跨OS进程SDK恢复、预算竞争及取消；live-budget 单独真实API |
 | 后续业务 | Main、Task.active_run_id、工具/审批业务账本和消息展示尚未实现 | G05、G06 和 I03 为下一批交付 |

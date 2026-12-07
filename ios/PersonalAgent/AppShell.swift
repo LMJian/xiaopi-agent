@@ -99,6 +99,9 @@ struct ProfileHome: View {
                 Text("切换服务时，请先退出，再使用新的服务地址登录。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Section("Apple 账号") {
+                AppleAccountStatus(identity: identity)
+            }
             Section("账号") {
                 Button("退出登录") { confirmLogout = true }
                 Button("删除账号与数据", role: .destructive, action: deleteAccount)

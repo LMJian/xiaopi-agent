@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -26,6 +27,7 @@ import (
 	"personal-agent/server/internal/checkpoint"
 	"personal-agent/server/internal/fault"
 	"personal-agent/server/internal/jobs"
+	"personal-agent/server/internal/testutil"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,11 +83,7 @@ func setup(t *testing.T) (*auth.Service, *agent.Runtime, auth.Principal) {
 	}
 	sql(t, "TRUNCATE users,checkpoints CASCADE")
 	a := auth.New(pool)
-	_, e := a.CreateUser(ctx, uuid.NewString()+"@example.invalid", "synthetic-password-42")
-	require(t, e)
-	var email string
-	require(t, pool.QueryRow(ctx, "SELECT email FROM users LIMIT 1").Scan(&email))
-	login, e := a.Login(ctx, email, "synthetic-password-42")
+	login, e := testutil.SignIn(ctx, pool, uuid.NewString()+"@example.invalid")
 	require(t, e)
 	p, e := a.Authenticate(ctx, login["access_token"].(string))
 	require(t, e)
@@ -94,9 +92,9 @@ func setup(t *testing.T) (*auth.Service, *agent.Runtime, auth.Principal) {
 func user(t *testing.T, a *auth.Service) auth.Principal {
 	t.Helper()
 	email := uuid.NewString() + "@example.invalid"
-	_, e := a.CreateUser(ctx, email, "synthetic-password-42")
+	_, e := testutil.CreateAccount(ctx, a.Pool, email)
 	require(t, e)
-	l, e := a.Login(ctx, email, "synthetic-password-42")
+	l, e := testutil.SignIn(ctx, a.Pool, email)
 	require(t, e)
 	p, e := a.Authenticate(ctx, l["access_token"].(string))
 	require(t, e)
@@ -203,20 +201,13 @@ func TestIdentityProofRevocationAndIsolation(t *testing.T) {
 		t.Fatal("session not erased")
 	}
 }
-func TestLoginLockExpiryLogout(t *testing.T) {
+func TestAppleSessionExpiryLogout(t *testing.T) {
 	a, r, p := setup(t)
-	var email string
-	require(t, pool.QueryRow(ctx, "SELECT email FROM users WHERE id=$1", p.UserID).Scan(&email))
-	for i := 0; i < 5; i++ {
-		_, e := a.Login(ctx, email, "wrong")
-		expect(t, e, fault.Unauthorized)
-	}
-	_, e := a.Login(ctx, email, "synthetic-password-42")
-	expect(t, e, fault.Unauthorized)
-	sql(t, "UPDATE users SET locked_until=now()-interval '1 second' WHERE id=$1", p.UserID)
-	l, e := a.Login(ctx, email, "synthetic-password-42")
+	var subject string
+	require(t, pool.QueryRow(ctx, "SELECT subject FROM apple_identities WHERE user_id=$1", p.UserID).Scan(&subject))
+	login, e := testutil.SignIn(ctx, pool, subject)
 	require(t, e)
-	fresh, e := a.Authenticate(ctx, l["access_token"].(string))
+	fresh, e := a.Authenticate(ctx, login["access_token"].(string))
 	require(t, e)
 	did, token, _ := device(t, a, fresh)
 	s := spec("logout")
@@ -657,7 +648,7 @@ func TestIdentityHTTP(t *testing.T) {
 	listener.Close()
 	runctx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- app.Serve(runctx, addr, pool, key) }()
+	go func() { done <- app.Serve(runctx, addr, pool, key, testutil.Apple().Provider()) }()
 	defer func() {
 		stop()
 		select {
@@ -708,7 +699,13 @@ func TestIdentityHTTP(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	code, login := request("POST", "/v1/auth/sessions", "", map[string]any{"email": email, "password": "synthetic-password-42"})
+	code, challenge := request("POST", "/v1/auth/apple/challenges", "", map[string]any{"purpose": "login"})
+	if code != 201 {
+		t.Fatal(code, challenge)
+	}
+	authorization := testutil.Apple().Grant(email, challenge["nonce"].(string))
+	authorization.ChallengeToken = challenge["challenge_token"].(string)
+	code, login := request("POST", "/v1/auth/apple/sessions", "", authorization)
 	if code != 201 {
 		t.Fatal(code, login)
 	}
@@ -729,7 +726,7 @@ func TestIdentityHTTP(t *testing.T) {
 		}
 	}
 
-	code, _ = request("POST", "/v1/auth/sessions", "", map[string]any{"email": email, "password": "wrong"})
+	code, _ = request("POST", "/v1/auth/apple/sessions", "", map[string]any{"challenge_token": "invalid", "identity_token": "invalid", "authorization_code": "invalid"})
 	if code != 401 {
 		t.Fatal(code)
 	}
@@ -772,8 +769,11 @@ func TestIdentityHTTP(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	_, e = a.Login(ctx, email, "synthetic-password-42")
-	expect(t, e, fault.Unauthorized)
+	replacement, e := testutil.SignIn(ctx, a.Pool, email)
+	require(t, e)
+	if replacement["user_id"] == p.UserID {
+		t.Fatal("deleted account was resurrected")
+	}
 }
 
 func TestDeviceExpiryAndIndependentCloudRun(t *testing.T) {
@@ -944,10 +944,10 @@ func TestWaitDenialExpiryAndCorruptRecoveryDoNotBlockOthers(t *testing.T) {
 
 func TestAccountCleanupRetriesAndStoredSecrets(t *testing.T) {
 	a, r, p := setup(t)
-	var salt, hash []byte
-	require(t, pool.QueryRow(ctx, "SELECT password_salt,password_hash FROM users WHERE id=$1", p.UserID).Scan(&salt, &hash))
-	if len(salt) != 16 || len(hash) != 32 || string(hash) == "synthetic-password-42" {
-		t.Fatal("bad password storage")
+	var encrypted []byte
+	require(t, pool.QueryRow(ctx, "SELECT refresh_token_ciphertext FROM apple_identities WHERE user_id=$1", p.UserID).Scan(&encrypted))
+	if len(encrypted) == 0 || bytes.Contains(encrypted, []byte("synthetic-refresh")) {
+		t.Fatal("Apple refresh token stored in plaintext")
 	}
 	if count(t, "SELECT count(*) FROM sessions WHERE user_id=$1 AND octet_length(token_hash)=32", p.UserID) != 1 {
 		t.Fatal("raw token stored")
@@ -992,7 +992,7 @@ func TestDatabaseErrorsAreNotAbsence(t *testing.T) {
 	checks := []func() error{
 		func() error { _, e := badAuth.Authenticate(ctx, "usr_synthetic"); return e },
 		func() error {
-			_, e := badAuth.Login(ctx, "synthetic@example.invalid", "synthetic-password-42")
+			_, e := testutil.SignIn(ctx, badAuth.Pool, "synthetic@example.invalid")
 			return e
 		},
 		func() error { _, e := badRuntime.Get(ctx, p, rid); return e },

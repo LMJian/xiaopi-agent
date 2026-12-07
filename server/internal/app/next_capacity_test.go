@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"personal-agent/server/internal/testutil"
 	"sort"
 	"strings"
 	"sync"
@@ -166,6 +167,11 @@ func TestNextCapacity(t *testing.T) {
 	listener.Close()
 	h := server.New(server.WithHostPorts(address), server.WithTransport(standard.NewTransporter))
 	identityRoutes(h, a, rt, workers, business.CancelRun)
+	apple, err := auth.NewAppleService(a, key, testutil.Apple().Provider())
+	if err != nil {
+		t.Fatal(err)
+	}
+	appleRoutes(h, a, apple, workers)
 	productRoutes(h, a, business)
 	done := make(chan error, 1)
 	go func() { done <- h.Run() }()
@@ -219,11 +225,12 @@ func TestNextCapacity(t *testing.T) {
 	var tokens, conversations []string
 	for i := 0; i < 2; i++ {
 		email := fmt.Sprintf("capacity-%d@example.invalid", i)
-		if _, err = a.CreateUser(ctx, email, "capacity-synthetic-password"); err != nil {
-			t.Fatal(err)
-		}
+		var challenge auth.AppleChallenge
+		request("POST", "/v1/auth/apple/challenges", "", map[string]string{"purpose": "login"}, &challenge)
+		authorization := testutil.Apple().Grant(email, challenge.Nonce)
+		authorization.ChallengeToken = challenge.ChallengeToken
 		var login map[string]any
-		request("POST", "/v1/auth/sessions", "", map[string]string{"email": email, "password": "capacity-synthetic-password"}, &login)
+		request("POST", "/v1/auth/apple/sessions", "", authorization, &login)
 		token := login["access_token"].(string)
 		u, e := a.Authenticate(ctx, token)
 		if e != nil {

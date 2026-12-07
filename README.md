@@ -49,13 +49,10 @@ docker compose --env-file .env.local exec -T postgres pg_isready -U personal_age
 set -a; . ./.env.local; set +a
 ./scripts/go-public -C server build -o bin/personal-agent ./cmd/personal-agent
 server/bin/personal-agent migrate
-printf 'Local account password (at least 12 bytes): '
-IFS= read -r -s xiaopi_local_password
-printf '\n'
-printf '%s\n' "$xiaopi_local_password" | server/bin/personal-agent create-user you@example.invalid
-unset xiaopi_local_password
 server/bin/personal-agent serve
 ```
+
+在 Apple Developer 为小皮 App ID 开启 Sign in with Apple，并创建专用私钥。将 APPLE_TEAM_ID、APPLE_CLIENT_ID、APPLE_KEY_ID 和 APPLE_PRIVATE_KEY_FILE 填入 `.env.local`。私钥文件使用受限权限保存。用户通过 iOS 的 Apple 登录自动创建账号。
 
 等 `pg_isready` 显示数据库接受连接后再执行迁移。上述命令使用 Bash 或 Zsh。在另一个终端查看服务状态。
 

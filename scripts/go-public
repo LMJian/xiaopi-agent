@@ -2,5 +2,5 @@
 # Never inherit a company module proxy or a broken machine HTTP proxy.
 set -eu
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-export GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org GOPRIVATE=none GONOPROXY=none GONOSUMDB=none
+export GOPROXY='https://proxy.golang.org|https://goproxy.cn|direct' GOSUMDB=sum.golang.org GOPRIVATE=none GONOPROXY=none GONOSUMDB=none
 exec go "$@"

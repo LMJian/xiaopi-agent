@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real local PG + OS processes. Only the external LLM is deterministic.
+"""Real local PG + OS processes. Apple and model upstreams are synthetic.
 No shared database, GUI, Docker daemon, company network, or real side effect.
 """
 import argparse,base64,json,os,pathlib,re,secrets,shutil,signal,socket,subprocess,sys,tempfile,time,urllib.request,urllib.error
@@ -19,7 +19,7 @@ if args.live:
  if not env.get('DEEPSEEK_API_KEY'):raise SystemExit('Personal key missing: live test NOT executed')
  env['M0_LIVE']='1'
 
-env.update(GOPROXY='https://proxy.golang.org,direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
+env.update(GOPROXY='https://proxy.golang.org|https://goproxy.cn|direct',GOSUMDB='sum.golang.org',GOPRIVATE='none',GONOPROXY='none',GONOSUMDB='none')
 pg=pathlib.Path(env.get('PG_BIN','/opt/homebrew/opt/postgresql@17/bin'))
 if not (pg/'initdb').exists():
  pg=original_repo/'.tools/pg-bottles/postgresql@17/17.12/bin'
@@ -69,11 +69,12 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   binary=t/'personal-agent'
   command(['go','-C',source,'build','-o',binary,'./cmd/personal-agent'],timeout=240)
   invalid=subprocess.run([str(binary),'create-user'],input='',env=env,capture_output=True,text=True,timeout=5)
-  assert invalid.returncode!=0 and 'usage:' in invalid.stderr and 'panic:' not in invalid.stderr,'create-user missing EMAIL must fail cleanly'
-  observed['missing_email_rejected_without_panic']=True
+  assert invalid.returncode!=0 and 'usage:' in invalid.stderr and 'panic:' not in invalid.stderr,'removed create-user command must fail cleanly'
+  observed['removed_password_command_rejected_without_panic']=True
+  observed['apple_provider']='signed_synthetic_upstream'
   env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate'])
-  assert sql('SELECT count(*) FROM schema_migrations')=='11'
+  assert sql('SELECT count(*) FROM schema_migrations')=='12'
   sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON ALL TABLES IN SCHEMA public TO agent_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO agent_runtime;')
   env['DATABASE_URL']=runtime;env['TEST_DATABASE_URL']=runtime
   if args.next_capacity:
@@ -89,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    print(json.dumps(result));sys.exit(0)
   if args.next:
    # A current-schema snapshot must restore with this exact current binary.
-   sql("INSERT INTO users(id,email,password_salt,password_hash) VALUES('00000000-0000-4000-8000-000000000001','snapshot@example.invalid','synthetic','synthetic')")
+   sql("INSERT INTO users(id,email) VALUES('00000000-0000-4000-8000-000000000001','snapshot@example.invalid')")
    snapshot=t/'current-schema.dump'
    command([pg/'pg_dump','--format=custom','--file',snapshot,admin])
    sql('CREATE DATABASE current_restore')
@@ -97,14 +98,28 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    command([pg/'pg_restore','--exit-on-error','--dbname',restored,snapshot])
    def restored_sql(statement):
     return command([pg/'psql',restored,'-X','-A','-t','-v','ON_ERROR_STOP=1','-c',statement])
-   assert restored_sql('SELECT count(*) FROM schema_migrations')=='11'
+   assert restored_sql('SELECT count(*) FROM schema_migrations')=='12'
    assert restored_sql("SELECT count(*) FROM users WHERE email='snapshot@example.invalid'")=='1'
    assert restored_sql('SELECT name||checksum FROM schema_migrations ORDER BY name')==sql('SELECT name||checksum FROM schema_migrations ORDER BY name')
    restored_sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO agent_runtime;')
    restored_port=freeport();restored_log=(t/'current-restore.log').open('w+')
-   restored_env={**env,'DATABASE_URL':restored.replace('agent_test:','agent_runtime:'),'HTTP_ADDR':f'127.0.0.1:{restored_port}'}
+   # Readiness exercises the real serve command with a disposable signing key.
+   # This probe makes no Apple authentication requests.
+   apple_key=t/'readiness-only-apple-key.p8'
+   command(['openssl','genpkey','-algorithm','EC','-pkeyopt','ec_paramgen_curve:P-256',
+            '-pkeyopt','ec_param_enc:named_curve','-out',apple_key])
+   apple_key.chmod(0o600)
+   restored_env={**env,'DATABASE_URL':restored.replace('agent_test:','agent_runtime:'),'HTTP_ADDR':f'127.0.0.1:{restored_port}',
+                 'APPLE_TEAM_ID':'SYNTHETIC1','APPLE_KEY_ID':'SYNTHETIC2','APPLE_CLIENT_ID':'app.personalagent.ios.bp5264ss8h',
+                 'APPLE_PRIVATE_KEY_FILE':str(apple_key)}
    restored_service=subprocess.Popen([str(binary),'serve'],env=restored_env,stdout=restored_log,stderr=restored_log)
-   try:wait_for(lambda:get(f'http://127.0.0.1:{restored_port}/readyz')[0]==200)
+   try:
+    def restored_ready():
+     if restored_service.poll() is not None:
+      restored_log.flush();restored_log.seek(0)
+      raise AssertionError('restored serve exited: '+restored_log.read()[-2000:])
+     return get(f'http://127.0.0.1:{restored_port}/readyz')[0]==200
+    wait_for(restored_ready)
    finally:
     restored_service.terminate();restored_service.wait(timeout=10);restored_log.close()
    sql("DELETE FROM users WHERE email='snapshot@example.invalid'")

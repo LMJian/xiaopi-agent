@@ -1,13 +1,13 @@
 # 小皮个人部署与恢复
 
-运行一个 Hertz 进程。HTTP、Eino、任务队列、订阅和投递由该进程负责。PostgreSQL 保存运行、消息、设备和任务状态。外部依赖为个人 DeepSeek 和可选的 APNs。Main 流式回复使用模型返回的增量，并在末尾收到 usage 后结算；中断流按未知用量保留预留。 iOS 使用自有 HTTPS 域名访问服务。可由系统的 TLS 反向代理终止 HTTPS，Go 只监听本地端口。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
+运行一个 Hertz 进程。HTTP、Eino、任务队列、订阅和投递由该进程负责。PostgreSQL 保存运行、消息、设备和任务状态。外部依赖包括 Apple 身份验证、个人 DeepSeek 和可选的 APNs。Main 流式回复使用模型返回的增量，并在末尾收到 usage 后结算；中断流按未知用量保留预留。 iOS 使用自有 HTTPS 域名访问服务。可由系统的 TLS 反向代理终止 HTTPS，Go 只监听本地端口。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
 
 ## 安装与升级
 
 1. 用 `scripts/go-public -C server build -o bin/personal-agent ./cmd/personal-agent` 构建。安装环境将 `server/bin/personal-agent` 作为同一个服务的入口。
 2. 用迁移角色执行 `personal-agent migrate`。运行角色需要读取 `schema_migrations`，以及对业务表的 DML、对业务序列的 USAGE。测试夹具额外使用的 TRUNCATE 权限只授予测试角色。
-3. 由进程管理器注入 `DATABASE_URL`、`APP_DATA_KEY`、`DEEPSEEK_API_KEY`、`MODEL_NAME`、`MODEL_INPUT_MICRO_USD_PER_MTOK`、`MODEL_OUTPUT_MICRO_USD_PER_MTOK` 和 `MODEL_RUN_BUDGET_MICRO_USD`，再启动 `personal-agent serve`。价格以每百万 token 的微美元计，运行预算以微美元计。Go 继续监听受保护的地址。iOS 的 HTTPS 入口使用设备信任的证书。
-4. 本地执行 `personal-agent create-user you@example.invalid` 并从 stdin 输入密码。使用个人 Team 签名安装 iOS App，在登录页填写 HTTPS 地址。APNs 需要带 Push Notifications entitlement 的描述文件和与 Bundle ID 匹配的个人 APNs 密钥。
+3. 由进程管理器注入 `APPLE_TEAM_ID`、`APPLE_CLIENT_ID`、`APPLE_KEY_ID`、`APPLE_PRIVATE_KEY_FILE`、`DATABASE_URL`、`APP_DATA_KEY`、`DEEPSEEK_API_KEY`、`MODEL_NAME`、`MODEL_INPUT_MICRO_USD_PER_MTOK`、`MODEL_OUTPUT_MICRO_USD_PER_MTOK` 和 `MODEL_RUN_BUDGET_MICRO_USD`，再启动 `personal-agent serve`。价格以每百万 token 的微美元计，运行预算以微美元计。Go 继续监听受保护的地址。iOS 的 HTTPS 入口使用设备信任的证书。
+4. 在 Apple Developer 为小皮 App ID 开启 Sign in with Apple，将专用私钥保存在服务器受限目录。iOS 用户通过原生 Apple 授权自动注册。已有小皮会话可在账号页主动关联 Apple 身份。签名安装使用对应团队和 Bundle ID。部署当前版本后，在 Apple Developer 为该 App ID 配置服务器通知 URL `https://你的服务地址/v1/auth/apple/notifications`，验证签名通知能抵达 Go 服务。
 5. 检查 `/healthz` 和 `/readyz`，验证进程和数据库迁移。登录后发送一条合成对话并检查最终回复，因为就绪检查范围只涵盖数据库和迁移。启用通知时，再核对投递和展示回执。
 
 ## 备份和恢复
@@ -34,3 +34,13 @@
 ## 本地集中验证
 
 `python3 scripts/check-identity-runtime.py --mvp` 使用临时 PostgreSQL 和确定性模型，覆盖队列、中断恢复与 MVP 业务。 `python3 scripts/check-m0-ios.py` 验证 iOS 身份模块与 Go 服务的本地集成，并构建 App。真机后台行为和 APNs 收件另有验收记录。
+
+## Apple 身份运维
+
+Apple 生产端点固定为 appleid.apple.com。授权码单次兑换，失败后客户端重新发起授权。刷新令牌按用户及用途认证加密。更换 APP_DATA_KEY 前需要按现有数据备份与密钥保管流程处理全部密文。
+
+在 Apple Developer 配置服务端通知地址 `https://你的域名/v1/auth/apple/notifications`。通知地址需要可公网访问的域名、可信 HTTPS 证书及 TLS 1.2 或以上支持，Apple 后台会拒绝公网 IP 通知地址。境内服务器的域名入口先满足适用备案要求，再配置解析和 HTTPS。保存 App ID 后刷新并重新打开通知配置，核对已保存地址，然后验证实际签名通知抵达 Go 服务。
+
+服务端校验签名、受众及事件时间，处理授权撤销和 Apple 账号删除。普通小皮退出撤销当前小皮会话及设备，账号删除则立即阻断执行，并通过现有控制任务撤销 Apple 令牌及擦除数据。Apple 外部调用失败时保留必要密文，检查控制任务状态及配置后恢复处理。
+
+迁移012保留用户ID及业务外键，删除密码凭据字段。迁移与服务升级在停止入口、备份及隔离验证后执行。实际试用环境由部署任务处理，本地自动化使用隔离数据库。

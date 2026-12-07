@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"personal-agent/server/internal/testutil"
 	"strings"
 	"testing"
 	"time"
@@ -50,9 +51,9 @@ func fixture(t *testing.T) (context.Context, *Service, Session, Session) {
 	check(t, err)
 	a := auth.New(pool)
 	email := id() + "@example.invalid"
-	_, err = a.CreateUser(ctx, email, "fixture-password-2026")
+	_, err = testutil.CreateAccount(ctx, a.Pool, email)
 	check(t, err)
-	login, err := a.Login(ctx, email, "fixture-password-2026")
+	login, err := testutil.SignIn(ctx, a.Pool, email)
 	check(t, err)
 	user, err := a.Authenticate(ctx, login["access_token"].(string))
 	check(t, err)

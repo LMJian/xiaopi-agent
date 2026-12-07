@@ -23,6 +23,9 @@ func TestSharedContracts(t *testing.T) {
 		t.Fatal(e)
 	}
 	defs := doc["$defs"].(map[string]any)
+	if defs["Login"] != nil || defs["PasswordLogin"] != nil {
+		t.Fatal("email/password login must be removed from the current contract")
+	}
 	for name := range defs {
 		if _, e = c.Compile(url + "#/$defs/" + name); e != nil {
 			t.Fatalf("%s: %v", name, e)
@@ -64,6 +67,9 @@ func TestSharedContracts(t *testing.T) {
 		t.Fatal(e)
 	}
 	paths := api["paths"].(map[string]any)
+	if paths["/v1/auth/sessions"] != nil {
+		t.Fatal("the removed email/password endpoint must not be documented")
+	}
 	templateParam := regexp.MustCompile(`\{[^}]+\}`)
 	templates := make(map[string]string, len(paths))
 	for path := range paths {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"personal-agent/server/internal/testutil"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ func TestMVPEventDeliveryHTTP(t *testing.T) {
 	a, _, user := setup(t)
 	var email string
 	require(t, pool.QueryRow(ctx, "SELECT email FROM users WHERE id=$1", user.UserID).Scan(&email))
-	login, err := a.Login(ctx, email, "synthetic-password-42")
+	login, err := testutil.SignIn(ctx, a.Pool, email)
 	require(t, err)
 	userToken := login["access_token"].(string)
 	deviceID, deviceToken, _ := device(t, a, user)
@@ -30,7 +31,7 @@ func TestMVPEventDeliveryHTTP(t *testing.T) {
 	require(t, listener.Close())
 	running, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- app.Serve(running, address, pool, key) }()
+	go func() { done <- app.Serve(running, address, pool, key, testutil.Apple().Provider()) }()
 	defer func() {
 		cancel()
 		select {

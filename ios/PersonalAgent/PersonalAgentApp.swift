@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Identity
 import SwiftUI
 
@@ -24,13 +25,13 @@ struct AccountView: View {
     @State private var account: IdentitySnapshot?
     @State private var chatStore: ConversationStore?
     @State private var address = ""
-    @State private var email = ""
-    @State private var password = ""
+    @State private var appleFlow = AppleAuthorizationFlow()
     @State private var error: String?
     @State private var loading = false
     @State private var restoring = true
     @State private var logoutPending = false
     @State private var confirmAccountDelete = false
+    @State private var confirmDisconnect = false
     @State private var storedSession = false
 
     var body: some View {
@@ -52,16 +53,26 @@ struct AccountView: View {
                 }
             }
         } message: { Text("系统日历里已写入的日程会保留。") }
+        .alert("断开旧服务连接？", isPresented: $confirmDisconnect) {
+            Button("清除本机登录并继续", role: .destructive, action: disconnectOldService)
+                .disabled(loading || restoring)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("继续会清除此设备保存的旧登录，并停止退出重试。旧服务上的设备授权可能仍有效。")
+        }
         .alert("暂时无法完成操作", isPresented: Binding(get: { account != nil && error != nil }, set: { if !$0 { error = nil } })) {
             Button("知道了") { error = nil }
         } message: { Text(error ?? "") }
         .task {
             address = identity.address
-            run { try await identity.restore() }
+            run { try await restoreIdentity() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ASAuthorizationAppleIDProvider.credentialRevokedNotification)) { _ in
+            if account != nil { signOut() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && !restoring && (storedSession || logoutPending) {
-                run { try await identity.restore() }
+            if phase == .active && !restoring && !identity.operationInProgress && (storedSession || logoutPending) {
+                run { try await restoreIdentity() }
             }
         }
     }
@@ -81,11 +92,15 @@ struct AccountView: View {
                 }
                 if logoutPending {
                     InlineNotice(text: "已停止使用本地身份，等待服务端确认退出。")
-                    Button("重试同步") { run { try await identity.restore() } }
+                    Button("重试同步") { run { try await restoreIdentity() } }
                         .buttonStyle(.borderedProminent)
+                    Button("连接其他服务") { confirmDisconnect = true }
+                        .buttonStyle(.bordered)
+                        .disabled(loading || restoring)
+                        .accessibilityIdentifier("login.disconnect")
                 } else if storedSession {
                     InlineNotice(text: "本地身份正在等待确认，请重试同步或退出。")
-                    Button("重试同步") { run { try await identity.restore() } }
+                    Button("重试同步") { run { try await restoreIdentity() } }
                     Button("退出登录", action: signOut)
                 } else if !restoring {
                     AppCard {
@@ -94,26 +109,13 @@ struct AccountView: View {
                             .keyboardType(.URL).textContentType(.URL)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .accessibilityIdentifier("login.address")
-                        Divider()
-                        TextField("邮箱", text: $email)
-                            .keyboardType(.emailAddress).textContentType(.username)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .accessibilityIdentifier("login.email")
-                        Divider()
-                        SecureField("密码", text: $password).textContentType(.password)
-                            .accessibilityIdentifier("login.password")
                     }
-                    Button {
-                        let input = password
-                        password = ""
-                        run { try await identity.login(address: address, email: email, password: input) }
-                    } label: {
-                        Text("开始使用小皮").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                    AppleContinueButton {
+                        run { try await identity.login(address: address, authorize: appleFlow.authorize) }
                     }
-                    .buttonStyle(.borderedProminent).tint(.blue)
-                    .disabled(loading || address.isEmpty || email.isEmpty || password.isEmpty)
-                    .accessibilityIdentifier("login.submit")
-                    Text("填写你部署的服务地址。凭证保存在这台设备的 Keychain 中。")
+                    .frame(height: 52)
+                    .disabled(loading || restoring || address.isEmpty)
+                    Text("首次通过 Apple 继续会自动创建账号。登录凭证保存在此设备的 Keychain 中。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
@@ -126,12 +128,32 @@ struct AccountView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    private func restoreIdentity() async throws {
+        try await identity.restore()
+        guard identity.snapshot != nil else { return }
+        let profile = try await identity.accountProfile()
+        if let appleUser = profile.appleUserId, try await !appleFlow.isAuthorized(userID: appleUser) {
+            probe.deviceRules.deactivate()
+            probe.stopNotifications()
+            try await identity.logout()
+        }
+    }
+
     private func signOut() {
         try? MemoryExportFiles.shared.purgeAll()
         run {
             probe.deviceRules.deactivate()
             probe.stopNotifications()
             try await identity.logout()
+        }
+    }
+
+    private func disconnectOldService() {
+        run {
+            probe.deviceRules.deactivate()
+            probe.stopNotifications()
+            try identity.disconnectPendingLogout()
+            try? MemoryExportFiles.shared.purgeAll()
         }
     }
 
@@ -142,6 +164,9 @@ struct AccountView: View {
         Task {
             do {
                 try await operation()
+                if !identity.address.isEmpty { address = identity.address }
+            } catch let error as ASAuthorizationError where error.code == .canceled {
+                self.error = nil
             } catch {
                 self.error = display(error)
             }
@@ -155,7 +180,6 @@ struct AccountView: View {
             if account != nil { await probe.deviceRules.activate() }
             logoutPending = identity.revocationPending
             storedSession = identity.hasStoredSession
-            if !identity.address.isEmpty { address = identity.address }
             loading = false
             restoring = false
         }

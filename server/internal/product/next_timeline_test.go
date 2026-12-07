@@ -3,6 +3,7 @@ package product
 import (
 	"errors"
 	"fmt"
+	"personal-agent/server/internal/testutil"
 	"strconv"
 	"testing"
 	"time"
@@ -210,9 +211,9 @@ func TestNextTimelinePaginationAndBatchDedup(t *testing.T) {
 		t.Fatal("oversized page did not return 400")
 	}
 	otherEmail := id() + "@example.invalid"
-	_, err = s.auth.CreateUser(ctx, otherEmail, "synthetic-foreign-password")
+	_, err = testutil.CreateAccount(ctx, s.auth.Pool, otherEmail)
 	check(t, err)
-	login, err := s.auth.Login(ctx, otherEmail, "synthetic-foreign-password")
+	login, err := testutil.SignIn(ctx, s.auth.Pool, otherEmail)
 	check(t, err)
 	other, err := s.auth.Authenticate(ctx, login["access_token"].(string))
 	check(t, err)

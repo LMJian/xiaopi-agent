@@ -84,10 +84,10 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 }
 func Ready(ctx context.Context, pool *pgxpool.Pool) error {
 	var n, expected int
-	if err := pool.QueryRow(ctx, "SELECT count(*),count(*) FILTER (WHERE name IN ('001_checkpoints.sql','002_identity_runtime.sql','003_product.sql','004_permissions.sql','005_memory.sql','006_subscriptions.sql','007_delivery.sql','008_proactive_evidence.sql','009_task_continuation.sql','010_task_timeline.sql','011_goals.sql')) FROM schema_migrations").Scan(&n, &expected); err != nil {
+	if err := pool.QueryRow(ctx, "SELECT count(*),count(*) FILTER (WHERE name IN ('001_checkpoints.sql','002_identity_runtime.sql','003_product.sql','004_permissions.sql','005_memory.sql','006_subscriptions.sql','007_delivery.sql','008_proactive_evidence.sql','009_task_continuation.sql','010_task_timeline.sql','011_goals.sql','012_apple_identity.sql')) FROM schema_migrations").Scan(&n, &expected); err != nil {
 		return err
 	}
-	if n != 11 || expected != 11 {
+	if n != 12 || expected != 12 {
 		return fmt.Errorf("schema not migrated")
 	}
 	return nil
