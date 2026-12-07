@@ -185,7 +185,10 @@ func TestNextCapacity(t *testing.T) {
 	base := "http://" + address
 	request := func(method, path, token string, in, out any) {
 		t.Helper()
-		data, _ := json.Marshal(in)
+		var data []byte
+		if in != nil {
+			data, _ = json.Marshal(in)
+		}
 		req, e := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(data))
 		if e != nil {
 			t.Fatal(e)
@@ -226,7 +229,7 @@ func TestNextCapacity(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		email := fmt.Sprintf("capacity-%d@example.invalid", i)
 		var challenge auth.AppleChallenge
-		request("POST", "/v1/auth/apple/challenges", "", map[string]string{"purpose": "login"}, &challenge)
+		request("POST", "/v1/auth/apple/challenges", "", nil, &challenge)
 		authorization := testutil.Apple().Grant(email, challenge.Nonce)
 		authorization.ChallengeToken = challenge.ChallengeToken
 		var login map[string]any

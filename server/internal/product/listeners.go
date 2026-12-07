@@ -437,6 +437,6 @@ func (s *Service) Receipt(ctx context.Context, p Session, in ListenerReceipt) (O
 		if err != nil {
 			return nil, err
 		}
-		return out, s.queueDispatches(ctx, tx, p.UserID, p.DeviceID)
+		return out, s.queueDispatches(ctx, tx, p.UserID, p.DeviceID, dispatchBatchSize)
 	})
 }

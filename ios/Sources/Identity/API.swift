@@ -18,7 +18,7 @@ struct AppleLoginChallenge: Decodable {
 
 public struct AccountProfile: Decodable, Sendable {
     public let userId: UUID
-    public let appleUserId: String?
+    public let appleUserId: String
     public let email: String?
 }
 

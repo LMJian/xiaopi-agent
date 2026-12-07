@@ -142,7 +142,7 @@ func TestAcceptanceCalendarPublishFailureAndRetry(t *testing.T) {
 	_, err = s.Publish(ctx, *retry)
 	check(t, err)
 	check(t, s.runtime.Finish(ctx, *retry, nil, nil))
-	page, err := s.Snapshot(ctx, user, conversation.ID, "")
+	page, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	if len(page["messages"].([]Message)) != 2 ||
 		prior != acceptanceCount(t, ctx, s, `SELECT count(*) FROM model_steps WHERE run_id=$1`, accepted.RunID) ||
@@ -214,7 +214,7 @@ func TestAcceptanceParallelConversationDraftFencing(t *testing.T) {
 	if left == nil || right == nil || left.RunID != a.RunID || right.RunID != b.RunID {
 		t.Fatal("same conversation did not get independent calculation slots")
 	}
-	beforeDraft, err := s.Snapshot(ctx, user, conv.ID, "")
+	beforeDraft, err := s.Snapshot(ctx, user, conv.ID, "", "")
 	check(t, err)
 	old := draftWriter{service: s, lease: *left, conversation: conv.ID}
 	check(t, old.reset(ctx))
@@ -225,7 +225,7 @@ func TestAcceptanceParallelConversationDraftFencing(t *testing.T) {
 	if err = old.append(ctx, "late old fragment"); !errors.Is(err, agent.ErrStale) {
 		t.Fatalf("stale draft generation could still append: %v", err)
 	}
-	snapshot, err := s.Snapshot(ctx, user, conv.ID, "")
+	snapshot, err := s.Snapshot(ctx, user, conv.ID, "", "")
 	check(t, err)
 	drafts := snapshot["draft_snapshots"].([]Object)
 	if snapshot["context_version"] != beforeDraft["context_version"] || len(drafts) != 1 || drafts[0]["text"] != "fresh draft" {
@@ -238,7 +238,7 @@ func TestAcceptanceParallelConversationDraftFencing(t *testing.T) {
 		}
 		work(t, ctx, s, "control", s.Publish)
 	}
-	snapshot, err = s.Snapshot(ctx, user, conv.ID, "")
+	snapshot, err = s.Snapshot(ctx, user, conv.ID, "", "")
 	check(t, err)
 	rows := snapshot["messages"].([]Message)
 	if len(rows) != 4 || *rows[2].ReplyTo != b.UserMessageID || *rows[3].ReplyTo != a.UserMessageID || rows[2].Seq >= rows[3].Seq {
@@ -300,13 +300,13 @@ func TestAcceptanceSnapshotPaginationAndReplay(t *testing.T) {
 		_, err = s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic history"})
 		check(t, err)
 	}
-	first, err := s.Snapshot(ctx, user, conv.ID, "")
+	first, err := s.Snapshot(ctx, user, conv.ID, "", "")
 	check(t, err)
 	cursor, ok := first["next_cursor"].(string)
 	if !ok {
 		t.Fatal("history did not paginate")
 	}
-	second, err := s.Snapshot(ctx, user, conv.ID, cursor)
+	second, err := s.Snapshot(ctx, user, conv.ID, cursor, "")
 	check(t, err)
 	if len(first["messages"].([]Message)) != pageSize || len(second["messages"].([]Message)) != 2 ||
 		first["snapshot_seq"] != second["snapshot_seq"] || first["context_version"] != second["context_version"] {
@@ -338,7 +338,7 @@ func TestAcceptanceSnapshotPaginationAndReplay(t *testing.T) {
 	}
 	_, err = s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "new conversation revision"})
 	check(t, err)
-	_, err = s.Snapshot(ctx, user, conv.ID, cursor)
+	_, err = s.Snapshot(ctx, user, conv.ID, cursor, "")
 	if !errors.Is(err, fault.Conflict) {
 		t.Fatalf("pagination silently crossed conversation revisions: %v", err)
 	}
@@ -420,7 +420,7 @@ func TestAcceptanceMemoryVersionFencesReviewAndSource(t *testing.T) {
 		acceptanceCount(t, ctx, s, `SELECT count(*) FROM prepared_outputs WHERE run_id=$1 AND state='suppressed' AND body IS NULL`, reviewRun) != 1 {
 		t.Fatal("old suggestion published after preference edit")
 	}
-	page, err := s.Snapshot(ctx, user, source.ID, "")
+	page, err := s.Snapshot(ctx, user, source.ID, "", "")
 	check(t, err)
 	if len(page["messages"].([]Message)) != 1 {
 		t.Fatal("editing preference deleted the independent source message")
@@ -658,7 +658,7 @@ func TestAcceptanceMainPreservesAcceptedLongMultilingualInput(t *testing.T) {
 	check(t, err)
 	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
-	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "")
+	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	messages := snapshot["messages"].([]Message)
 	if !observed || len(messages) != 2 || messages[1].Text != "已收到完整消息" {

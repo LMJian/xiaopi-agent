@@ -107,14 +107,16 @@ func (s *Service) ingestOne(ctx context.Context, p Session, in DeviceEvent) (str
 		if e != nil {
 			return "", e
 		}
-		if e = s.queueDispatches(ctx, tx, p.UserID, p.DeviceID); e != nil {
+		if e = s.queueDispatches(ctx, tx, p.UserID, p.DeviceID, dispatchBatchSize); e != nil {
 			return "", e
 		}
 		return "accepted", nil
 	})
 }
 
-func (s *Service) queueDispatches(ctx context.Context, tx pgx.Tx, owner, device string) error {
+const dispatchBatchSize = 128
+
+func (s *Service) queueDispatches(ctx context.Context, tx pgx.Tx, owner, device string, limit int) error {
 	_, err := tx.Exec(ctx, `INSERT INTO jobs(id,user_id,queue,kind,dedupe_key,state,payload,deadline)
         SELECT gen_random_uuid(),d.user_id,'control','dispatch','dispatch:'||d.id::text,'queued',
             jsonb_build_object('dispatch_id',d.id),LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')
@@ -122,7 +124,8 @@ func (s *Service) queueDispatches(ctx context.Context, tx pgx.Tx, owner, device 
         JOIN events e ON e.id=d.event_id AND e.device_id=d.device_id
         WHERE d.user_id=$1 AND d.device_id=$2 AND d.state='pending' AND s.state='active' AND t.intent_state='active'
         AND t.lifecycle_state='open' AND LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')>now()
-        ORDER BY d.created_at LIMIT 128 ON CONFLICT(user_id,dedupe_key) DO NOTHING`, owner, device)
+        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=d.user_id AND j.dedupe_key='dispatch:'||d.id::text)
+        ORDER BY d.created_at,d.id LIMIT $3 ON CONFLICT(user_id,dedupe_key) DO NOTHING`, owner, device, limit)
 	return err
 }
 
@@ -158,8 +161,7 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			return nil, notFound(e)
 		}
 		if !eligible {
-			_, e = tx.Exec(ctx, `UPDATE event_dispatches SET state='skipped' WHERE id=$1 AND state='pending'`, in.ID)
-			return nil, e
+			return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, "skipped")
 		}
 		occurrence := id()
 		tag, e := tx.Exec(ctx, `INSERT INTO task_occurrences(id,user_id,task_id,trigger_key,trigger_version,window_key,state,deadline)
@@ -169,8 +171,7 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			return nil, e
 		}
 		if tag.RowsAffected() == 0 {
-			_, e = tx.Exec(ctx, `UPDATE event_dispatches SET state='skipped' WHERE id=$1`, in.ID)
-			return nil, e
+			return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, "skipped")
 		}
 		run, e := s.runtime.CreateTx(ctx, tx, l.UserID, epoch, agent.Spec{Aggregate: "task:" + task, Profile: eventProfile,
 			OriginDevice: device, Deadline: deadline, MaxSteps: 1, MaxCost: 1})
@@ -194,9 +195,15 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if e = appendRunTaskEvent(ctx, tx, l.UserID, run, taskEvent{Key: "attempt-started:" + run, Kind: "attempt_started"}); e != nil {
 			return nil, e
 		}
-		_, e = tx.Exec(ctx, `UPDATE event_dispatches SET state='dispatched' WHERE id=$1`, in.ID)
-		return nil, e
+		return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, "dispatched")
 	})
+}
+
+func (s *Service) finishDispatch(ctx context.Context, tx pgx.Tx, owner, device, dispatch, state string) error {
+	if _, err := tx.Exec(ctx, `UPDATE event_dispatches SET state=$2 WHERE id=$1 AND state='pending'`, dispatch, state); err != nil {
+		return err
+	}
+	return s.queueDispatches(ctx, tx, owner, device, 1)
 }
 
 func (s *Service) EventRun(ctx context.Context, l jobs.Lease) ([]byte, error) {

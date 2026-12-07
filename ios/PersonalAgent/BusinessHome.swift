@@ -346,30 +346,51 @@ final class ConversationStore: ObservableObject {
         } catch { report(error) }
     }
 
+    private func snapshot(_ uuid: UUID, after: Int64?) async throws -> (ConversationPage, [ChatMessage]) {
+        let path = "v1/conversations/" + uuid.uuidString.lowercased()
+        var suffix = after.map { query("after", String($0)) } ?? ""
+        var boundary: ConversationPage?
+        var messages: [ChatMessage] = []
+        var lastSequence = after ?? 0
+        repeat {
+            try Task.checkCancellation()
+            let data = try await identity.productRequest("GET", path + suffix)
+            let page = try decode(ConversationPage.self, data)
+            guard selected == uuid else { throw CancellationError() }
+            if let saved = boundary, page.snapshotSeq != saved.snapshotSeq || page.contextVersion != saved.contextVersion {
+                throw IdentityError.response
+            }
+            boundary = boundary ?? page
+            for message in page.messages {
+                guard message.seq > lastSequence, message.seq <= page.snapshotSeq else { throw IdentityError.response }
+                lastSequence = message.seq
+            }
+            messages.append(contentsOf: page.messages)
+            suffix = page.nextCursor.map { query("cursor", $0) } ?? ""
+        } while !suffix.isEmpty
+        guard let boundary else { throw IdentityError.response }
+        return (boundary, messages)
+    }
+
     func refresh() async {
         guard let uuid = selected else { return }
+        let currentVersion = state.contextVersion
+        var after = state.cursor > 0 ? state.cursor : nil
         do {
-            var cursor: String?
-            var boundary: ConversationPage?
-            var messages: [ChatMessage] = []
-            repeat {
-                let path = "v1/conversations/" + uuid.uuidString.lowercased() + (cursor.map { query("cursor", $0) } ?? "")
-                let data = try await identity.productRequest("GET", path)
-                let page = try decode(ConversationPage.self, data)
-                guard selected == uuid else { return }
-                if let saved = boundary, page.snapshotSeq != saved.snapshotSeq || page.contextVersion != saved.contextVersion {
-                    throw IdentityError.response
-                }
-                boundary = boundary ?? page
-                messages.append(contentsOf: page.messages)
-                cursor = page.nextCursor
-                guard messages.count <= 4096 else { throw IdentityError.response }
-            } while cursor != nil
-            guard let saved = boundary, selected == uuid, saved.snapshotSeq >= state.cursor,
+            var (saved, messages) = try await snapshot(uuid, after: after)
+            if after != nil, saved.contextVersion != currentVersion {
+                after = nil
+                (saved, messages) = try await snapshot(uuid, after: nil)
+            }
+            guard selected == uuid, saved.snapshotSeq >= state.cursor,
                   saved.contextVersion >= state.contextVersion else { return }
+            if after != nil, saved.contextVersion != state.contextVersion { return }
             let committed = Set(messages.compactMap { $0.clientMessageId })
+            let sameContext = state.contextVersion == saved.contextVersion
+            let newerSupplements = sameContext ? state.messages.filter { $0.seq > saved.snapshotSeq } : []
             var next = state
-            next.messages = messages
+            let retained = after.map { offset in state.messages.prefix { $0.seq <= offset } } ?? []
+            next.messages = Array(retained) + messages + newerSupplements
             next.pending.removeAll { committed.contains($0.id) }
             next.runs = saved.runs.map { newer in
                 let older = state.runs.first(where: { $0.id == newer.id })
@@ -381,7 +402,7 @@ final class ConversationStore: ObservableObject {
             next.contextVersion = saved.contextVersion
             try persist(next, for: uuid)
             state = next
-            presentations.record(next.messages.filter { $0.role == "assistant" }.map { receipt($0, stage: "stored") })
+            presentations.record(messages.filter { $0.role == "assistant" }.map { receipt($0, stage: "stored") })
             error = nil
         } catch {
             report(error)

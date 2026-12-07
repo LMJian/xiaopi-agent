@@ -170,13 +170,13 @@ func TestMVPChatReplayAndDeletion(t *testing.T) {
 	if fragments != 2 {
 		t.Fatalf("draft stream did not record two fragments: %d", fragments)
 	}
-	provisional, err := s.Snapshot(ctx, user, conversation.ID, "")
+	provisional, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	if len(provisional["draft_snapshots"].([]Object)) != 1 {
 		t.Fatal("prepared draft missing")
 	}
 	work(t, ctx, s, "control", s.Publish)
-	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "")
+	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	messages := snapshot["messages"].([]Message)
 	if len(messages) != 2 || messages[1].Text != "确定性回复" || len(snapshot["draft_snapshots"].([]Object)) != 0 {
@@ -257,7 +257,7 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 	}
 	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
-	saved, err := s.Snapshot(ctx, user, conversation.ID, "")
+	saved, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	if len(saved["messages"].([]Message)) != 2 {
 		t.Fatalf("missing result: %#v", saved)
@@ -508,7 +508,7 @@ func TestMVPNotificationRetryKeepsMessage(t *testing.T) {
 	if accepted != 1 || modelSteps != 1 || requests != 2 {
 		t.Fatalf("accepted=%d steps=%d transport_calls=%d", accepted, modelSteps, requests)
 	}
-	snapshot, err := s.Snapshot(ctx, user, conv.ID, "")
+	snapshot, err := s.Snapshot(ctx, user, conv.ID, "", "")
 	check(t, err)
 	if len(snapshot["messages"].([]Message)) != 2 {
 		t.Fatal("notification retry changed the conversation")

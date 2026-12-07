@@ -1,8 +1,14 @@
 CREATE TABLE users (
- id uuid PRIMARY KEY, email text UNIQUE NOT NULL, password_salt bytea NOT NULL,
- password_hash bytea NOT NULL, active boolean NOT NULL DEFAULT true,
- failed_logins integer NOT NULL DEFAULT 0, locked_until timestamptz,
+ id uuid PRIMARY KEY, email text, active boolean NOT NULL DEFAULT true,
  version bigint NOT NULL DEFAULT 1, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE apple_identities (
+ user_id uuid PRIMARY KEY REFERENCES users(id),
+ subject text UNIQUE NOT NULL CHECK(octet_length(subject) BETWEEN 1 AND 255),
+ refresh_token_ciphertext bytea CHECK(octet_length(refresh_token_ciphertext) <= 16384),
+ state text NOT NULL CHECK(state IN ('active','revoked','deleting')),
+ authorized_at_seconds bigint NOT NULL,
+ last_event_at_seconds bigint NOT NULL DEFAULT 0
 );
 CREATE TABLE user_control (user_id uuid PRIMARY KEY REFERENCES users(id), auth_epoch bigint NOT NULL DEFAULT 1);
 CREATE TABLE sessions (

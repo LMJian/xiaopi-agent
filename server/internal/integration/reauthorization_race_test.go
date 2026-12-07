@@ -73,7 +73,7 @@ func TestAppleAuthorizationCompletedBeforeRevocationCannotReactivate(t *testing.
 		t.Fatal("revoked account was reactivated by an earlier authorization")
 	}
 
-	challenge, err := apple.Challenge("login", auth.Principal{})
+	challenge, err := apple.Challenge()
 	require(t, err)
 	sameSecond := fixture.GrantClaims(subject, challenge.Nonce, jwt.MapClaims{"iat": credential.IssuedAt})
 	sameSecond.ChallengeToken = challenge.ChallengeToken
@@ -90,18 +90,14 @@ func TestAppleAuthorizationCompletedBeforeRevocationCannotReactivate(t *testing.
 	require(t, err)
 	var before, after []byte
 	require(t, pool.QueryRow(ctx, "SELECT refresh_token_ciphertext FROM apple_identities WHERE user_id=$1", user.UserID).Scan(&before))
-	challenge, err = apple.Challenge("link", user)
+	challenge, err = apple.Challenge()
 	require(t, err)
-	staleBinding := fixture.GrantClaims(subject, challenge.Nonce, jwt.MapClaims{"iat": credential.IssuedAt})
-	staleBinding.ChallengeToken = challenge.ChallengeToken
-	expect(t, apple.Link(ctx, user, staleBinding), fault.Unauthorized)
+	stale := fixture.GrantClaims(subject, challenge.Nonce, jwt.MapClaims{"iat": credential.IssuedAt})
+	stale.ChallengeToken = challenge.ChallengeToken
+	_, err = apple.Login(ctx, stale)
+	expect(t, err, fault.Unauthorized)
 	require(t, pool.QueryRow(ctx, "SELECT refresh_token_ciphertext FROM apple_identities WHERE user_id=$1", user.UserID).Scan(&after))
 	if !bytes.Equal(before, after) {
-		t.Fatal("stale binding replaced the current refresh token")
+		t.Fatal("stale login replaced the current refresh token")
 	}
-	challenge, err = apple.Challenge("link", user)
-	require(t, err)
-	currentBinding := fixture.Grant(subject, challenge.Nonce)
-	currentBinding.ChallengeToken = challenge.ChallengeToken
-	require(t, apple.Link(ctx, user, currentBinding))
 }

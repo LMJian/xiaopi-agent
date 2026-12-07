@@ -132,7 +132,7 @@ struct AccountView: View {
         try await identity.restore()
         guard identity.snapshot != nil else { return }
         let profile = try await identity.accountProfile()
-        if let appleUser = profile.appleUserId, try await !appleFlow.isAuthorized(userID: appleUser) {
+        if try await !appleFlow.isAuthorized(userID: profile.appleUserId) {
             probe.deviceRules.deactivate()
             probe.stopNotifications()
             try await identity.logout()

@@ -50,7 +50,7 @@ func (s *Service) maintain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	failures := []error{goalError}
+	failures := []error{goalError, s.maintainDispatches(ctx)}
 	for _, t := range topics {
 		failures = append(failures, s.scheduleTopic(ctx, t.owner, t.task))
 	}
@@ -115,6 +115,50 @@ func (s *Service) maintain(ctx context.Context) error {
 		failures = append(failures, err)
 	}
 	if _, err = s.pool.Exec(ctx, `DELETE FROM proactive_evidence_publications WHERE ctid IN (SELECT ctid FROM proactive_evidence_publications WHERE expires_at<=now() ORDER BY expires_at LIMIT 100)`); err != nil {
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+func (s *Service) maintainDispatches(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `UPDATE event_dispatches SET state='skipped' WHERE id IN (
+	  SELECT d.id FROM event_dispatches d JOIN subscriptions sub ON sub.id=d.subscription_id
+	  JOIN tasks t ON t.id=sub.task_id JOIN events e ON e.id=d.event_id AND e.device_id=d.device_id
+	  WHERE d.state='pending' AND LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')<=now()
+	  ORDER BY d.created_at,d.id LIMIT $1 FOR UPDATE OF d SKIP LOCKED)`, dispatchBatchSize)
+	if err != nil {
+		return err
+	}
+	rows, err := s.pool.Query(ctx, `SELECT d.user_id::text,d.device_id::text,min(d.created_at)
+	  FROM event_dispatches d JOIN subscriptions sub ON sub.id=d.subscription_id
+	  JOIN tasks t ON t.id=sub.task_id JOIN users u ON u.id=d.user_id
+	  JOIN events e ON e.id=d.event_id AND e.device_id=d.device_id
+	  WHERE d.state='pending' AND sub.state='active' AND u.active AND t.intent_state='active'
+	    AND t.lifecycle_state='open' AND LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')>now()
+	    AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=d.user_id AND j.dedupe_key='dispatch:'||d.id::text)
+	  GROUP BY d.user_id,d.device_id ORDER BY min(d.created_at),d.user_id,d.device_id LIMIT 12`)
+	if err != nil {
+		return err
+	}
+	type target struct{ owner, device string }
+	targets, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (target, error) {
+		var t target
+		var oldest time.Time
+		err := r.Scan(&t.owner, &t.device, &oldest)
+		return t, err
+	})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, t := range targets {
+		_, err := withTx(ctx, s.pool, func(tx pgx.Tx) (bool, error) {
+			if _, err := auth.Lock(ctx, tx, t.owner, true); err != nil {
+				return false, err
+			}
+			err := s.queueDispatches(ctx, tx, t.owner, t.device, dispatchBatchSize)
+			return err == nil, err
+		})
 		failures = append(failures, err)
 	}
 	return errors.Join(failures...)

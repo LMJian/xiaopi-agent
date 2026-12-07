@@ -114,22 +114,13 @@ private enum TestAppleAuthorization {
 struct AppleAccountStatus: View {
     let identity: IdentityStore
     @State private var profile: AccountProfile?
-    @State private var flow = AppleAuthorizationFlow()
-    @State private var busy = false
     @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let profile {
-                if profile.appleUserId != nil {
-                    Label("已连接 Apple 账号", systemImage: "checkmark.shield")
-                    if let email = profile.email { Text(email).font(.footnote).foregroundStyle(.secondary) }
-                } else {
-                    Text("连接 Apple 账号后，可通过系统授权登录这个小皮账号。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    AppleContinueButton { link() }
-                        .frame(height: 48).disabled(busy)
-                }
+                Label("已连接 Apple 账号", systemImage: "checkmark.shield")
+                if let email = profile.email { Text(email).font(.footnote).foregroundStyle(.secondary) }
             } else if error == nil {
                 ProgressView("正在读取账号")
             } else {
@@ -146,21 +137,4 @@ struct AppleAccountStatus: View {
         catch { self.error = "账号信息读取失败，请稍后重试。" }
     }
 
-    private func link() {
-        guard !busy else { return }
-        busy = true
-        error = nil
-        Task { @MainActor in
-            defer { busy = false }
-            do {
-                try await identity.linkApple(authorize: flow.authorize)
-                await load()
-            } catch let error as ASAuthorizationError where error.code == .canceled {
-                self.error = nil
-            } catch {
-                self.error = (error as? IdentityError)?.status == 409
-                    ? "该 Apple 账号已有关联，请使用对应的小皮账号。" : "连接失败，请稍后重试。"
-            }
-        }
-    }
 }

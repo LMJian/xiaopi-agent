@@ -97,7 +97,7 @@ func TestAcceptanceBackupRestoresPendingCalendarWithoutReplay(t *testing.T) {
 	check(t, err)
 	work(t, ctx, current, "agent-shared", current.Main)
 	work(t, ctx, current, "control", current.Publish)
-	page, err := current.Snapshot(ctx, user, conversation.ID, "")
+	page, err := current.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	if len(page["messages"].([]Message)) != 2 ||
 		acceptanceCount(t, ctx, current, `SELECT count(*) FROM tool_operations WHERE run_id=$1`, pending.RunID) != 1 {

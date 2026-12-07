@@ -84,7 +84,7 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 		return s.Post(jobs.WithRequestID(ctx, c.GetString("request_id")), p, c.Param("id"), in)
 	}))
 	h.GET("/v1/conversations/:id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
-		return s.Snapshot(ctx, p, c.Param("id"), c.Query("cursor"))
+		return s.Snapshot(ctx, p, c.Param("id"), c.Query("cursor"), c.Query("after"))
 	}))
 	h.GET("/v1/conversations/:id/messages/:message_id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Message, error) {
 		return s.Message(ctx, p, c.Param("id"), c.Param("message_id"))

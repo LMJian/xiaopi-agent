@@ -662,7 +662,10 @@ func TestIdentityHTTP(t *testing.T) {
 	base := "http://" + addr
 	request := func(method, path, token string, body any) (int, map[string]any) {
 		t.Helper()
-		b, _ := json.Marshal(body)
+		var b []byte
+		if body != nil {
+			b, _ = json.Marshal(body)
+		}
 		req, e := http.NewRequest(method, base+path, strings.NewReader(string(b)))
 		require(t, e)
 		req.Header.Set("Content-Type", "application/json")
@@ -699,7 +702,7 @@ func TestIdentityHTTP(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	code, challenge := request("POST", "/v1/auth/apple/challenges", "", map[string]any{"purpose": "login"})
+	code, challenge := request("POST", "/v1/auth/apple/challenges", "", nil)
 	if code != 201 {
 		t.Fatal(code, challenge)
 	}

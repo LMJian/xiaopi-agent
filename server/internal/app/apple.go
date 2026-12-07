@@ -99,18 +99,11 @@ func appleRoutes(h *server.Hertz, identity *auth.Service, apple *auth.AppleServi
 			respond(c, 429, nil, fault.Limited)
 			return
 		}
-		var in struct {
-			Purpose string `json:"purpose"`
+		if len(c.Request.Body()) != 0 {
+			respond(c, 201, nil, fault.New(400, "invalid_apple_request"))
+			return
 		}
-		err := bindApple(c, &in)
-		var principal auth.Principal
-		if err == nil && in.Purpose == "link" {
-			principal, err = user(ctx, c)
-		}
-		var challenge auth.AppleChallenge
-		if err == nil {
-			challenge, err = apple.Challenge(in.Purpose, principal)
-		}
+		challenge, err := apple.Challenge()
 		respond(c, 201, challenge, err)
 	})
 	h.POST("/v1/auth/apple/sessions", func(ctx context.Context, c *app.RequestContext) {
@@ -123,19 +116,6 @@ func appleRoutes(h *server.Hertz, identity *auth.Service, apple *auth.AppleServi
 			session, err = apple.Login(ctx, in)
 		}
 		respond(c, 201, session, err)
-	})
-	h.POST("/v1/account/apple", func(ctx context.Context, c *app.RequestContext) {
-		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-		principal, err := user(ctx, c)
-		var in auth.AppleLogin
-		if err == nil {
-			err = bindApple(c, &in)
-		}
-		if err == nil {
-			err = apple.Link(ctx, principal, in)
-		}
-		respond(c, 204, nil, err)
 	})
 	h.GET("/v1/account", func(ctx context.Context, c *app.RequestContext) {
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)

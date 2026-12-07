@@ -302,7 +302,7 @@ func TestAcceptanceCalendarReadyCheckpointRecovery(t *testing.T) {
 	check(t, err)
 	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
-	page, err := s.Snapshot(ctx, user, conversation.ID, "")
+	page, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	if len(page["messages"].([]Message)) != 2 {
 		t.Fatal("recovered calendar wait did not publish one response")

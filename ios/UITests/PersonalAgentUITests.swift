@@ -32,15 +32,11 @@ final class PersonalAgentUITests: XCTestCase {
         }
     }
 
-    func testAppleAccountLinkKeepsCurrentAccount() throws {
-        try control("/apple-unlinked-account")
+    func testAppleAccountProfileShowsSignedInIdentity() throws {
         tab("我的")
         tap("账号与连接")
-        XCTAssertTrue(app.staticTexts["连接 Apple 账号后，可通过系统授权登录这个小皮账号。"].waitForExistence(timeout: 10))
-        tap("login.apple")
         XCTAssertTrue(app.staticTexts["已连接 Apple 账号"].waitForExistence(timeout: 10))
-        try waitForCount("linked_apple_identities", minimum: 1)
-        capture("当前账号主动连接Apple后保留身份")
+        try waitForCount("active_apple_identities", minimum: 1, maximum: 1)
     }
 
     func testAppleAuthorizationCancellationAndRetry() throws {
@@ -325,6 +321,19 @@ final class PersonalAgentUITests: XCTestCase {
         tap("重试同步")
         XCTAssertTrue(app.buttons["login.apple"].waitForExistence(timeout: 12))
         capture("离线退出与重连撤销")
+    }
+
+    func testLongConversationCanLoadAndContinue() throws {
+        try control("/long-conversation")
+        tab("对话")
+        tap("历史会话")
+        tap("长会话回归")
+        XCTAssertTrue(app.staticTexts["长历史最后一条"].waitForExistence(timeout: 45))
+        let input = "Synthetic message after a long history"
+        send(input)
+        dismissKeyboard()
+        XCTAssertTrue(app.staticTexts[input].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 20))
     }
 
     func testNewConversationFromTaskDetailCanSend() throws {

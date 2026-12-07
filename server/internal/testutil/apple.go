@@ -164,7 +164,7 @@ func SignIn(ctx context.Context, pool *pgxpool.Pool, subject string) (map[string
 	if err != nil {
 		return nil, err
 	}
-	challenge, err := service.Challenge("login", auth.Principal{})
+	challenge, err := service.Challenge()
 	if err != nil {
 		return nil, err
 	}

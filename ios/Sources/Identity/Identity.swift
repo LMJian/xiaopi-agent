@@ -141,7 +141,7 @@ public final class IdentityStore {
         let endpoint = try Endpoint(address)
         let api = API(endpoint: endpoint)
         let challenge: AppleLoginChallenge = try await api.request(
-            "POST", "v1/auth/apple/challenges", body: ["purpose": "login"])
+            "POST", "v1/auth/apple/challenges")
         let authorization = try await authorize(challenge.nonce)
         let session: Session = try await api.request("POST", "v1/auth/apple/sessions", body: [
             "challenge_token": challenge.challengeToken, "identity_token": authorization.identityToken,
@@ -159,19 +159,6 @@ public final class IdentityStore {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(AccountProfile.self, from: body)
-    }
-
-    public func linkApple(authorize: @MainActor (String) async throws -> AppleAuthorization) async throws {
-        try lock()
-        defer { busy = false }
-        guard let identity = try vault.read(), identity.pendingLogout == nil else { throw IdentityError.busy }
-        let api = API(endpoint: identity.endpoint)
-        let challenge: AppleLoginChallenge = try await api.request("POST", "v1/auth/apple/challenges",
-            token: identity.session.accessToken, body: ["purpose": "link"])
-        let authorization = try await authorize(challenge.nonce)
-        _ = try await api.send("POST", "v1/account/apple", token: identity.session.accessToken, body: [
-            "challenge_token": challenge.challengeToken, "identity_token": authorization.identityToken,
-            "authorization_code": authorization.authorizationCode])
     }
 
     public func restore() async throws {

@@ -71,7 +71,7 @@ func Serve(ctx context.Context, addr string, pool *pgxpool.Pool, key []byte, app
 			c.JSON(503, map[string]any{"code": "dependency_unavailable", "message": "database or schema not ready", "request_id": c.GetString("request_id"), "retryable": true})
 			return
 		}
-		c.JSON(200, map[string]any{"status": "ready", "schema_version": 12})
+		c.JSON(200, map[string]any{"status": "ready", "schema_version": store.SchemaVersion})
 	})
 	done := make(chan error, 1)
 	go func() { done <- h.Run() }()

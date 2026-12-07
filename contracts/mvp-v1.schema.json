@@ -3018,21 +3018,6 @@
       },
       "additionalProperties": false
     },
-    "AppleChallengeRequest": {
-      "type": "object",
-      "properties": {
-        "purpose": {
-          "enum": [
-            "login",
-            "link"
-          ]
-        }
-      },
-      "required": [
-        "purpose"
-      ],
-      "additionalProperties": false
-    },
     "AppleChallenge": {
       "type": "object",
       "properties": {
@@ -3092,11 +3077,9 @@
           "format": "uuid"
         },
         "apple_user_id": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 255
+          "type": "string",
+          "maxLength": 255,
+          "minLength": 1
         },
         "email": {
           "type": [

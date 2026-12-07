@@ -44,7 +44,7 @@ private struct RuleEvent: Codable, Identifiable {
 }
 private struct EventBatchItem: Decodable { let id: UUID; let status: String; let retryable: Bool; let code: String? }
 private struct RuleReceipt: Codable {
-    struct Item: Codable { let watchInstanceId: UUID; let state: String; let reason: String? }
+    struct Item: Codable, Equatable { let watchInstanceId: UUID; let state: String; let reason: String? }
     let receiptSeq: Int64
     let installedRevision: Int64
     let watchResults: [Item]
@@ -133,6 +133,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             try await sendReceipt()
             await evaluate()
             status = "已同步 \(watches.count) 条监听规则"
+            await flushOutbox()
         } catch {
             status = "未能同步规则，已保存的事件会稍后重试。"
         }
@@ -302,18 +303,8 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
     }
 
-    private func sendReceipt() async throws {
-        guard local.revision > 0, let currentDevice = device else { return }
-        if receiptInFlight { receiptDirty = true; return }
-        receiptInFlight = true
-        defer {
-            receiptInFlight = false
-            if receiptDirty {
-                receiptDirty = false
-                Task { try? await sendReceipt() }
-            }
-        }
-        let results = watches.map { watch in
+    private func watchResults() -> [RuleReceipt.Item] {
+        watches.map { watch in
             let supportsHealth = !watch.rule.conditions.contains { $0.kind == "health.daily_steps" } || observer != nil
             let supportsLocation = !watch.rule.conditions.contains { $0.kind == "location.entered" } ||
                 (location.authorizationStatus == .authorizedAlways && startedRegions.contains(prefix + watch.id.uuidString))
@@ -322,23 +313,46 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             return RuleReceipt.Item(watchInstanceId: watch.id, state: running ? "running" : (failed ? "failed" : "blocked"),
                                     reason: running ? nil : "check_local_permission_or_configuration")
         }
-        var next = local
-        let request: RuleReceipt
-        if let pending = local.pendingReceipt {
-            request = pending
-        } else {
-            next.receiptSeq += 1
-            request = RuleReceipt(receiptSeq: next.receiptSeq, installedRevision: next.revision, watchResults: results)
-            next.pendingReceipt = request
-            try save(next)
+    }
+
+    private func sendReceipt() async throws {
+        guard local.revision > 0, let currentDevice = device else { return }
+        if receiptInFlight { receiptDirty = true; return }
+        receiptInFlight = true
+        var synchronized = false
+        defer {
+            receiptInFlight = false
+            if receiptDirty {
+                receiptDirty = false
+                Task { try? await sendReceipt() }
+            } else if synchronized && !configuring {
+                Task { await flushOutbox() }
+            }
         }
+        let revision = local.revision
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        _ = try await identity.productRequest("POST", devicePath("/listeners/receipts"), payload: encoder.encode(request), device: true)
-        guard device == currentDevice, local.pendingReceipt?.receiptSeq == request.receiptSeq else { return }
-        next = local
-        next.pendingReceipt = nil
-        try save(next)
+        repeat {
+            receiptDirty = false
+            var next = local
+            let request: RuleReceipt
+            if let pending = next.pendingReceipt {
+                request = pending
+            } else {
+                next.receiptSeq += 1
+                request = RuleReceipt(receiptSeq: next.receiptSeq, installedRevision: revision, watchResults: watchResults())
+                next.pendingReceipt = request
+                try save(next)
+            }
+            _ = try await identity.productRequest("POST", devicePath("/listeners/receipts"), payload: encoder.encode(request), device: true)
+            guard device == currentDevice, local.revision == revision, local.pendingReceipt?.receiptSeq == request.receiptSeq else { return }
+            next = local
+            next.pendingReceipt = nil
+            try save(next)
+            // Replaying a persisted receipt does not acknowledge the current local state.
+            receiptDirty = request.watchResults != watchResults()
+        } while receiptDirty
+        synchronized = true
     }
 
     private func localCalendar(_ watch: WatchDefinition) -> Calendar? {
@@ -367,8 +381,9 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         checking = true
         defer { checking = false }
         let now = Date()
+        let observedAt = Int64(now.timeIntervalSince1970 * 1000)
         let revision = local.revision
-        let active = watches.filter { $0.expiresAtMs > nowMs }
+        let active = watches.filter { $0.expiresAtMs > observedAt }
         var ready: [(WatchDefinition, String)] = []
         var cachedCounts: [Date: Double] = [:]
         for watch in active {
@@ -400,33 +415,49 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 if next.emitted[key] == today { continue }
                 next.emitted[key] = today
                 next.outbox.append(RuleEvent(eventId: UUID(), watchInstanceId: watch.id, configRevision: revision,
-                                            occurredAtMs: nowMs, windowKey: today, data: ["matched": true]))
+                                            occurredAtMs: observedAt, windowKey: today, data: ["matched": true]))
             }
             try save(next)
-            await flushOutbox()
+            if !configuring { await flushOutbox() }
         } catch { status = "设备事件暂未保存，请重新同步。" }
     }
 
     private func flushOutbox() async {
-        guard !uploadInFlight, let activeDevice = device, !local.outbox.isEmpty else { return }
+        guard !uploadInFlight, !receiptInFlight, let activeDevice = device, !local.outbox.isEmpty else { return }
         uploadInFlight = true
         defer { uploadInFlight = false }
+        let revision = local.revision
+        // Drain only entries present at the start. The next synchronization retries unconfirmed entries.
+        var remaining = Set(local.outbox.map(\.id))
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
         do {
-            let sending = Array(local.outbox.prefix(32))
-            let encoder = JSONEncoder()
-            encoder.keyEncodingStrategy = .convertToSnakeCase
-            let data = try await identity.productRequest("POST", devicePath("/events"), payload: encoder.encode(sending), device: true)
-            let reply = try JSONDecoder().decode([EventBatchItem].self, from: data)
-            guard device == activeDevice else { return }
-            let requested = Set(sending.map { $0.id })
-            let acknowledged = Set(reply.filter {
-                requested.contains($0.id) && ($0.status == "accepted" || $0.status == "duplicate" || ($0.status == "rejected" && !$0.retryable))
-            }.map { $0.id })
-            var next = local
-            next.outbox.removeAll { acknowledged.contains($0.id) }
-            try save(next)
-            if reply.contains(where: { $0.status == "rejected" && !$0.retryable }) {
-                status = "部分事件已过期或不再符合当前配置。"
+            for _ in 0..<4 { // The persisted outbox holds at most 128 entries.
+                guard !remaining.isEmpty, device == activeDevice, local.revision == revision, !receiptInFlight else { return }
+                if local.pendingReceipt != nil { try await sendReceipt() }
+                guard device == activeDevice, local.revision == revision,
+                      !receiptInFlight, local.pendingReceipt == nil else { return }
+
+                let unavailable = Set(watchResults().filter { $0.state != "running" }.map(\.watchInstanceId))
+                let sending = Array(local.outbox.lazy.filter {
+                    remaining.contains($0.id) && !unavailable.contains($0.watchInstanceId)
+                }.prefix(32))
+                guard !sending.isEmpty else { return }
+                let requested = Set(sending.map(\.id))
+                remaining.subtract(requested)
+                let data = try await identity.productRequest("POST", devicePath("/events"), payload: encoder.encode(sending), device: true)
+                let reply = try JSONDecoder().decode([EventBatchItem].self, from: data)
+                guard device == activeDevice else { return }
+
+                let acknowledged = Set(reply.filter {
+                    requested.contains($0.id) && ($0.status == "accepted" || $0.status == "duplicate" || ($0.status == "rejected" && !$0.retryable))
+                }.map(\.id))
+                var next = local
+                next.outbox.removeAll { acknowledged.contains($0.id) }
+                try save(next)
+                if reply.contains(where: { requested.contains($0.id) && $0.status == "rejected" && !$0.retryable }) {
+                    status = "部分事件已过期或不再符合当前配置。"
+                }
             }
         } catch {
             status = "事件已保存，等待网络恢复后再上传。"

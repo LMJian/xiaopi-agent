@@ -16,7 +16,7 @@ import (
 
 func appleInput(t *testing.T, service *auth.AppleService, fixture *testutil.AppleFixture, subject string) auth.AppleLogin {
 	t.Helper()
-	challenge, err := service.Challenge("login", auth.Principal{})
+	challenge, err := service.Challenge()
 	require(t, err)
 	input := fixture.Grant(subject, challenge.Nonce)
 	input.ChallengeToken = challenge.ChallengeToken
@@ -34,7 +34,7 @@ func TestAppleAuthenticationBoundariesAndConcurrentRegistration(t *testing.T) {
 		{"exp": time.Now().Unix() - 1}, {"nonce": "unrelated"}, {"sub": ""}, {"iat": time.Now().Unix() + 60},
 	}
 	for _, patch := range changes {
-		challenge, e := apple.Challenge("login", auth.Principal{})
+		challenge, e := apple.Challenge()
 		require(t, e)
 		input := fixture.GrantClaims(subject, challenge.Nonce, patch)
 		input.ChallengeToken = challenge.ChallengeToken
@@ -140,45 +140,25 @@ func TestAppleUpstreamFailurePreservesIdentity(t *testing.T) {
 	}
 }
 
-func TestAppleLinkRequiresCurrentAccountAndDoesNotMerge(t *testing.T) {
-	a, r, owner := setup(t)
+func TestAppleDistinctSubjectsDoNotMerge(t *testing.T) {
+	a, _, _ := setup(t)
 	fixture := testutil.NewApple()
 	apple, err := auth.NewAppleService(a, key, fixture.Provider())
 	require(t, err)
-	raw := "usr_" + uuid.NewString()
-	target := uuid.NewString()
-	sql(t, "INSERT INTO users(id) VALUES($1)", target)
-	sql(t, "INSERT INTO user_control(user_id) VALUES($1)", target)
-	sql(t, "INSERT INTO sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '1 hour')", auth.Digest(raw), target)
-	account, err := a.Authenticate(ctx, raw)
+	subject1, subject2 := uuid.NewString(), uuid.NewString()
+	first, err := apple.Login(ctx, appleInput(t, apple, fixture, subject1))
 	require(t, err)
-	run := create(t, r, account, spec("apple-link"))
-	var ownedSubject string
-	require(t, pool.QueryRow(ctx, "SELECT subject FROM apple_identities WHERE user_id=$1", owner.UserID).Scan(&ownedSubject))
-	challenge, err := apple.Challenge("link", account)
+	second, err := apple.Login(ctx, appleInput(t, apple, fixture, subject2))
 	require(t, err)
-	grant := fixture.Grant(ownedSubject, challenge.Nonce)
-	grant.ChallengeToken = challenge.ChallengeToken
-	expect(t, apple.Link(ctx, account, grant), fault.Conflict)
-	subject := "synthetic-linked-" + uuid.NewString()
-	challenge, err = apple.Challenge("link", account)
-	require(t, err)
-	grant = fixture.Grant(subject, challenge.Nonce)
-	grant.ChallengeToken = challenge.ChallengeToken
-	expect(t, apple.Link(ctx, owner, grant), fault.Unauthorized)
-	require(t, apple.Link(ctx, account, grant))
-	profile, err := apple.Account(ctx, account)
-	require(t, err)
-	if profile["apple_user_id"].(*string) == nil || *profile["apple_user_id"].(*string) != subject {
-		t.Fatal("missing Apple account binding")
+	if first["user_id"] == second["user_id"] {
+		t.Fatal("distinct Apple subjects were merged")
 	}
-	if count(t, "SELECT count(*) FROM runs WHERE id=$1 AND user_id=$2", run, target) != 1 {
-		t.Fatal("binding moved business data")
-	}
-	login, err := apple.Login(ctx, appleInput(t, apple, fixture, subject))
+	secondSession, err := a.Authenticate(ctx, second["access_token"].(string))
 	require(t, err)
-	if login["user_id"] != target {
-		t.Fatal("binding did not retain the user")
+	profile, err := apple.Account(ctx, secondSession)
+	require(t, err)
+	if profile["apple_user_id"] != subject2 || profile["user_id"] != second["user_id"] {
+		t.Fatal("account profile returned the wrong identity")
 	}
 }
 

@@ -723,6 +723,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Return messages with seq greater than this value, at a fixed snapshot boundary. Use cursor alone for subsequent pages.",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ]
       }
@@ -6233,16 +6252,6 @@
               }
             }
           },
-          "401": {
-            "description": "Stable identity error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
           "409": {
             "description": "Stable identity error",
             "content": {
@@ -6285,17 +6294,7 @@
           }
         },
         "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "./mvp-v1.schema.json#/$defs/AppleChallengeRequest"
-              }
-            }
-          }
-        },
-        "description": "purpose=link requires a user session and binds the challenge to that account."
+        "description": "Create a short-lived Apple sign-in challenge. The request body must be empty."
       }
     },
     "/v1/auth/apple/sessions": {
@@ -6375,92 +6374,6 @@
           }
         },
         "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "./mvp-v1.schema.json#/$defs/AppleLogin"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/account/apple": {
-      "post": {
-        "operationId": "linkAppleAccount",
-        "x-implementation": "implemented",
-        "responses": {
-          "204": {
-            "description": "Current Apple identity outcome"
-          },
-          "400": {
-            "description": "Stable identity error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Invalid Apple authorization, including iat not strictly later than the last processed revocation event",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Stable identity error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "Stable identity error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "Stable identity error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Stable identity error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          }
-        ],
         "requestBody": {
           "required": true,
           "content": {

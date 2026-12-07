@@ -146,9 +146,7 @@ final class IdentityTests: XCTestCase {
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(original), as: UTF8.self).contains("identity_token"))
         let profile = try await first.accountProfile()
         XCTAssertEqual(profile.userId, original.session.userId)
-        XCTAssertNotNil(profile.appleUserId)
-        try await first.linkApple(authorize: authorize)
-        XCTAssertEqual(first.snapshot?.userID, original.session.userId)
+        XCTAssertFalse(profile.appleUserId.isEmpty)
 
         let reopened = IdentityStore(vault: vault, defaults: defaults)
         try await reopened.restore()

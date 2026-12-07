@@ -51,9 +51,6 @@
     "mode": "publish",
     "idempotency_key": "00000000-0000-4000-8000-000000000001"
   },
-  "AppleChallengeRequest": {
-    "purpose": "login"
-  },
   "AppleChallenge": {
     "challenge_token": "synthetic-encrypted-challenge",
     "nonce": "synthetic-random-nonce",

@@ -18,6 +18,11 @@ import (
 )
 
 const pageSize = 32
+const conversationWireLimit = 1 << 20
+
+// Reserve space for at least one message, including its duplicated text and JSON escaping.
+const snapshotMessageReserve = 128 << 10
+const snapshotCursorReserve = 96
 const mainProfile = "main"
 
 type Conversation struct {
@@ -276,7 +281,7 @@ func (s *Service) Message(ctx context.Context, p Session, conversation, mid stri
 	return s.readMessage(s.pool.QueryRow(ctx, `SELECT `+messageColumns+` FROM messages WHERE user_id=$1 AND conversation_id=$2 AND id=$3 AND body IS NOT NULL`, p.UserID, conversation, mid), p.UserID)
 }
 
-func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor string) (Object, error) {
+func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor, after string) (Object, error) {
 	if !isID(conversation) {
 		return nil, fault.NotFound
 	}
@@ -291,6 +296,15 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor 
 		return nil, notFound(err)
 	}
 	offset := int64(0)
+	if after != "" {
+		if cursor != "" {
+			return nil, fault.Invalid
+		}
+		offset, err = strconv.ParseInt(after, 10, 64)
+		if err != nil || offset < 0 || offset > seq {
+			return nil, fault.Invalid
+		}
+	}
 	if cursor != "" {
 		parts := strings.Split(cursor, ":")
 		if len(parts) != 3 {
@@ -350,13 +364,50 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor 
 	if err != nil {
 		return nil, err
 	}
-	out := Object{"conversation_id": conversation, "snapshot_seq": seq, "context_version": version, "runs": runs, "draft_snapshots": drafts}
-	if len(messages) > pageSize {
-		messages = messages[:pageSize]
-		out["next_cursor"] = fmt.Sprintf("%d:%d:%d", seq, version, messages[len(messages)-1].Seq)
+	out := Object{"conversation_id": conversation, "snapshot_seq": seq, "context_version": version,
+		"runs": runs, "draft_snapshots": drafts[:0], "messages": messages[:0]}
+	envelope, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
 	}
-	out["messages"] = messages
+	remaining := conversationWireLimit - len(envelope) - snapshotCursorReserve
+	draftCount, draftBytes, err := jsonPrefix(drafts, remaining-snapshotMessageReserve, len(drafts))
+	if err != nil {
+		return nil, err
+	}
+	out["draft_snapshots"] = drafts[:draftCount]
+	count, _, err := jsonPrefix(messages, remaining-draftBytes, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	if count < len(messages) {
+		if count == 0 {
+			return nil, fault.New(503, "snapshot_message_too_large")
+		}
+		out["next_cursor"] = fmt.Sprintf("%d:%d:%d", seq, version, messages[count-1].Seq)
+	}
+	out["messages"] = messages[:count]
 	return out, tx.Commit(ctx)
+}
+
+// jsonPrefix budgets a slice within preallocated JSON array brackets.
+func jsonPrefix[T any](items []T, remaining, limit int) (count, used int, err error) {
+	for _, item := range items[:min(limit, len(items))] {
+		wire, err := json.Marshal(item)
+		if err != nil {
+			return 0, 0, err
+		}
+		size := len(wire)
+		if count > 0 {
+			size++ // comma
+		}
+		if size > remaining-used {
+			break
+		}
+		count++
+		used += size
+	}
+	return count, used, nil
 }
 
 func (s *Service) Events(ctx context.Context, p Session, conversation string, after int64) ([]Event, error) {
@@ -450,9 +501,13 @@ func SSE(events []Event) []byte {
 	var body bytes.Buffer
 	for _, event := range events {
 		data, _ := json.Marshal(event)
-		fmt.Fprintf(&body, "id: %d\nevent: %s\ndata: %s\n\n", event.Seq, event.Kind, data)
+		frame := fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", event.Seq, event.Kind, data)
+		if body.Len()+len(frame) > conversationWireLimit {
+			break
+		}
+		body.WriteString(frame)
 	}
-	if len(events) == 0 {
+	if body.Len() == 0 {
 		body.WriteString(": idle\n\n")
 	}
 	return body.Bytes()

@@ -40,6 +40,23 @@ def run(argv, name, *, timeout=300):
         raise RuntimeError(name + ' failed; see ' + str(path))
     return path
 
+def simulator_profile():
+    listing = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', '-j', 'runtimes'], env=env, text=True))
+    runtimes = sorted(
+        (item for item in listing['runtimes'] if item['isAvailable'] and item['name'].startswith('iOS ')),
+        key=lambda item: tuple(map(int, item['version'].split('.'))), reverse=True,
+    )
+    for device_name in ('iPhone 18 Pro', 'iPhone 17 Pro'):
+        for runtime in runtimes:
+            for device in runtime.get('supportedDeviceTypes', []):
+                if device['name'] == device_name:
+                    return device['identifier'], runtime['identifier'], device_name, runtime['name']
+    for runtime in runtimes:
+        for device in runtime.get('supportedDeviceTypes', []):
+            if device['name'].startswith('iPhone '):
+                return device['identifier'], runtime['identifier'], device['name'], runtime['name']
+    raise RuntimeError('No available iOS runtime supports an iPhone simulator')
+
 def port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -112,10 +129,12 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         print(json.dumps({'fixture':str(path), 'service':'ready', 'model':'deterministic HTTP fixture'}), flush=True)
                         service.wait()
                     else:
+                        simulator_profile_name = None
                         if not args.simulator:
+                            device_type, runtime, device_name, runtime_name = simulator_profile()
+                            simulator_profile_name = f'{device_name} / {runtime_name}'
                             owned_simulator = subprocess.check_output(['xcrun','simctl','create',
-                                'Xiaopi UI ' + secrets.token_hex(4),'com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro',
-                                'com.apple.CoreSimulator.SimRuntime.iOS-27-2'], text=True).strip()
+                                'Xiaopi UI ' + secrets.token_hex(4), device_type, runtime], text=True).strip()
                             args.simulator = owned_simulator
                             run(['xcrun','simctl','boot',owned_simulator], 'simulator-boot')
                             run(['xcrun','simctl','bootstatus',owned_simulator,'-b'], 'simulator-ready')
@@ -148,7 +167,8 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         export_files = list((container/'tmp'/'XiaopiMemoryExports').rglob('*.md'))
                         assert not export_files, 'temporary export file survived share/account cleanup'
                         summary = {'apple_provider':'signed_synthetic_upstream', 'simulator_end_to_end':'passed','result_bundle':str(result),
-                                   'model':'deterministic HTTP fixture','export_temp_files':len(export_files),'selected_test':args.only_test,'final_fixture_counts':outcome}
+                                   'model':'deterministic HTTP fixture','simulator_profile':simulator_profile_name,
+                                   'export_temp_files':len(export_files),'selected_test':args.only_test,'final_fixture_counts':outcome}
                         (OUTPUT / 'ui-outcome.json').write_text(json.dumps(summary, indent=2))
                         print(json.dumps(summary))
         finally:

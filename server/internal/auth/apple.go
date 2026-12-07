@@ -34,8 +34,6 @@ type AppleChallenge struct {
 }
 
 type appleChallengeState struct {
-	Purpose   string `json:"purpose"`
-	UserID    string `json:"user_id"`
 	Nonce     string `json:"nonce"`
 	ExpiresAt int64  `json:"expires_at"`
 }
@@ -80,27 +78,18 @@ func (a *AppleService) open(userID, purpose string, value []byte) ([]byte, error
 	return a.aead.Open(nil, value[:a.aead.NonceSize()], value[a.aead.NonceSize():], aad)
 }
 
-func (a *AppleService) Challenge(purpose string, user Principal) (AppleChallenge, error) {
+func (a *AppleService) Challenge() (AppleChallenge, error) {
 	var result AppleChallenge
-	if purpose != "login" && purpose != "link" {
-		return result, appleInvalid
-	}
-	if purpose == "link" && (user.UserID == "" || user.DeviceID != "") {
-		return result, fault.Unauthorized
-	}
 	nonce, err := token("")
 	if err != nil {
 		return result, err
 	}
-	state := appleChallengeState{Purpose: purpose, Nonce: nonce, ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
-	if purpose == "link" {
-		state.UserID = user.UserID
-	}
+	state := appleChallengeState{Nonce: nonce, ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
 	body, err := json.Marshal(state)
 	if err != nil {
 		return result, err
 	}
-	encrypted, err := a.seal("challenge", "authorization", body)
+	encrypted, err := a.seal("challenge", "login", body)
 	if err != nil {
 		return result, err
 	}
@@ -108,7 +97,7 @@ func (a *AppleService) Challenge(purpose string, user Principal) (AppleChallenge
 		ExpiresAtMs: state.ExpiresAt * 1000}, nil
 }
 
-func (a *AppleService) openChallenge(raw, purpose, userID string) (appleChallengeState, error) {
+func (a *AppleService) openChallenge(raw string) (appleChallengeState, error) {
 	var state appleChallengeState
 	if raw == "" || len(raw) > 4096 {
 		return state, fault.Unauthorized
@@ -117,8 +106,8 @@ func (a *AppleService) openChallenge(raw, purpose, userID string) (appleChalleng
 	if err != nil {
 		return state, fault.Unauthorized
 	}
-	body, err := a.open("challenge", "authorization", encrypted)
-	if err != nil || json.Unmarshal(body, &state) != nil || state.Purpose != purpose || state.UserID != userID ||
+	body, err := a.open("challenge", "login", encrypted)
+	if err != nil || json.Unmarshal(body, &state) != nil ||
 		state.ExpiresAt <= time.Now().Unix() || state.Nonce == "" {
 		return state, fault.Unauthorized
 	}
@@ -126,20 +115,7 @@ func (a *AppleService) openChallenge(raw, purpose, userID string) (appleChalleng
 }
 
 func (a *AppleService) Login(ctx context.Context, input AppleLogin) (map[string]any, error) {
-	return a.authorize(ctx, input, nil)
-}
-
-func (a *AppleService) Link(ctx context.Context, user Principal, input AppleLogin) error {
-	_, err := a.authorize(ctx, input, &user)
-	return err
-}
-
-func (a *AppleService) authorize(ctx context.Context, input AppleLogin, binding *Principal) (map[string]any, error) {
-	purpose, target := "login", ""
-	if binding != nil {
-		purpose, target = "link", binding.UserID
-	}
-	challenge, err := a.openChallenge(input.ChallengeToken, purpose, target)
+	challenge, err := a.openChallenge(input.ChallengeToken)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +133,7 @@ func (a *AppleService) authorize(ctx context.Context, input AppleLogin, binding 
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	// Login and binding take the same subject lock before the user-control lock.
+	// Serialize first login and revocation for the same Apple subject.
 	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", credential.Subject); err != nil {
 		return nil, err
 	}
@@ -167,23 +143,7 @@ func (a *AppleService) authorize(ctx context.Context, input AppleLogin, binding 
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
-	if binding != nil {
-		if _, err = a.identity.CheckUserTx(ctx, tx, *binding); err != nil {
-			return nil, err
-		}
-		if userID != "" && userID != target {
-			return nil, fault.Conflict
-		}
-		var other string
-		err = tx.QueryRow(ctx, "SELECT subject,state,last_event_at_seconds FROM apple_identities WHERE user_id=$1", target).Scan(&other, &state, &eventTime)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-		if other != "" && other != credential.Subject {
-			return nil, fault.Conflict
-		}
-		userID = target
-	} else if userID == "" {
+	if userID == "" {
 		userID = uuid.NewString()
 		if _, err = tx.Exec(ctx, "INSERT INTO users(id,email) VALUES($1,$2)", userID, credential.Email); err != nil {
 			return nil, err
@@ -232,12 +192,9 @@ func (a *AppleService) authorize(ctx context.Context, input AppleLogin, binding 
 	if _, err = tx.Exec(ctx, "UPDATE users SET active=true,email=COALESCE($2,email) WHERE id=$1", userID, credential.Email); err != nil {
 		return nil, err
 	}
-	var session map[string]any
-	if binding == nil {
-		session, err = issueSession(ctx, tx, userID)
-		if err != nil {
-			return nil, err
-		}
+	session, err := issueSession(ctx, tx, userID)
+	if err != nil {
+		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
@@ -266,8 +223,9 @@ func (a *AppleService) Account(ctx context.Context, user Principal) (map[string]
 	if _, err = a.identity.CheckUserTx(ctx, tx, user); err != nil {
 		return nil, err
 	}
-	var subject, email *string
-	err = tx.QueryRow(ctx, `SELECT a.subject,u.email FROM users u LEFT JOIN apple_identities a ON a.user_id=u.id
+	var subject string
+	var email *string
+	err = tx.QueryRow(ctx, `SELECT a.subject,u.email FROM users u JOIN apple_identities a ON a.user_id=u.id
 		WHERE u.id=$1`, user.UserID).Scan(&subject, &email)
 	if err != nil {
 		return nil, err

@@ -99,7 +99,7 @@ func TestNextTimelineAtomicResultsPublicationAndReceipts(t *testing.T) {
 	if displayed == 0 || stored <= displayed {
 		t.Fatal("server order fabricated stored before displayed")
 	}
-	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "")
+	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)
 	_, err = s.ClearHistory(ctx, user, conversation.ID, DeleteHistory{Key: id(), Version: snapshot["context_version"].(int64), Through: snapshot["snapshot_seq"].(int64)})
 	check(t, err)
