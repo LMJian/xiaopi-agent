@@ -9,7 +9,7 @@ import (
 func TestNextTaskContinuationExplicitTimeAndHiddenBaseline(t *testing.T) {
 	ctx, s, user, _ := fixture(t)
 	conversation, original, approval := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	var baseline CalendarArguments

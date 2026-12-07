@@ -22,9 +22,12 @@ OUTPUT.mkdir(parents=True, exist_ok=True)
 parser = argparse.ArgumentParser()
 parser.add_argument('--read-models', action='store_true')
 parser.add_argument('--serve', action='store_true')
-parser.add_argument('--only-test')
+parser.add_argument('--only-test', action='append', default=[], help='Test method to run, repeatable')
 parser.add_argument('--simulator', help='Use an explicitly supplied clean test simulator; by default create a disposable iPhone')
 args = parser.parse_args()
+outcome_path = OUTPUT / 'ui-outcome.json'
+if not (args.read_models or args.serve):
+    outcome_path.unlink(missing_ok=True)
 env = os.environ.copy()
 for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
     env.pop(name, None)
@@ -39,6 +42,36 @@ def run(argv, name, *, timeout=300):
     if result.returncode:
         raise RuntimeError(name + ' failed; see ' + str(path))
     return path
+
+def test_results(bundle, requested):
+    def read(kind):
+        return json.loads(subprocess.check_output([
+            'xcrun', 'xcresulttool', 'get', 'test-results', kind, '--path', str(bundle)
+        ], env=env, text=True, timeout=30))
+
+    summary = read('summary')
+    passed = summary.get('passedTests', 0)
+    skipped = summary.get('skippedTests', 0)
+    if not passed or summary.get('failedTests', 0) or passed + skipped != summary.get('totalTestCount'):
+        raise RuntimeError(f'Expected tests did not execute successfully; see {bundle}')
+    if requested or skipped:
+        methods = {}
+        nodes = list(read('tests')['testNodes'])
+        while nodes:
+            node = nodes.pop()
+            if node.get('nodeType') == 'Test Case':
+                methods[node['nodeIdentifierURL'].rsplit('/', 1)[-1]] = node['result']
+            nodes.extend(node.get('children', []))
+        if requested:
+            if skipped or set(methods) != set(requested) or any(result != 'Passed' for result in methods.values()):
+                raise RuntimeError(f'Selected tests did not all pass; see {bundle}')
+        else:
+            devices = summary['devicesAndConfigurations']
+            older_runtime = devices and all(int(item['device']['osVersion'].split('.')[0]) < 27 for item in devices)
+            skipped_methods = {name for name, result in methods.items() if result == 'Skipped'}
+            if not older_runtime or skipped != 1 or skipped_methods != {'testConversationVoiceOverAnnouncesSpeakers'}:
+                raise RuntimeError(f'Unexpected skipped tests; see {bundle}')
+    return passed, skipped
 
 def simulator_profile():
     listing = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', '-j', 'runtimes'], env=env, text=True))
@@ -84,6 +117,7 @@ def stop(proc):
 
 postgres = service = None
 owned_simulator = None
+summary = None
 with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
     tmp = Path(temp)
     password = secrets.token_urlsafe(24)
@@ -138,7 +172,7 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                             args.simulator = owned_simulator
                             run(['xcrun','simctl','boot',owned_simulator], 'simulator-boot')
                             run(['xcrun','simctl','bootstatus',owned_simulator,'-b'], 'simulator-ready')
-                        derived = ROOT / 'ios/DerivedData/ui-e2e'
+                        derived = tmp / 'DerivedData'
                         entitlement = OUTPUT / 'simulator.entitlements'
                         props = plistlib.loads((ROOT / 'ios/PersonalAgent/PersonalAgent.entitlements').read_bytes())
                         props.update({'aps-environment':'development','application-identifier':'XIAOPIUI.app.personalagent.ios.bp5264ss8h',
@@ -148,7 +182,10 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                              '-destination','id='+args.simulator,'-derivedDataPath',derived,'ARCHS=arm64','ONLY_ACTIVE_ARCH=YES',
                              'CODE_SIGN_IDENTITY=-','CODE_SIGN_ENTITLEMENTS=$(UI_SIM_ENTITLEMENTS_$(TARGET_NAME))',
                              'UI_SIM_ENTITLEMENTS_PersonalAgent='+str(entitlement),'SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG UI_TESTING','build-for-testing'], 'ui-build', timeout=300)
-                        xctestrun = next((derived / 'Build/Products').glob('*.xctestrun'))
+                        test_plans = list((derived / 'Build/Products').glob('*.xctestrun'))
+                        if len(test_plans) != 1:
+                            raise RuntimeError(f'Expected one test plan from build-for-testing, found {len(test_plans)}')
+                        xctestrun, = test_plans
                         plan = plistlib.loads(xctestrun.read_bytes())
                         testenv = {'UI_G02_URL':ready['service_url'],'UI_CONTROL_URL':ready['control_url'],
                                    'UI_APPLE_SUBJECT':env['UI_APPLE_SUBJECT']}
@@ -160,7 +197,9 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         xctestrun.write_bytes(plistlib.dumps(plan))
                         result = OUTPUT / ('ui-results-' + str(int(time.time())) + '.xcresult')
                         run(['xcodebuild','test-without-building','-xctestrun',xctestrun,'-destination','id='+args.simulator,
-                             '-resultBundlePath',result,'-parallel-testing-enabled','NO'] + (['-only-testing:PersonalAgentUITests/PersonalAgentUITests/'+args.only_test] if args.only_test else []), 'ui-tests', timeout=1200)
+                             '-resultBundlePath',result,'-parallel-testing-enabled','NO'] +
+                            ['-only-testing:PersonalAgentUITests/PersonalAgentUITests/' + test for test in args.only_test], 'ui-tests', timeout=1200)
+                        passed, skipped = test_results(result, args.only_test)
                         with urllib.request.urlopen(ready['control_url'] + '/status', timeout=5) as response:
                             outcome = json.load(response)
                         container = Path(run(['xcrun','simctl','get_app_container',args.simulator,'app.personalagent.ios.bp5264ss8h','data'],'app-container').read_text().strip())
@@ -168,12 +207,14 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         assert not export_files, 'temporary export file survived share/account cleanup'
                         summary = {'apple_provider':'signed_synthetic_upstream', 'simulator_end_to_end':'passed','result_bundle':str(result),
                                    'model':'deterministic HTTP fixture','simulator_profile':simulator_profile_name,
-                                   'export_temp_files':len(export_files),'selected_test':args.only_test,'final_fixture_counts':outcome}
-                        (OUTPUT / 'ui-outcome.json').write_text(json.dumps(summary, indent=2))
-                        print(json.dumps(summary))
+                                   'export_temp_files':len(export_files),'selected_tests':args.only_test,
+                                   'passed_tests':passed,'skipped_tests':skipped,'final_fixture_counts':outcome}
         finally:
             stop(service)
             stop(postgres)
             if owned_simulator:
                 subprocess.run(['xcrun','simctl','shutdown',owned_simulator], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(['xcrun','simctl','delete',owned_simulator], check=True)
+if summary is not None:
+    outcome_path.write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary))

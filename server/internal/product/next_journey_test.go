@@ -11,7 +11,7 @@ import (
 func TestNextIntegratedContinuationTimelineSourcesGoalExportAndErase(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	conversation, _, _ := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	_, err = s.Post(ctx, user, conversation.ID, nextContinuation(t, task, "TEST_CALENDAR 只改标题为“完整链路合成任务”"))

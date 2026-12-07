@@ -15,31 +15,52 @@ extension ProductTask {
     var canRetryCompute: Bool { allows("retry_compute") }
 }
 
+private enum TaskListStatus: String {
+    case active, paused, ended
+}
+
 @MainActor
 private final class TaskListStore: ObservableObject {
-    @Published var items: [ProductTask] = []
-    @Published var error: String?
-    @Published var loading = false
-    @Published var cursor: String?
+    @Published private(set) var items: [ProductTask] = []
+    @Published private(set) var listState: ListLoadState = .idle
+    @Published private(set) var cursor: String?
+    @Published private(set) var status: TaskListStatus = .active
+    private var generation = UUID()
     let identity: IdentityStore
 
     init(identity: IdentityStore) { self.identity = identity }
 
+    func select(_ status: TaskListStatus) {
+        guard self.status != status else { return }
+        generation = UUID()
+        items = []
+        cursor = nil
+        listState = .idle
+        self.status = status
+    }
+
     func load(more: Bool = false) async {
-        guard !loading, !more || cursor != nil else { return }
-        loading = true
-        defer { loading = false }
+        guard !Task.isCancelled, !more || (!listState.isLoading && cursor != nil) else { return }
+        let requestGeneration = UUID()
+        generation = requestGeneration
+        let previous: ListLoadState = listState.isLoading ? (items.isEmpty ? .idle : .loaded) : listState
+        listState = .loading
         do {
-            let suffix = more ? cursor.map { "?cursor=" + $0 } ?? "" : ""
-            let data = try await identity.productRequest("GET", "v1/tasks" + suffix)
+            let suffix = more ? cursor.map { "&cursor=" + $0 } ?? "" : ""
+            let data = try await identity.productRequest("GET", "v1/tasks?status=" + status.rawValue + suffix)
             let page = try productDecode(TaskPage.self, from: data)
+            try Task.checkCancellation()
+            guard generation == requestGeneration else { return }
             if more {
                 let known = Set(items.map(\.id))
                 items.append(contentsOf: page.items.filter { !known.contains($0.id) })
             } else { items = page.items }
             cursor = page.nextCursor
-            error = nil
-        } catch { self.error = productErrorText(error) }
+            listState = .loaded
+        } catch {
+            guard generation == requestGeneration else { return }
+            listState = Task.isCancelled ? previous : .failed(productErrorText(error), more: more)
+        }
     }
 }
 
@@ -49,7 +70,6 @@ struct TasksHome: View {
     let account: UUID
     let didChangeTasks: () -> Void
     @StateObject private var store: TaskListStore
-    @State private var filter = "active"
     @State private var create = false
     @State private var actions = false
     @Environment(\.scenePhase) private var scene
@@ -62,11 +82,11 @@ struct TasksHome: View {
         _store = StateObject(wrappedValue: TaskListStore(identity: identity))
     }
 
-    private var visible: [ProductTask] {
-        store.items.filter { task in
-            if filter == "ended" { return task.ended }
-            if filter == "paused" { return !task.ended && task.intentState == "paused" }
-            return !task.ended && task.intentState == "active"
+    private var emptyState: (title: String, explanation: String) {
+        switch store.status {
+        case .active: return ("这里等着你的下一件事", "创建提醒后，小皮会在这里跟进状态。")
+        case .paused: return ("没有已暂停的任务", "你暂停的任务会留在这里，方便之后继续。")
+        case .ended: return ("没有已结束的任务", "任务完成、取消或过期后，可以在这里回看。")
         }
     }
 
@@ -82,13 +102,12 @@ struct TasksHome: View {
                 } label: {
                     AppCard { FeatureLabel(title: "长期目标", subtitle: "四周只读回顾与周期进度", symbol: "flag") }
                 }.buttonStyle(.plain)
-                Picker("任务状态", selection: $filter) {
-                    Text("进行中").tag("active")
-                    Text("已暂停").tag("paused")
-                    Text("已结束").tag("ended")
+                Picker("任务状态", selection: Binding(get: { store.status }, set: { store.select($0) })) {
+                    Text("进行中").tag(TaskListStatus.active)
+                    Text("已暂停").tag(TaskListStatus.paused)
+                    Text("已结束").tag(TaskListStatus.ended)
                 }.pickerStyle(.segmented)
-                if store.loading && store.items.isEmpty { ProgressView().frame(maxWidth: .infinity).padding() }
-                ForEach(visible) { task in
+                ForEach(store.items) { task in
                     NavigationLink {
                         TaskDetail(task: task, identity: identity, chat: chat, account: account) {
                             Task { await store.load(); didChangeTasks() }
@@ -101,14 +120,14 @@ struct TasksHome: View {
                             }
                             StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
                         }
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).accessibilityIdentifier("tasks.row." + task.id.uuidString.lowercased())
                 }
-                if visible.isEmpty && !store.loading {
-                    AppEmptyState(title: filter == "active" ? "这里等着你的下一件事" : "这类任务暂时为空",
-                                  explanation: "创建提醒后，小皮会在这里跟进状态。", symbol: "checkmark.square")
+                if store.cursor != nil && !store.listState.hasPageRetry {
+                    Button("加载更多任务") { Task { await store.load(more: true) } }.disabled(store.listState.isLoading)
                 }
-                if store.cursor != nil { Button("加载更多任务") { Task { await store.load(more: true) } } }
-                if let error = store.error { InlineNotice(text: error) }
+                ListLoadFeedback(state: store.listState, isEmpty: store.items.isEmpty, retry: { more in Task { await store.load(more: more) } }) {
+                    AppEmptyState(title: emptyState.title, explanation: emptyState.explanation, symbol: "checkmark.square")
+                }
             }
             .padding(20)
         }
@@ -121,7 +140,7 @@ struct TasksHome: View {
             }
         }
         .sheet(isPresented: $actions) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChangeTasks) }
-        .task(id: scene) { if scene == .active { await store.load() } }
+        .task(id: scene == .active ? store.status : nil) { if scene == .active { await store.load() } }
         .refreshable { await store.load() }
     }
 }
@@ -165,7 +184,14 @@ private struct TaskCreationFlow: View {
                             ForEach(chat.list) { item in
                                 Button(item.title ?? "新对话") { conversation = item.id }
                             }
-                            if chat.hasMoreConversations { Button("加载更多") { Task { await chat.loadMoreConversations() } } }
+                            if chat.hasMoreConversations && !chat.conversationListState.hasPageRetry {
+                                Button("加载更多") { Task { await chat.loadMoreConversations() } }
+                                    .disabled(chat.conversationListState.isLoading)
+                            }
+                            ListLoadFeedback(state: chat.conversationListState, isEmpty: chat.list.isEmpty,
+                                             retry: { more in Task { await chat.loadConversations(more: more) } }) {
+                                Text("还没有可选的对话。")
+                            }
                         }
                         if let error = chat.error { Text(error).foregroundStyle(.secondary) }
                     }

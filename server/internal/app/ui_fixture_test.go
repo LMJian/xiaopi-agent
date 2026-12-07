@@ -183,6 +183,7 @@ func TestUISimulatorFixture(t *testing.T) {
 				"precise_limits_preserved":    `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='event' AND version>1 AND max_delay_ms=119999 AND mod(extract(milliseconds FROM expires_at)::integer,1000)=123`,
 				"completed_tasks":             `SELECT count(*) FROM tasks WHERE user_id=$1 AND lifecycle_state='completed'`,
 				"active_users":                `SELECT count(*) FROM users WHERE id=$1 AND active`,
+				"conversations":               `SELECT count(*) FROM conversations WHERE user_id=$1`,
 				"running_main":                `SELECT count(*) FROM runs WHERE user_id=$1 AND profile='main' AND state='running'`,
 				"latest_main_canceled":        `SELECT count(*) FROM (SELECT state FROM runs WHERE user_id=$1 AND profile='main' ORDER BY created_at DESC,id DESC LIMIT 1) latest WHERE state='canceled'`,
 				"canceled_runs":               `SELECT count(*) FROM runs WHERE user_id=$1 AND state='canceled'`,
@@ -205,6 +206,26 @@ func TestUISimulatorFixture(t *testing.T) {
 			}
 			counts["held_exports"] = int(heldExports.Load())
 			_ = json.NewEncoder(w).Encode(counts)
+		case "/task-status-pagination", "/task-status-pagination-clear":
+			const conversation = "90000000-0000-4000-8000-000000000000"
+			var err error
+			if r.URL.Path == "/task-status-pagination" {
+				_, err = pool.Exec(ctx, `WITH page_conversation AS (
+                    INSERT INTO conversations(id,user_id) VALUES($2,$1) RETURNING id
+                  ) INSERT INTO tasks (id,user_id,conversation_id,creation_operation_id,kind,goal_kind,intent_state,expires_at,created_at)
+                  SELECT ('90000000-0000-4000-8000-'||lpad(n::text,12,'0'))::uuid,$1,c.id,gen_random_uuid(),
+                    'event','notify',CASE WHEN n=1 THEN 'paused' ELSE 'active' END,now()+interval '1 day',
+                    CASE WHEN n=1 THEN now()-interval '2 days' ELSE now() END
+                  FROM page_conversation c CROSS JOIN generate_series(1,34) n`, owner, conversation)
+			} else {
+				_, err = pool.Exec(ctx, `WITH removed AS (DELETE FROM tasks WHERE user_id=$1 AND conversation_id=$2)
+                  DELETE FROM conversations WHERE user_id=$1 AND id=$2`, owner, conversation)
+			}
+			if err != nil {
+				fail(err)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"updated": true})
 		case "/goal-due":
 			// Advance the isolated fixture window only. Production never rewrites
 			// its frozen UTC calendar boundaries.
@@ -276,6 +297,18 @@ func TestUISimulatorFixture(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"injected": true})
+		case "/calendar-resolution-version-bump":
+			tag, err := pool.Exec(ctx, `UPDATE tool_operations SET version=version+1
+                WHERE user_id=$1 AND action='calendar.create' AND state='unknown'`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				fail(fmt.Errorf("expected one calendar operation awaiting reconciliation"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"changed": true})
 		case "/fail-next-reminder":
 			// The sequence increment survives the injected transaction rollback,
 			// so only the first real event computation fails. UI retries use the

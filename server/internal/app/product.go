@@ -119,7 +119,7 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 		c.Data(200, "text/event-stream; charset=utf-8", product.SSE(events))
 	})
 	h.GET("/v1/tasks", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
-		return s.Tasks(ctx, p, c.Query("cursor"))
+		return s.Tasks(ctx, p, c.Query("cursor"), c.Query("status"))
 	}))
 	h.GET("/v1/tasks/:id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Task, error) {
 		return s.Task(ctx, p, c.Param("id"))

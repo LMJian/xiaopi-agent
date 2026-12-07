@@ -15,11 +15,15 @@ final class PersonalAgentUITests: XCTestCase {
         app.launchEnvironment["UI_APPLE_CONTROL_URL"] = control
         app.launchEnvironment["UI_APPLE_SUBJECT"] = subject
         app.launch()
-        if app.textFields["login.address"].waitForExistence(timeout: 10) {
-            replace(app.textFields["login.address"], with: address)
+        let login = app.textFields["login.address"]
+        let home = app.tabBars.buttons["对话"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in login.exists || home.exists }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
+        if login.exists {
+            replace(login, with: address)
             tap("login.apple")
         }
-        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 15))
+        XCTAssertTrue(home.waitForExistence(timeout: 15))
     }
 
     override func tearDownWithError() throws {
@@ -37,6 +41,143 @@ final class PersonalAgentUITests: XCTestCase {
         tap("账号与连接")
         XCTAssertTrue(app.staticTexts["已连接 Apple 账号"].waitForExistence(timeout: 10))
         try waitForCount("active_apple_identities", minimum: 1, maximum: 1)
+    }
+
+    func testFirstMessageValidationKeepsDraft() throws {
+        let conversationCount = try fixtureCount("conversations")
+        app.terminate()
+        app.launchArguments.append("--ui-test-oversized-first-draft")
+        app.launch()
+        let input = field("chat.input")
+        let invalid = String(repeating: "a", count: 8193)
+        XCTAssertTrue(input.waitForExistence(timeout: 8))
+        XCTAssertEqual(input.value as? String, invalid)
+        tap("chat.send")
+        XCTAssertTrue(app.staticTexts["消息最多可包含 8192 个字符。"].waitForExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, invalid)
+        XCTAssertEqual(try fixtureCount("conversations"), conversationCount)
+        let corrected = "帮我安排一个轻松的散步计划"
+        tap(corrected)
+        XCTAssertEqual(input.value as? String, corrected)
+        tap("chat.send")
+        XCTAssertTrue(app.staticTexts[corrected].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
+        XCTAssertEqual(try fixtureCount("conversations"), conversationCount + 1)
+    }
+
+    func testInitialListFailuresOfferRetry() throws {
+        let emptyTitles = ["还没有对话", "有合适的建议时，我会告诉你", "创建后可查看四个周期，以及无更新、跳过或失败的原因。"]
+        func checkFailedRead(_ emptyTitle: String) throws {
+            let retry = app.buttons["重试"]
+            XCTAssertTrue(retry.waitForExistence(timeout: 8))
+            XCTAssertFalse(app.staticTexts[emptyTitle].exists)
+            try control("/network", body: ["state": "online"])
+            retry.tap()
+            XCTAssertTrue(retry.waitForNonExistence(timeout: 8))
+            XCTAssertTrue(app.staticTexts["正在加载"].waitForNonExistence(timeout: 8))
+            XCTAssertFalse(retry.exists)
+        }
+        defer { try? control("/network", body: ["state": "online"]) }
+        try control("/network", body: ["state": "offline"])
+        tap("历史会话")
+        try checkFailedRead(emptyTitles[0])
+        tap("关闭")
+        try control("/network", body: ["state": "offline"])
+        tab("建议")
+        try checkFailedRead(emptyTitles[1])
+        try control("/network", body: ["state": "offline"])
+        tab("任务")
+        tap("长期目标")
+        try checkFailedRead(emptyTitles[2])
+    }
+
+    func testFilteredTasksShowOlderPausedTask() throws {
+        try control("/task-status-pagination")
+        defer { try? control("/task-status-pagination-clear") }
+        tab("任务")
+        let paused = app.buttons["tasks.row.90000000-0000-4000-8000-000000000001"]
+        let active = app.buttons["tasks.row.90000000-0000-4000-8000-000000000034"]
+        let olderActive = app.buttons["tasks.row.90000000-0000-4000-8000-000000000002"]
+        let more = app.buttons["加载更多任务"]
+        XCTAssertTrue(active.waitForExistence(timeout: 8))
+        XCTAssertFalse(paused.exists)
+        XCTAssertFalse(olderActive.exists)
+        for _ in 0..<14 {
+            if more.exists && more.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(more.exists && more.isHittable)
+        defer { try? control("/network", body: ["state": "online"]) }
+        try control("/network", body: ["state": "offline"])
+        more.tap()
+        let retry = app.buttons["重试"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 8))
+        XCTAssertFalse(more.exists)
+        try control("/network", body: ["state": "online"])
+        retry.tap()
+        XCTAssertTrue(olderActive.waitForExistence(timeout: 8))
+
+        let pausedFilter = app.buttons["已暂停"]
+        for _ in 0..<14 {
+            if pausedFilter.exists && pausedFilter.isHittable { break }
+            app.swipeDown()
+        }
+        tap("已暂停")
+        XCTAssertTrue(paused.waitForExistence(timeout: 8))
+        XCTAssertFalse(active.exists)
+        XCTAssertFalse(app.staticTexts["没有已暂停的任务"].exists)
+        capture("已暂停分类首屏")
+    }
+
+    @MainActor
+    func testConversationVoiceOverAnnouncesSpeakers() throws {
+        guard #available(iOS 27.0, *) else { throw XCTSkip("System VoiceOver testing requires iOS 27") }
+        let question = "Please make a simple walking plan."
+        send(question)
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
+        dismissKeyboard()
+        let voiceOver = XCUIDevice.shared.voiceOverService
+        try voiceOver.enable()
+        defer { try? voiceOver.disable() }
+        XCTAssertTrue(voiceOver.isEnabled)
+        var speech: [String] = []
+        defer {
+            let transcript = XCTAttachment(string: speech.joined(separator: "\n"))
+            transcript.name = "VoiceOver 对话朗读"
+            transcript.lifetime = .keepAlways
+            add(transcript)
+        }
+        if let current = try? voiceOver.currentSpeech() { speech.append(current.utterance) }
+        for _ in 0..<24 {
+            if let next = try? voiceOver.moveForward() { speech.append(next.utterance) }
+            if speech.contains(where: { $0.contains(question) && $0.contains("你") }),
+               speech.contains(where: { $0.contains("从轻松的安排开始") && $0.contains("小皮") }) { break }
+        }
+        XCTAssertTrue(speech.contains { $0.contains(question) && $0.contains("你") }, "User message lacked sender in system speech")
+        XCTAssertTrue(speech.contains { $0.contains("从轻松的安排开始") && $0.contains("小皮") }, "Reply lacked sender in system speech")
+    }
+
+    func testMemoryReadabilityAndActionsInDarkAppearance() throws {
+        let previous = XCUIDevice.shared.appearance
+        defer { XCUIDevice.shared.appearance = previous }
+        send("Please remember this readable memory preference.")
+        waitForAssistant()
+        tab("我的")
+        tap("小皮记住的事")
+        tap("查看并确认")
+        tap("确认并启用")
+        XCTAssertTrue(app.staticTexts["已生效"].waitForExistence(timeout: 8))
+        XCUIDevice.shared.appearance = .light
+        capture("记忆浅色")
+        XCUIDevice.shared.appearance = .dark
+        capture("记忆深色")
+        tap("查看来源")
+        XCTAssertTrue(app.staticTexts["当前确认内容"].waitForExistence(timeout: 8))
+        capture("记忆来源深色")
+        tap("关闭")
+        tap("删除")
+        app.sheets.buttons["删除"].tap()
+        XCTAssertTrue(app.staticTexts["已生效"].waitForNonExistence(timeout: 8))
     }
 
     func testAppleAuthorizationCancellationAndRetry() throws {
@@ -131,7 +272,9 @@ final class PersonalAgentUITests: XCTestCase {
         tap("日历执行与结果核对")
         XCTAssertTrue(app.buttons["已查看系统日历，登记核对结果"].waitForExistence(timeout: 10))
         tap("已查看系统日历，登记核对结果")
-        replace(app.alerts.textFields.firstMatch, with: "Synthetic scoped reconciliation beyond the first history page.")
+        let note = field("calendar.resolution.note")
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        replace(note, with: "Synthetic scoped reconciliation beyond the first history page.")
         tap("未写入")
         try waitForCount("calendar_unknown", minimum: 0, maximum: 0)
         try control("/approval-pagination-clear")
@@ -277,10 +420,33 @@ final class PersonalAgentUITests: XCTestCase {
         tap("刷新待处理事项")
         XCTAssertTrue(app.buttons["已查看系统日历，登记核对结果"].waitForExistence(timeout: 12))
         tap("已查看系统日历，登记核对结果")
-        let note = app.alerts.textFields.firstMatch
-        if note.exists { replace(note, with: "Synthetic reconciliation after a lost result.") }
+        XCTAssertTrue(app.staticTexts["合成日历安排"].exists)
+        let note = field("calendar.resolution.note")
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["已写入"].isEnabled)
+        replace(note, with: "  ")
+        XCTAssertFalse(app.buttons["未写入"].isEnabled)
+        let explanation = "Synthetic reconciliation after a lost result."
+        replace(note, with: explanation)
+        defer { try? control("/network", body: ["state": "online"]) }
+        try control("/network", body: ["state": "offline"])
+        tap("已写入")
+        let failure = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "503")).firstMatch
+        XCTAssertTrue(failure.waitForExistence(timeout: 8))
+        XCTAssertEqual(note.value as? String, explanation)
+        try control("/network", body: ["state": "online"])
+        try control("/calendar-resolution-version-bump")
+        tap("已写入")
+        let refreshResolution = app.buttons["刷新核对状态"]
+        XCTAssertTrue(refreshResolution.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["已写入"].isEnabled)
+        XCTAssertEqual(note.value as? String, explanation)
+        tap("刷新核对状态")
+        XCTAssertTrue(refreshResolution.waitForNonExistence(timeout: 8))
+        XCTAssertEqual(note.value as? String, explanation)
         tap("已写入")
         try waitForCount("calendar_success", minimum: 1)
+        XCTAssertTrue(app.staticTexts["已登记核对结果。"].waitForExistence(timeout: 8))
         capture("日历未知结果核对")
         tap("关闭")
 
@@ -404,8 +570,16 @@ final class PersonalAgentUITests: XCTestCase {
         tap("创建日历日程")
         tap("task.timeline")
         XCTAssertTrue(app.staticTexts["任务已建立"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.staticTexts["已受理续办"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.staticTexts["你已拒绝"].waitForExistence(timeout: 8))
+        for label in ["已受理续办", "你已拒绝"] {
+            let row = app.staticTexts[label]
+            let timeline = app.scrollViews.firstMatch
+            for _ in 0..<6 {
+                if row.exists && row.isHittable { break }
+                timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).press(forDuration: 0.05,
+                    thenDragTo: timeline.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42)))
+            }
+            XCTAssertTrue(row.exists && row.isHittable, "Missing timeline event \(label)")
+        }
         capture("任务时间线区分续办审批与实际结果")
     }
 
@@ -449,13 +623,12 @@ final class PersonalAgentUITests: XCTestCase {
         tap("刷新待处理事项")
         let calendar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.command.'")).firstMatch
         XCTAssertTrue(calendar.waitForExistence(timeout: 10))
+        let previousCalendarSuccesses = try fixtureCount("calendar_success")
         calendar.tap()
         tap("写入")
-        let permission = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
-        if permission.waitForExistence(timeout: 5) {
-            permission.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'Add' OR label CONTAINS '添加' OR label == '允许'")).firstMatch.tap()
-        }
+        allowCalendarWriteIfPrompted()
         XCTAssertTrue(app.staticTexts["已写入并回传"].waitForExistence(timeout: 12))
+        try waitForCount("calendar_success", minimum: previousCalendarSuccesses + 1, maximum: previousCalendarSuccesses + 1)
         tap("关闭")
         try waitForCount("review_ready_tasks", minimum: 1)
         send("Please remember this export preview preference.")
@@ -580,18 +753,12 @@ final class PersonalAgentUITests: XCTestCase {
         tap("刷新待处理事项")
         let command = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.command.'")).firstMatch
         XCTAssertTrue(command.waitForExistence(timeout: 8))
+        let previousCalendarSuccesses = try fixtureCount("calendar_success")
         command.tap()
         tap("写入")
-        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let permission = system.alerts.firstMatch
-        if permission.waitForExistence(timeout: 5) {
-            let add = permission.buttons.matching(NSPredicate(format:
-                "label CONTAINS[c] 'Add' OR label CONTAINS '添加' OR label == '允许'")).firstMatch
-            XCTAssertTrue(add.exists, "Expected the system write-only calendar permission")
-            add.tap()
-        }
+        allowCalendarWriteIfPrompted()
         XCTAssertTrue(app.staticTexts["已写入并回传"].waitForExistence(timeout: 12))
-        try waitForCount("calendar_success", minimum: 2)
+        try waitForCount("calendar_success", minimum: previousCalendarSuccesses + 1, maximum: previousCalendarSuccesses + 1)
         capture("EventKit 写入与服务端回传")
         tap("关闭")
         tab("我的")
@@ -608,6 +775,22 @@ final class PersonalAgentUITests: XCTestCase {
         let item = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'approval.'")).firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 8))
         item.tap()
+    }
+
+    private func allowCalendarWriteIfPrompted() {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let title = NSPredicate(format: "label CONTAINS[c] 'Calendar' OR label CONTAINS '日历'")
+        let alert = springboard.alerts.containing(title).firstMatch
+        guard alert.waitForExistence(timeout: 5) else { return }
+        let positive = NSPredicate(format: "label == 'Allow' OR label == 'Add Events Only' OR label == '允许' OR label == '仅添加日程'")
+        let allow = alert.buttons.matching(positive).firstMatch
+        // Verify the system prompt actually closed rather than just that a tap was dispatched.
+        for _ in 0..<2 {
+            XCTAssertTrue(allow.exists && allow.isHittable && allow.isEnabled)
+            allow.tap()
+            if alert.waitForNonExistence(timeout: 3) { return }
+        }
+        XCTFail("Calendar permission alert did not dismiss")
     }
     private func switchOn(_ label: String) {
         let control = app.switches[label]
@@ -714,13 +897,7 @@ final class PersonalAgentUITests: XCTestCase {
     private func waitForCount(_ key: String, minimum: Int, maximum: Int = .max) throws {
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
-            let done = expectation(description: key)
-            var count = -1
-            URLSession.shared.dataTask(with: URL(string: controlURL + "/status")!) { data, _, _ in
-                if let data, let counts = try? JSONSerialization.jsonObject(with: data) as? [String:Int] { count = counts[key] ?? -1 }
-                done.fulfill()
-            }.resume()
-            wait(for:[done], timeout:5)
+            let count = try fixtureCount(key)
             if count >= minimum && count <= maximum {
                 let record = XCTAttachment(string: "\(key)=\(count), required>=\(minimum)")
                 record.name = "数据库结果-" + key
@@ -731,5 +908,16 @@ final class PersonalAgentUITests: XCTestCase {
             Thread.sleep(forTimeInterval:0.25)
         }
         XCTFail("Missing persisted result \(key)")
+    }
+
+    private func fixtureCount(_ key: String) throws -> Int {
+        let done = expectation(description: key)
+        var count: Int?
+        URLSession.shared.dataTask(with: URL(string: controlURL + "/status")!) { data, _, _ in
+            if let data, let counts = try? JSONSerialization.jsonObject(with: data) as? [String:Int] { count = counts[key] }
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 5)
+        return try XCTUnwrap(count)
     }
 }

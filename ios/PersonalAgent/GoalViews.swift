@@ -38,7 +38,7 @@ struct GoalsHome: View {
     let account: UUID
     @State private var items: [WeeklyGoal] = []
     @State private var cursor: String?
-    @State private var error: String?
+    @State private var listState: ListLoadState = .idle
     @State private var creating = false
     @State private var generation = UUID()
     @Environment(\.scenePhase) private var scene
@@ -48,7 +48,7 @@ struct GoalsHome: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 PageHeading(title: "长期目标", subtitle: "连续四周，回顾已有明确结果的任务。")
                 Button("创建四周回顾") { creating = true }
-                    .disabled(items.contains { $0.state == "active" || $0.state == "paused" })
+                    .disabled(listState.isLoading || items.contains { $0.state == "active" || $0.state == "paused" })
                 ForEach(items) { goal in
                     NavigationLink {
                         GoalDetail(identity: identity, chat: chat, account: account, goal: goal)
@@ -60,9 +60,10 @@ struct GoalsHome: View {
                         }
                     }.buttonStyle(.plain)
                 }
-                if items.isEmpty && error == nil { Text("创建后可查看四个周期，以及无更新、跳过或失败的原因。").foregroundStyle(.secondary) }
-                if cursor != nil { Button("加载更多目标") { Task { await load(more: true) } } }
-                if let error { InlineNotice(text: error) }
+                if cursor != nil && !listState.hasPageRetry { Button("加载更多目标") { Task { await load(more: true) } }.disabled(listState.isLoading) }
+                ListLoadFeedback(state: listState, isEmpty: items.isEmpty, retry: { more in Task { await load(more: more) } }) {
+                    Text("创建后可查看四个周期，以及无更新、跳过或失败的原因。").foregroundStyle(.secondary)
+                }
             }.padding(20)
         }
         .background(AppStyle.background)
@@ -71,23 +72,32 @@ struct GoalsHome: View {
             GoalCreation(identity: identity, account: account)
         }
         .task(id: scene) { if scene == .active { await load() } }
-        .onChange(of: scene) { _, phase in if phase != .active { generation = UUID() } }
+        .onChange(of: scene) { _, phase in
+            if phase != .active {
+                generation = UUID()
+                if listState.isLoading { listState = items.isEmpty ? .idle : .loaded }
+            }
+        }
         .refreshable { await load() }
     }
     private func load(more: Bool = false) async {
+        guard !more || cursor != nil else { return }
         let request = UUID()
         generation = request
+        let previous: ListLoadState = listState.isLoading ? (items.isEmpty ? .idle : .loaded) : listState
+        listState = .loading
         do {
             let suffix = more ? cursor.map { "?cursor=" + $0 } ?? "" : ""
             let data = try await identity.productRequest("GET", "v1/goals" + suffix)
             let page = try productDecode(WeeklyGoalPage.self, from: data)
+            try Task.checkCancellation()
             guard generation == request, identity.snapshot?.userID == account, scene == .active else { return }
             items = more ? items + page.items.filter { item in !items.contains { $0.id == item.id } } : page.items
             cursor = page.nextCursor
-            error = nil
+            listState = .loaded
         } catch {
             guard generation == request, identity.snapshot?.userID == account else { return }
-            self.error = productErrorText(error)
+            listState = Task.isCancelled ? previous : .failed(productErrorText(error), more: more)
         }
     }
 }

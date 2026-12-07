@@ -14,7 +14,7 @@ func TestNextTaskLateVerifiedResultPublicationAfterExpiry(t *testing.T) {
 	if permit["granted"] != true {
 		t.Fatal("first write not permitted")
 	}
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	expiry := time.Now().Add(-time.Second).Truncate(time.Millisecond)

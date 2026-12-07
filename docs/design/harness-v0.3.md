@@ -683,7 +683,7 @@ iOS的APNs入口只解析自有会话/消息定位字段，经登录态拉取`Me
 | `GET /v1/conversations/{id}/messages/{message_id}` | iOS；通知定位或最终消息补读 | 返回MessageEnvelope；验证会话/消息/用户归属；无效定位返回404，不新建Run |
 | `POST /v1/devices/{id}/message-receipts` | 原设备；message_id、message_version、stage=stored/displayed及客户端观察时间的有界批次 | 200逐项持久确认；按设备/消息/版本/阶段幂等；客户端时间仅作观察值，不能推导用户已读 |
 | `PATCH /v1/devices/{id}/notification-token` | 已绑定设备；APNs token、环境、App版本 | 更新当前安装实例的通知token；不修改工具/数据授权，旧token失效可标记停用 |
-| `GET /v1/tasks`、`GET /v1/tasks/{id}` | iOS；分页游标 | 当前用户任务、用户意图、运行健康、截止时间与最近结果 |
+| `GET /v1/tasks`、`GET /v1/tasks/{id}` | iOS；列表支持分页游标和可选 `status=active\|paused\|ended` | 当前用户任务、用户意图、运行健康、截止时间与最近结果。列表先按状态过滤再分页，结束包括到期、取消及已关闭的生命周期 |
 | `POST /v1/tasks`、`PATCH /v1/tasks/{id}` | 用户；结构化提案或expected_version与修改命令 | 创建与Main工具共用CreateTask及operation授权；更新冲突409，规则或动作扩大须重新授权 |
 | `POST /v1/tasks/{id}/occurrences/{occurrence_id}/retry` | 用户；expected_version、mode=compute/publish与重试确认 | compute仅恢复仍有效的failed Occurrence；publish可在Occurrence成功/Task完成但发布失败时只读恢复原结果，仍检查来源/会话权限与预算；不重开业务执行槽，不因发布重试发出工具许可；unknown/disputed未核对时409 |
 | `GET /v1/operations/{id}`、`POST /v1/operations/{id}/resolution` | 用户；expected_version、confirmed_done/confirmed_not_done/uncertain、核对说明和幂等键 | 返回真实状态和来源；用户核对单独标记user_confirmed；uncertain不解锁；同键不同内容409，迟到事实冲突保留disputed |

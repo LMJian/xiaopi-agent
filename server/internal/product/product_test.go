@@ -250,7 +250,7 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 	check(t, err)
 	_, err = s.Result(ctx, device, cmd.ID, result)
 	check(t, err)
-	tasks, err := s.Tasks(ctx, user, "")
+	tasks, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	if task := tasks["items"].([]Task)[0]; task.Lifecycle != "completed" {
 		t.Fatalf("operation result did not complete task: %#v", task)
@@ -407,7 +407,7 @@ func TestMVPMainReminderRequiresApproval(t *testing.T) {
 	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_REMINDER"})
 	check(t, err)
 	work(t, ctx, s, "agent-shared", s.Main)
-	tasks, err := s.Tasks(ctx, user, "")
+	tasks, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	if len(tasks["items"].([]Task)) != 0 {
 		t.Fatal("a model proposal created a task before user approval")
@@ -423,7 +423,7 @@ func TestMVPMainReminderRequiresApproval(t *testing.T) {
 	check(t, err)
 	_, err = s.Decide(ctx, user, first.ID, in)
 	check(t, err)
-	tasks, err = s.Tasks(ctx, user, "")
+	tasks, err = s.Tasks(ctx, user, "", "")
 	check(t, err)
 	if len(tasks["items"].([]Task)) != 1 {
 		t.Fatal("approved reminder was lost or duplicated")

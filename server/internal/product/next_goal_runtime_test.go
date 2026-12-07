@@ -27,7 +27,7 @@ func nextCompletedCalendar(t *testing.T, s *Service, user, device Session) Task 
 	check(t, err)
 	work(t, ctx, s, "agent-shared", s.Main)
 	work(t, ctx, s, "control", s.Publish)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	for _, task := range page["items"].([]Task) {
 		if task.OperationID != nil && *task.OperationID == command.Operation {

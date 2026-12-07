@@ -119,7 +119,7 @@ func TestAcceptanceCalendarPublishFailureAndRetry(t *testing.T) {
 	}
 	check(t, s.runtime.Finish(ctx, *first, nil, err))
 	check(t, s.maintain(ctx))
-	list, err := s.Tasks(ctx, user, "")
+	list, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := list["items"].([]Task)[0]
 	if task.Lifecycle != "completed" || task.Occurrence == nil || task.Publication == nil || *task.Publication != "failed" {

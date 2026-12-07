@@ -1365,6 +1365,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter before pagination. Ended tasks are canceled, expired, or no longer open. Omit status to list all tasks. Keep the same status when using the next cursor.",
+            "schema": {
+              "type": "string",
+              "enum": ["active", "paused", "ended"]
+            }
           }
         ]
       },

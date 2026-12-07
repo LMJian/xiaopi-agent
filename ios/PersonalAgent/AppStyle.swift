@@ -6,6 +6,10 @@ enum AppStyle {
     static let background = Color(uiColor: .systemGroupedBackground)
     static let surface = Color(uiColor: .secondarySystemGroupedBackground)
     static let accent = Color.accentColor
+    static let secondaryText = Color(uiColor: UIColor { traits in
+        if traits.accessibilityContrast == .high { return UIColor.label.resolvedColor(with: traits) }
+        return UIColor(white: traits.userInterfaceStyle == .dark ? 0.72 : 0.36, alpha: 1)
+    })
     static let radius: CGFloat = 22
 }
 
@@ -16,7 +20,7 @@ struct PageHeading: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-            Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+            Text(subtitle).font(.subheadline).foregroundStyle(AppStyle.secondaryText)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -64,9 +68,12 @@ struct StatusPill: View {
     var tint: Color = .secondary
 
     var body: some View {
-        Label(text, systemImage: symbol)
+        Label {
+            Text(text).foregroundStyle(.primary)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
+        }
             .font(.caption.weight(.medium))
-            .foregroundStyle(tint)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(tint.opacity(0.1), in: Capsule())
@@ -111,10 +118,53 @@ struct InlineNotice: View {
     }
 }
 
-struct MessageText: View {
-    let text: String
+enum ListLoadState {
+    case idle, loading, loaded, failed(String, more: Bool)
+
+    var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
+    }
+
+    var hasPageRetry: Bool {
+        if case .failed(_, more: true) = self { return true }
+        return false
+    }
+}
+
+struct ListLoadFeedback<EmptyContent: View>: View {
+    let state: ListLoadState
+    let isEmpty: Bool
+    let retry: (Bool) -> Void
+    @ViewBuilder let empty: EmptyContent
 
     var body: some View {
+        switch state {
+        case .idle, .loading:
+            if isEmpty { ProgressView("正在加载").frame(maxWidth: .infinity).padding() }
+        case .loaded:
+            if isEmpty { empty }
+        case .failed(let message, let more):
+            InlineNotice(text: message, symbol: "exclamationmark.circle")
+            Button("重试") { retry(more) }.buttonStyle(.bordered)
+        }
+    }
+}
+
+struct MessageText: View {
+    let text: String
+    var sender: String? = nil
+
+    @ViewBuilder
+    var body: some View {
+        if let sender {
+            paragraphs.accessibilityElement(children: .contain).accessibilityLabel(Text(sender))
+        } else {
+            paragraphs
+        }
+    }
+
+    private var paragraphs: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(text.components(separatedBy: "```").enumerated()), id: \.offset) { index, section in
                 if index.isMultiple(of: 2) {

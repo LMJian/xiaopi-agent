@@ -23,7 +23,7 @@ func nextContinuation(t *testing.T, task Task, text string) PostMessage {
 func TestNextTaskReviseClarifyCompleteAndReview(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	conversation, original, approval := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	tasks := page["items"].([]Task)
 	if len(tasks) != 1 {
@@ -145,7 +145,7 @@ func TestNextTaskRevisionRacesExecution(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	conversation, _, approval := acceptanceCalendar(t, ctx, s, user)
 	command := acceptanceCommand(t, ctx, s, user, device, approval)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	in := nextContinuation(t, task, "TEST_CALENDAR 2027-01-03 21:00–21:05 UTC")
@@ -197,7 +197,7 @@ func TestNextTaskExistingReminderActionsAndExpiry(t *testing.T) {
 	}
 	// Expiry is a server fact and cannot be extended by a continuation.
 	other, _, _ := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	for _, candidate := range page["items"].([]Task) {
 		if candidate.Goal == "action" {

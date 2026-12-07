@@ -89,13 +89,20 @@ func scanTask(row pgx.Row) (Task, error) {
 	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay)
 	return t, notFound(err)
 }
-func (s *Service) Tasks(ctx context.Context, p Session, cursor string) (Object, error) {
+func (s *Service) Tasks(ctx context.Context, p Session, cursor, status string) (Object, error) {
 	if cursor != "" && !isID(cursor) {
+		return nil, fault.Invalid
+	}
+	switch status {
+	case "", "active", "paused", "ended":
+	default:
 		return nil, fault.Invalid
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1
       AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT created_at,id FROM tasks WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
-      ORDER BY tasks.created_at DESC,tasks.id DESC LIMIT $3`, p.UserID, cursor, pageSize+1)
+      AND ($4='' OR $4=CASE WHEN lifecycle_state<>'open' OR expires_at<=now() OR intent_state='canceled'
+        THEN 'ended' ELSE intent_state END)
+      ORDER BY tasks.created_at DESC,tasks.id DESC LIMIT $3`, p.UserID, cursor, pageSize+1, status)
 	if err != nil {
 		return nil, err
 	}

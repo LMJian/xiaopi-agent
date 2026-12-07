@@ -17,7 +17,7 @@ func TestNextTimelineAtomicResultsPublicationAndReceipts(t *testing.T) {
 	_, err := s.SaveNotificationToken(ctx, device, NotificationToken{Token: "abababababababababababababababababababababababababababababababab", Environment: "sandbox", AppVersion: "timeline-fixture"})
 	check(t, err)
 	conversation, _, approval := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	first, err := s.TaskTimeline(ctx, user, task.ID, "", "")
@@ -115,7 +115,7 @@ func TestNextTimelineAtomicResultsPublicationAndReceipts(t *testing.T) {
 func TestNextOperationReferencesRequireOccurrenceAssociation(t *testing.T) {
 	ctx, s, user, _ := fixture(t)
 	conversation, _, approval := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	_, err = s.Post(ctx, user, conversation.ID, nextContinuation(t, task, "只改标题为“合成新标题”"))
@@ -226,7 +226,7 @@ func TestNextTimelinePaginationAndBatchDedup(t *testing.T) {
 func TestNextTimelineMaintenanceAndRuntimeExpiry(t *testing.T) {
 	ctx, s, user, _ := fixture(t)
 	_, accepted, approval := acceptanceCalendar(t, ctx, s, user)
-	page, err := s.Tasks(ctx, user, "")
+	page, err := s.Tasks(ctx, user, "", "")
 	check(t, err)
 	task := page["items"].([]Task)[0]
 	_, err = s.pool.Exec(ctx, `UPDATE runs SET deadline=now()-interval '1 second' WHERE id=$1`, accepted.RunID)

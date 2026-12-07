@@ -20,8 +20,9 @@ struct SuggestionsHome: View {
     @ObservedObject var chat: ConversationStore
     @State private var items: [SuggestionItem] = []
     @State private var cursor: String?
-    @State private var loading = false
-    @State private var error: String?
+    @State private var listState: ListLoadState = .idle
+    @State private var listRequest = UUID()
+    @State private var feedbackError: String?
     @State private var feedback: String?
     @Environment(\.scenePhase) private var scene
 
@@ -32,10 +33,6 @@ struct SuggestionsHome: View {
                 NavigationLink { TopicPanel(identity: identity) } label: {
                     AppCard { FeatureLabel(title: "任务回顾设置", subtitle: "授权范围、频率与静默时段", symbol: "slider.horizontal.3") }
                 }.buttonStyle(.plain)
-                if loading && items.isEmpty { ProgressView().frame(maxWidth: .infinity).padding() }
-                if items.isEmpty && !loading {
-                    AppEmptyState(title: "有合适的建议时，我会告诉你", explanation: "可以先开启任务回顾。已发布的结果会留在这里，也能在对应对话中查看。", symbol: "sparkles")
-                }
                 ForEach(items) { item in
                     AppCard {
                         Label("任务回顾", systemImage: "sparkles").font(.caption).foregroundStyle(.secondary)
@@ -59,9 +56,12 @@ struct SuggestionsHome: View {
                         }.font(.subheadline)
                     }
                 }
-                if cursor != nil { Button("加载更多建议") { Task { await load(more: true) } } }
+                if cursor != nil && !listState.hasPageRetry { Button("加载更多建议") { Task { await load(more: true) } }.disabled(listState.isLoading) }
+                ListLoadFeedback(state: listState, isEmpty: items.isEmpty, retry: { more in Task { await load(more: more) } }) {
+                    AppEmptyState(title: "有合适的建议时，我会告诉你", explanation: "可以先开启任务回顾。已发布的结果会留在这里，也能在对应对话中查看。", symbol: "sparkles")
+                }
                 if let feedback { InlineNotice(text: feedback, symbol: "checkmark.circle") }
-                if let error { InlineNotice(text: error) }
+                if let feedbackError { InlineNotice(text: feedbackError, symbol: "exclamationmark.circle") }
             }
             .padding(20)
         }
@@ -70,16 +70,18 @@ struct SuggestionsHome: View {
         .scrollBounceBehavior(.always)
         .toolbar {
             Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-                .accessibilityLabel("刷新建议").disabled(loading)
+                .accessibilityLabel("刷新建议").disabled(listState.isLoading)
         }
         .task(id: scene) { if scene == .active { await load() } }
         .refreshable { await load() }
     }
 
     private func load(more: Bool = false) async {
-        guard !loading, !more || cursor != nil else { return }
-        loading = true
-        defer { loading = false }
+        guard !Task.isCancelled, !more || (!listState.isLoading && cursor != nil) else { return }
+        let request = UUID()
+        listRequest = request
+        let previous: ListLoadState = listState.isLoading ? (items.isEmpty ? .idle : .loaded) : listState
+        listState = .loading
         do {
             let data = try await identity.productRequest("GET", "v1/suggestions" + (more ? cursor.map { "?cursor=" + $0 } ?? "" : ""))
             let decoder = JSONDecoder()
@@ -94,13 +96,18 @@ struct SuggestionsHome: View {
                 return date
             }
             let page = try decoder.decode(SuggestionPage.self, from: data)
+            try Task.checkCancellation()
+            guard listRequest == request else { return }
             if more {
                 let known = Set(items.map(\.id))
                 items.append(contentsOf: page.items.filter { !known.contains($0.id) })
             } else { items = page.items }
             cursor = page.nextCursor
-            error = nil
-        } catch { self.error = productErrorText(error) }
+            listState = .loaded
+        } catch {
+            guard listRequest == request else { return }
+            listState = Task.isCancelled ? previous : .failed(productErrorText(error), more: more)
+        }
     }
 
     private func sendFeedback(_ item: SuggestionItem, kind: String) async {
@@ -112,8 +119,11 @@ struct SuggestionsHome: View {
                 "feedback":kind,"idempotency_key":key.uuidString.lowercased()
             ]), requestID: key)
             feedback = kind == "stop_topic" ? "任务回顾已停止。" : "反馈已记录。"
-            error = nil
-        } catch { self.error = productErrorText(error) }
+            feedbackError = nil
+        } catch {
+            feedback = nil
+            feedbackError = productErrorText(error)
+        }
     }
 }
 

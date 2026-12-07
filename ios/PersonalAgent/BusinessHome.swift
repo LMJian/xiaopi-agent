@@ -165,8 +165,9 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var approvalListRevision = 0
     @Published private(set) var hasMoreConversations = false
+    @Published private(set) var conversationListState: ListLoadState = .idle
     private var conversationCursor: String?
-    private var loadingConversations = false
+    private var conversationListRequest = UUID()
     private var sending = false
     private let identity: IdentityStore
     private let account: UUID
@@ -218,31 +219,41 @@ final class ConversationStore: ObservableObject {
 
     func loadMoreConversations() async { await loadConversations(more: true) }
 
-    private func loadConversations(more: Bool) async {
-        guard !loadingConversations, !more || conversationCursor != nil else { return }
-        loadingConversations = true
-        defer { loadingConversations = false }
+    func loadConversations(more: Bool) async {
+        guard !Task.isCancelled, !more || (!conversationListState.isLoading && conversationCursor != nil) else { return }
+        let request = UUID()
+        conversationListRequest = request
+        let previous: ListLoadState = conversationListState.isLoading ? (list.isEmpty ? .idle : .loaded) : conversationListState
+        conversationListState = .loading
         do {
             let suffix = more ? conversationCursor.map { query("cursor", $0) } ?? "" : ""
             let data = try await identity.productRequest("GET", "v1/conversations" + suffix)
             let page = try decode(ConversationList.self, data)
+            try Task.checkCancellation()
+            guard conversationListRequest == request else { return }
             if more {
                 let known = Set(list.map(\.id))
                 list.append(contentsOf: page.items.filter { !known.contains($0.id) })
             } else { list = page.items }
             conversationCursor = page.nextCursor
             hasMoreConversations = page.nextCursor != nil
-            error = nil
-        } catch { report(error) }
+            conversationListState = .loaded
+        } catch {
+            guard conversationListRequest == request else { return }
+            conversationListState = Task.isCancelled ? previous : .failed(productErrorText(error), more: more)
+        }
+    }
+
+    private func createConversation(_ id: UUID) async throws -> ConversationItem {
+        let data = try await identity.productRequest("POST", "v1/conversations",
+                                                     payload: body(["client_conversation_id": id.uuidString.lowercased()]))
+        return try decode(ConversationItem.self, data)
     }
 
     @discardableResult
     func create() async -> UUID? {
-        let newID = UUID()
         do {
-            let data = try await identity.productRequest("POST", "v1/conversations",
-                                                         payload: body(["client_conversation_id": newID.uuidString.lowercased()]))
-            let added = try decode(ConversationItem.self, data)
+            let added = try await createConversation(UUID())
             if !list.contains(where: { $0.id == added.id }) { list.insert(added, at: 0) }
             select(added.id)
             await refresh()
@@ -250,6 +261,23 @@ final class ConversationStore: ObservableObject {
         } catch {
             report(error)
             return nil
+        }
+    }
+
+    func queueFirstMessage(_ text: String, conversationID: UUID) async -> Bool {
+        guard selected == nil, let clean = validatedMessage(text) else { return false }
+        do {
+            let added = try await createConversation(conversationID)
+            guard selected == nil, identity.snapshot?.userID == account else { return false }
+            let next = try queuedState(clean, for: added.id, current: cached(added.id))
+            if !list.contains(where: { $0.id == added.id }) { list.insert(added, at: 0) }
+            state = next
+            selected = added.id
+            error = nil
+            return true
+        } catch {
+            report(error)
+            return false
         }
     }
 
@@ -266,27 +294,37 @@ final class ConversationStore: ObservableObject {
 
     func enqueue(_ text: String, in uuid: UUID, taskContext: TaskChatContext? = nil) -> Bool {
         guard selected == uuid, identity.snapshot?.userID == account, taskContext == nil || taskContext?.conversationId == uuid else { return false }
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return false }
-        guard clean.unicodeScalars.count <= 8192 else {
-            error = "消息最多可包含 8192 个字符。"
-            return false
-        }
+        guard let clean = validatedMessage(text) else { return false }
         guard state.pending.count < 32 else {
             error = "待同步队列已满，请先同步再发送。"
             return false
         }
         do {
-            var next = state
-            next.pending.append(QueuedMessage(id: UUID(), text: clean, taskContext: taskContext, conflict: nil))
-            try persist(next, for: uuid)
-            state = next
+            state = try queuedState(clean, for: uuid, current: state, taskContext: taskContext)
             error = nil
             return true
         } catch {
             report(error)
             return false
         }
+    }
+
+    private func validatedMessage(_ text: String) -> String? {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        guard clean.unicodeScalars.count <= 8192 else {
+            error = "消息最多可包含 8192 个字符。"
+            return nil
+        }
+        return clean
+    }
+
+    private func queuedState(_ text: String, for uuid: UUID, current: LocalConversation,
+                             taskContext: TaskChatContext? = nil) throws -> LocalConversation {
+        var next = current
+        next.pending.append(QueuedMessage(id: UUID(), text: text, taskContext: taskContext, conflict: nil))
+        try persist(next, for: uuid)
+        return next
     }
 
     func flush() async {
@@ -541,7 +579,15 @@ struct ChatHome: View {
     let identity: IdentityStore
     let account: UUID
     let didChangeTasks: () -> Void
-    @State private var draft = ""
+    @State private var draft = {
+        #if UI_TESTING
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-oversized-first-draft") {
+            return String(repeating: "a", count: 8193)
+        }
+        #endif
+        return ""
+    }()
+    @State private var firstConversationID = UUID()
     @State private var creating = false
     @State private var history = false
     @State private var actions = false
@@ -565,20 +611,26 @@ struct ChatHome: View {
                             Button("今天到家后，提醒我拉伸一下") { draft = "今天到家后，提醒我拉伸一下" }
                                 .frame(minHeight: 44, alignment: .leading)
                         }
-                        if let error = chat.error { InlineNotice(text: error) }
+                        .disabled(creating)
                     }
                     .padding(22).padding(.top, 30)
                 }
                 .safeAreaInset(edge: .bottom) {
-                    MessageComposer(text: $draft, busy: creating) {
-                        guard !creating else { return }
-                        creating = true
-                        Task {
-                            defer { creating = false }
-                            guard let conversation = await chat.create() else { return }
-                            guard chat.enqueue(draft, in: conversation) else { return }
-                            draft = ""
-                            await chat.flush()
+                    VStack(spacing: 0) {
+                        if let error = chat.error {
+                            InlineNotice(text: error, symbol: "exclamationmark.circle").padding(.horizontal, 16)
+                        }
+                        MessageComposer(text: $draft, busy: creating) {
+                            guard !creating else { return }
+                            creating = true
+                            let message = draft
+                            Task {
+                                defer { creating = false }
+                                guard await chat.queueFirstMessage(message, conversationID: firstConversationID) else { return }
+                                draft = ""
+                                firstConversationID = UUID()
+                                await chat.flush()
+                            }
                         }
                     }
                 }
@@ -589,7 +641,7 @@ struct ChatHome: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { history = true } label: { Image(systemName: "text.bubble") }
-                    .accessibilityLabel("历史会话")
+                    .accessibilityLabel("历史会话").disabled(creating)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button { actions = true } label: { Image(systemName: "checkmark.bubble") }
@@ -605,6 +657,8 @@ struct BusinessHome: View {
     @ObservedObject var chat: ConversationStore
     let identity: IdentityStore
     let didChangeTasks: () -> Void
+    @State private var creating = false
+    @State private var creationError: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -612,10 +666,16 @@ struct BusinessHome: View {
             LazyVStack(alignment: .leading, spacing: 14) {
                 PageHeading(title: "之前聊过的事", subtitle: "接着聊，或者开始新的安排。")
                 Button {
-                    Task { if await chat.create() != nil { dismiss() } }
+                    creating = true
+                    creationError = nil
+                    Task {
+                        defer { creating = false }
+                        if await chat.create() != nil { dismiss() }
+                        else { creationError = chat.error }
+                    }
                 } label: { Label("新建对话", systemImage: "plus").frame(maxWidth: .infinity).padding(.vertical, 7) }
-                    .buttonStyle(.borderedProminent).tint(.blue)
-                if chat.list.isEmpty { AppEmptyState(title: "还没有对话", explanation: "从一句话开始，小皮会把结果留在这里。", symbol: "bubble.left") }
+                    .buttonStyle(.borderedProminent).tint(.blue).disabled(creating)
+                if let creationError { InlineNotice(text: creationError, symbol: "exclamationmark.circle") }
                 ForEach(chat.list) { conversation in
                     Button {
                         chat.select(conversation.id)
@@ -634,8 +694,14 @@ struct BusinessHome: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if chat.hasMoreConversations { Button("加载更多对话") { Task { await chat.loadMoreConversations() } } }
-                if let error = chat.error { InlineNotice(text: error) }
+                if chat.hasMoreConversations && !chat.conversationListState.hasPageRetry {
+                    Button("加载更多对话") { Task { await chat.loadMoreConversations() } }
+                        .disabled(chat.conversationListState.isLoading)
+                }
+                ListLoadFeedback(state: chat.conversationListState, isEmpty: chat.list.isEmpty,
+                                 retry: { more in Task { await chat.loadConversations(more: more) } }) {
+                    AppEmptyState(title: "还没有对话", explanation: "从一句话开始，小皮会把结果留在这里。", symbol: "bubble.left")
+                }
             }
             .padding(20)
         }
@@ -685,13 +751,14 @@ struct ChatDetail: View {
                     }
                     ForEach(store.state.drafts, id: \.displayID) { item in
                         VStack(alignment: .leading, spacing: 9) {
-                            MessageText(text: item.text)
+                            MessageText(text: item.text, sender: "小皮")
                             Label("正在生成", systemImage: "ellipsis").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     ForEach(store.state.pending) { item in
                         VStack(alignment: .trailing, spacing: 5) {
-                            Text(item.text).padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
+                            Text(item.text).accessibilityValue(Text("你"))
+                                .padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
                             Text(item.conflict == true ? "任务状态已变化，原请求已保留" : "待同步").font(.caption).foregroundStyle(.secondary)
                             if item.conflict == true {
                                 Button("刷新任务状态") { Task { await prepareRetry(item) } }
@@ -854,7 +921,7 @@ private struct MessageComposer: View {
         HStack(alignment: .bottom, spacing: 10) {
             TextField("和小皮说说你的安排…", text: $text, axis: .vertical)
                 .lineLimit(1...6).focused($editing).padding(.vertical, 10).padding(.leading, 8)
-                .accessibilityIdentifier("chat.input")
+                .accessibilityIdentifier("chat.input").disabled(busy)
             Button(action: send) {
                 Image(systemName: busy ? "hourglass" : "arrow.up")
                     .font(.headline).foregroundStyle(.white)
@@ -882,12 +949,12 @@ private struct MessageRow: View {
     var body: some View {
         VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 9) {
             if message.role == "user" {
-                Text(message.fallbackText).textSelection(.enabled)
+                Text(message.fallbackText).textSelection(.enabled).accessibilityValue(Text("你"))
                     .padding(.horizontal, 16).padding(.vertical, 13)
                     .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
                     .padding(.leading, 35)
             } else {
-                MessageText(text: message.fallbackText)
+                MessageText(text: message.fallbackText, sender: "小皮")
                 if message.candidateId != nil {
                     Menu {
                         Button("有用") { Task { await store.feedback(message, kind: "useful") } }

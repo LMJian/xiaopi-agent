@@ -79,6 +79,28 @@ private struct OperationFact: Decodable, Identifiable {
     let resultProvenance: String
     var id: UUID { operationId }
 }
+
+private struct CalendarReconciliation: Identifiable {
+    let fact: OperationFact
+    let event: CalendarPayload?
+    var id: UUID { fact.operationId }
+    var canResolve: Bool { fact.state == "unknown" && !fact.disputed }
+}
+
+private struct CalendarReconciliationTitle: View {
+    let item: CalendarReconciliation
+
+    var body: some View {
+        if let event = item.event {
+            Text(event.title).font(.headline)
+            Text("\(event.start.formatted()) – \(event.end.formatted())")
+                .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
+        } else {
+            Text("日历操作 \(item.id.uuidString.prefix(8))").font(.headline)
+            Text("原日程信息不可用").font(.subheadline).foregroundStyle(AppStyle.secondaryText)
+        }
+    }
+}
 private struct CommandPage: Decodable { let items: [CalendarCommand] }
 private struct StartResponse: Decodable { let operationId: UUID; let granted: Bool }
 
@@ -94,7 +116,7 @@ private struct CalendarRecord: Codable, Identifiable {
 private final class CalendarInbox: ObservableObject {
     @Published private(set) var approvals: [PendingApproval] = []
     @Published private(set) var commands: [CalendarCommand] = []
-    @Published private(set) var unresolved: [OperationFact] = []
+    @Published private(set) var unresolved: [CalendarReconciliation] = []
     @Published private(set) var records: [CalendarRecord] = []
     @Published private(set) var error: String?
     @Published private(set) var busy = false
@@ -160,14 +182,18 @@ private final class CalendarInbox: ObservableObject {
                 !records.contains { $0.id == pending.id }
             }
             let history = try decode(PermissionPage.self, await identity.productRequest("GET", "v1/approvals"))
-            var pending: [OperationFact] = []
+            var pending: [CalendarReconciliation] = []
             let ids = Set(history.items.filter { $0.state == "allowed" }.map { $0.operationId }
                           + records.map { $0.command.operationId })
             let selected = operationFilter.map { [$0] } ?? Array(ids.sorted { $0.uuidString < $1.uuidString }.prefix(32))
             for id in selected {
                 guard revision == refreshRevision, !Task.isCancelled else { return }
                 let fact = try decode(OperationFact.self, await identity.productRequest("GET", "v1/operations/" + id.uuidString.lowercased()))
-                if fact.state == "unknown" || fact.disputed { pending.append(fact) }
+                if fact.state == "unknown" || fact.disputed {
+                    let event = history.items.first { $0.operationId == id }?.arguments
+                        ?? records.first { $0.command.operationId == id }?.command.arguments
+                    pending.append(CalendarReconciliation(fact: fact, event: event))
+                }
             }
             guard revision == refreshRevision, !Task.isCancelled else { return }
             unresolved = pending.sorted { $0.id.uuidString < $1.id.uuidString }
@@ -211,18 +237,28 @@ private final class CalendarInbox: ObservableObject {
         } catch { self.error = "审批已变化或连接暂不可用，请刷新。" }
     }
 
-    func resolve(_ item: OperationFact, decision: String, note: String) async {
-        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !text.isEmpty, item.state == "unknown", !item.disputed else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let key = UUID()
-            _ = try await identity.productRequest("POST", "v1/operations/" + item.id.uuidString.lowercased() + "/resolution",
-                payload: payload(["expected_version":item.version, "decision":decision, "note":text,
-                                  "idempotency_key":key.uuidString.lowercased()]), requestID: key)
-            await refresh()
-        } catch { self.error = "操作状态已变化或暂时无法同步，请刷新后核对。" }
+    func resolve(_ item: CalendarReconciliation, decision: String, note: String, key: UUID) async throws {
+        let data = try await identity.productRequest("POST", "v1/operations/" + item.id.uuidString.lowercased() + "/resolution",
+            payload: payload(["expected_version":item.fact.version, "decision":decision, "note":note,
+                              "idempotency_key":key.uuidString.lowercased()]), requestID: key)
+        updateUnresolved(try decode(OperationFact.self, data), for: item)
+    }
+
+    func refreshResolution(_ item: CalendarReconciliation) async throws -> OperationFact {
+        let data = try await identity.productRequest("GET", "v1/operations/" + item.id.uuidString.lowercased())
+        let updated = try decode(OperationFact.self, data)
+        updateUnresolved(updated, for: item)
+        return updated
+    }
+
+    private func updateUnresolved(_ updated: OperationFact, for item: CalendarReconciliation) {
+        if let index = unresolved.firstIndex(where: { $0.id == item.id }) {
+            if updated.state == "unknown" || updated.disputed {
+                unresolved[index] = CalendarReconciliation(fact: updated, event: item.event)
+            } else {
+                unresolved.remove(at: index)
+            }
+        }
     }
 
     func perform(_ command: CalendarCommand) async {
@@ -315,8 +351,8 @@ struct ActionCenter: View {
     @StateObject private var inbox: CalendarInbox
     @State private var approval: PendingApproval?
     @State private var command: CalendarCommand?
-    @State private var resolution: OperationFact?
-    @State private var note = ""
+    @State private var resolution: CalendarReconciliation?
+    @State private var resolutionSaved = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var chat: ConversationStore
     let didChangeTasks: () -> Void
@@ -371,19 +407,25 @@ struct ActionCenter: View {
                 }
                 Button("重试回传") { Task { await inbox.retryResults() } }
             }
-            if !inbox.unresolved.isEmpty {
+            let unresolved = inbox.unresolved.filter { operationFilter == nil || $0.id == operationFilter }
+            if !unresolved.isEmpty {
                 Section("结果核对") {
-                    ForEach(inbox.unresolved.filter { operationFilter == nil || $0.operationId == operationFilter }) { fact in
-                        VStack(alignment: .leading) {
-                            Text(fact.disputed ? "设备结果与已登记结果冲突" : "日历写入结果不明确")
-                            if fact.resultProvenance == "user_confirmed" { Text("来源为用户核对").font(.caption) }
-                            if !fact.disputed {
-                                Button("已查看系统日历，登记核对结果") { note = ""; resolution = fact }
+                    ForEach(unresolved) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            CalendarReconciliationTitle(item: item)
+                            Text(item.fact.disputed ? "设备结果与已登记结果冲突" : "日历写入结果不明确")
+                            if item.fact.resultProvenance == "user_confirmed" { Text("来源为用户核对").font(.caption) }
+                            if item.canResolve {
+                                Button("已查看系统日历，登记核对结果") {
+                                    resolutionSaved = false
+                                    resolution = item
+                                }
                             }
                         }
                     }
                 }
             }
+            if resolutionSaved { InlineNotice(text: "已登记核对结果。", symbol: "checkmark.circle") }
             if let error = inbox.error { Text(error).foregroundStyle(.secondary) }
         }
     }
@@ -391,15 +433,12 @@ struct ActionCenter: View {
     var body: some View {
         NavigationStack {
             operationList
-            .alert("登记日历核对结果", isPresented: Binding(
-                get: { resolution != nil }, set: { if !$0 { resolution = nil } }
-            ), presenting: resolution) { item in
-                TextField("核对说明", text: $note)
-                Button("已写入") { let text = note; Task { await inbox.resolve(item, decision: "confirmed_done", note: text) } }
-                Button("未写入") { let text = note; Task { await inbox.resolve(item, decision: "confirmed_not_done", note: text) } }
-                Button("无法确认") { let text = note; Task { await inbox.resolve(item, decision: "uncertain", note: text) } }
-                Button("取消", role: .cancel) {}
-            } message: { _ in Text("请填写你在系统日历中核对到的情况。") }
+            .sheet(item: $resolution) { item in
+                CalendarResolutionForm(item: item, inbox: inbox) {
+                    resolutionSaved = true
+                    Task { await inbox.refresh() }
+                }
+            }
             .navigationTitle("审批与设备")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -441,6 +480,96 @@ struct ActionCenter: View {
                 Button("取消", role: .cancel) {}
             } message: { item in
                 Text("\(item.arguments.title) · \(item.arguments.start.formatted()) 到 \(item.arguments.end.formatted())")
+            }
+        }
+    }
+}
+
+private struct CalendarResolutionForm: View {
+    private enum Work: String {
+        case submitting = "正在登记"
+        case refreshing = "正在刷新核对状态"
+    }
+
+    let item: CalendarReconciliation
+    let inbox: CalendarInbox
+    let didSave: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var note = ""
+    @State private var work: Work?
+    @State private var refreshedFact: OperationFact?
+    @State private var requiresRefresh = false
+    @State private var error: String?
+    @State private var attempt: (decision: String, note: String, key: UUID)?
+
+    private var cleanNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var noteTooLong: Bool { cleanNote.utf8.count > 8192 }
+    private var currentItem: CalendarReconciliation {
+        CalendarReconciliation(fact: refreshedFact ?? item.fact, event: item.event)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("待核对的日程") { CalendarReconciliationTitle(item: item) }
+                Section("核对说明（必填）") {
+                    TextField("你在系统日历里看到了什么？", text: $note, axis: .vertical)
+                        .lineLimit(3...6).disabled(work != nil)
+                        .accessibilityIdentifier("calendar.resolution.note")
+                    if noteTooLong { InlineNotice(text: "核对说明太长，请缩短后重试。") }
+                }
+                Section("登记结果") {
+                    Button("已写入") { submit("confirmed_done") }
+                    Button("未写入") { submit("confirmed_not_done") }
+                    Button("无法确认") { submit("uncertain") }
+                }.disabled(work != nil || requiresRefresh || !currentItem.canResolve || cleanNote.isEmpty || noteTooLong)
+                if let work { ProgressView(work.rawValue) }
+                if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
+                if requiresRefresh { Button("刷新核对状态", action: refresh).disabled(work != nil) }
+                if !currentItem.canResolve { InlineNotice(text: "这项操作已更新，当前无法登记。") }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("登记日历核对结果").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(work != nil) }
+            }
+            .interactiveDismissDisabled(work != nil)
+        }
+    }
+
+    private func submit(_ decision: String) {
+        let text = cleanNote
+        guard work == nil, !requiresRefresh, currentItem.canResolve, !text.isEmpty, !noteTooLong else { return }
+        let key = attempt.flatMap { $0.decision == decision && $0.note == text ? $0.key : nil } ?? UUID()
+        attempt = (decision, text, key)
+        work = .submitting
+        error = nil
+        Task {
+            defer { work = nil }
+            do {
+                try await inbox.resolve(currentItem, decision: decision, note: text, key: key)
+                didSave()
+                dismiss()
+            } catch let failure {
+                requiresRefresh = (failure as? IdentityError)?.status == 409
+                error = productErrorText(failure)
+            }
+        }
+    }
+
+    private func refresh() {
+        guard work == nil else { return }
+        work = .refreshing
+        error = nil
+        Task {
+            defer { work = nil }
+            do {
+                let latest = try await inbox.refreshResolution(currentItem)
+                if latest.version != currentItem.fact.version { attempt = nil }
+                refreshedFact = latest
+                requiresRefresh = false
+            } catch let failure {
+                error = productErrorText(failure)
             }
         }
     }

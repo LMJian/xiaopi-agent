@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 )
 
 func TestMVPEventDeliveryHTTP(t *testing.T) {
-	a, _, user := setup(t)
+	a, runtime, user := setup(t)
 	var email string
 	require(t, pool.QueryRow(ctx, "SELECT email FROM users WHERE id=$1", user.UserID).Scan(&email))
 	login, err := testutil.SignIn(ctx, a.Pool, email)
@@ -139,6 +140,28 @@ func TestMVPEventDeliveryHTTP(t *testing.T) {
 	request("GET", "/v1/tasks/"+task.ID, userToken, nil, 200, &task)
 	if task.Lifecycle != "completed" {
 		t.Fatalf("notification task is %q", task.Lifecycle)
+	}
+	for _, query := range []string{"", "?status=ended", "?status=active", "?status=paused"} {
+		var page struct{ Items []product.Task }
+		request("GET", "/v1/tasks"+query, userToken, nil, 200, &page)
+		found := false
+		for _, item := range page.Items {
+			found = found || item.ID == task.ID
+		}
+		if want := query == "" || query == "?status=ended"; found != want {
+			t.Fatalf("task list %q: found completed task = %t, want %t", query, found, want)
+		}
+		if query == "?status=paused" && len(page.Items) != 0 {
+			t.Fatalf("expected a successful empty paused page, got %d items", len(page.Items))
+		}
+	}
+	request("GET", "/v1/tasks?status=unknown", userToken, nil, 422, nil)
+	request("GET", "/v1/tasks?status=paused", deviceToken, nil, 401, nil)
+	closed, stopRead := context.WithCancel(ctx)
+	stopRead()
+	page, err := product.New(pool, a, runtime, key).Tasks(closed, user, "", "paused")
+	if !errors.Is(err, context.Canceled) || page != nil {
+		t.Fatalf("canceled task query reported successful data: %v, %v", page, err)
 	}
 	observed := product.MessageReceipt{Message: msg.ID, Version: msg.Version, Stage: "displayed", Observed: time.Now().UnixMilli()}
 	request("POST", devicePath+"/message-receipts", deviceToken, []product.MessageReceipt{observed}, 200, nil)
