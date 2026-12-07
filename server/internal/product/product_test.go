@@ -92,8 +92,12 @@ func fixture(t *testing.T) (context.Context, *Service, Session, Session) {
 			choice := Object{"message": Object{"content": content}, "finish_reason": "stop"}
 			if len(in.Messages) > 1 && in.Messages[len(in.Messages)-1].Role == "user" && strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_CALENDAR") {
 				start := time.Date(2027, 1, 2, 8, 0, 0, 0, time.UTC).UnixMilli()
+				arguments := fmt.Sprintf(`{"title":"synthetic appointment","start_at_ms":%d,"end_at_ms":%d}`, start, start+300000)
+				if strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_CALENDAR_RFC") {
+					arguments = `{"title":"synthetic appointment","start_at_ms":"2027-01-02T23:00:00+08:00","end_at_ms":"2027-01-03T00:00:00+08:00"}`
+				}
 				choice = Object{"message": Object{"tool_calls": []Object{{"id": "call_calendar", "type": "function",
-					"function": Object{"name": "calendar_create", "arguments": fmt.Sprintf(`{"title":"synthetic appointment","start_at_ms":%d,"end_at_ms":%d}`, start, start+300000)}}}},
+					"function": Object{"name": "calendar_create", "arguments": arguments}}}},
 					"finish_reason": "tool_calls"}
 			}
 			if len(in.Messages) > 1 && in.Messages[len(in.Messages)-1].Role == "user" && strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_REMINDER") {
@@ -208,7 +212,7 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	conversation, err := s.CreateConversation(ctx, user, id())
 	check(t, err)
-	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_CALENDAR 2027年1月2日 17:30 开始，17:35 结束，使用北京时间"})
+	_, err = s.Post(ctx, user, conversation.ID, PostMessage{ClientID: id(), Content: "TEST_CALENDAR_RFC 请创建日程「测试日程」，从 2027-01-02T23:00:00+08:00 到 2027-01-03T00:00:00+08:00。"})
 	check(t, err)
 	work(t, ctx, s, "agent-shared", s.Main)
 	approvals, err := s.Approvals(ctx, user, "pending", "")
@@ -219,9 +223,10 @@ func TestMVPCalendarPermissionAndDelivery(t *testing.T) {
 	}
 	var args CalendarArguments
 	check(t, json.Unmarshal(items[0].Arguments, &args))
-	want := time.Date(2027, 1, 2, 9, 30, 0, 0, time.UTC).UnixMilli()
-	if args.Start != want || args.End != want+300000 {
-		t.Fatalf("expected timestamps from the user message, got %#v", args)
+	wantStart := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC).UnixMilli()
+	wantEnd := time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC).UnixMilli()
+	if args.Start != wantStart || args.End != wantEnd {
+		t.Fatalf("expected midnight end on the next local day, got %#v", args)
 	}
 	before, err := s.Commands(ctx, device)
 	check(t, err)
