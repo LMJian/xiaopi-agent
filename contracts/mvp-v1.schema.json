@@ -360,6 +360,10 @@
             "type": "string"
           },
           "maxItems": 100
+        },
+        "receipt_seq": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -368,7 +372,8 @@
         "revision",
         "config_digest",
         "upserts",
-        "removed_watch_keys"
+        "removed_watch_keys",
+        "receipt_seq"
       ],
       "additionalProperties": false
     },
@@ -385,18 +390,27 @@
         },
         "config_revision": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 1
         },
         "occurred_at_ms": {
           "type": "integer",
           "minimum": 0
         },
         "window_key": {
-          "type": "string"
+          "type": "string",
+          "format": "date"
         },
         "data": {
           "type": "object",
-          "maxProperties": 16
+          "properties": {
+            "matched": {
+              "const": true
+            }
+          },
+          "required": [
+            "matched"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -646,13 +660,43 @@
         },
         "reason": {
           "type": "string"
+        },
+        "input_message_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "retry_of_run_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "recovery": {
+          "enum": [
+            "sync",
+            "retry_reply",
+            "retry_publication",
+            "review_operation",
+            "review_suggestion",
+            "none"
+          ]
+        },
+        "action": {
+          "$ref": "#/$defs/ConversationAction"
         }
       },
       "required": [
         "run_id",
         "run_version",
         "state",
-        "publication_state"
+        "publication_state",
+        "input_message_id",
+        "retry_of_run_id",
+        "recovery"
       ],
       "additionalProperties": false
     },
@@ -938,6 +982,12 @@
         "idempotency_key": {
           "type": "string",
           "format": "uuid"
+        },
+        "calendar_arguments": {
+          "$ref": "#/$defs/CalendarArguments"
+        },
+        "reminder_arguments": {
+          "$ref": "#/$defs/ReminderApprovalArguments"
         }
       },
       "required": [
@@ -1175,6 +1225,9 @@
         },
         "next_cursor": {
           "type": "string"
+        },
+        "calendar_draft": {
+          "$ref": "#/$defs/CalendarInputDraft"
         }
       },
       "required": [
@@ -1677,26 +1730,7 @@
         "arguments": {
           "oneOf": [
             {
-              "type": "object",
-              "properties": {
-                "title": {
-                  "type": "string"
-                },
-                "start_at_ms": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "end_at_ms": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              },
-              "required": [
-                "title",
-                "start_at_ms",
-                "end_at_ms"
-              ],
-              "additionalProperties": false
+              "$ref": "#/$defs/CalendarArguments"
             },
             {
               "$ref": "#/$defs/CreateTask"
@@ -2584,6 +2618,16 @@
             "null"
           ],
           "format": "uuid"
+        },
+        "device_trigger": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -2591,7 +2635,8 @@
         "stage",
         "allowed_actions",
         "latest_occurrence",
-        "result_message_id"
+        "result_message_id",
+        "device_trigger"
       ],
       "additionalProperties": false
     },
@@ -3107,6 +3152,271 @@
       },
       "required": [
         "payload"
+      ],
+      "additionalProperties": false
+    },
+    "CalendarArguments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "start_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "time_zone": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "title",
+        "start_at_ms",
+        "end_at_ms",
+        "time_zone"
+      ]
+    },
+    "DeviceEventResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "accepted",
+            "duplicate",
+            "rejected"
+          ]
+        },
+        "code": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "matched_subscriptions": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "retryable"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "accepted",
+                  "duplicate"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "matched_subscriptions"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "matched_subscriptions"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "DeviceEventResults": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/DeviceEventResult"
+      }
+    },
+    "RetryReplyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "RetryReplyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {},
+      "required": []
+    },
+    "DeviceTrigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "dispatch_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "skipped",
+            "running",
+            "failed",
+            "published",
+            "displayed"
+          ]
+        }
+      },
+      "required": [
+        "event_id",
+        "dispatch_id",
+        "updated_at_ms",
+        "state"
+      ]
+    },
+    "CalendarInputDraft": {
+      "type": "object",
+      "properties": {
+        "source_message_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fields": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "end_date": {
+              "type": "string"
+            },
+            "start_local": {
+              "type": "string"
+            },
+            "end_local": {
+              "type": "string"
+            },
+            "time_zone": {
+              "type": "string"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "missing_fields": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "title",
+              "start_local",
+              "end_local",
+              "time_zone"
+            ]
+          }
+        },
+        "invalid_fields": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "title",
+              "start_local",
+              "end_local",
+              "time_zone"
+            ]
+          }
+        }
+      },
+      "required": [
+        "source_message_id",
+        "version",
+        "expires_at_ms",
+        "fields",
+        "missing_fields",
+        "invalid_fields"
+      ],
+      "additionalProperties": false
+    },
+    "ConversationAction": {
+      "type": "object",
+      "properties": {
+        "approval": {
+          "$ref": "#/$defs/Approval"
+        },
+        "operation": {
+          "$ref": "#/$defs/Operation"
+        },
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "approval",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "ReminderApprovalArguments": {
+      "type": "object",
+      "properties": {
+        "instruction": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rule": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "instruction",
+        "expires_at_ms",
+        "rule"
       ],
       "additionalProperties": false
     }

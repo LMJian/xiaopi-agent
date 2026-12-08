@@ -13,6 +13,9 @@ extension ProductTask {
         detail.allowedActions.contains(action)
     }
     var canRetryCompute: Bool { allows("retry_compute") }
+    var needsAttention: Bool {
+        ["awaiting_approval", "waiting_device", "needs_reconciliation", "publication_failed", "blocked"].contains(detail.stage)
+    }
 }
 
 private enum TaskListStatus: String {
@@ -25,10 +28,22 @@ private final class TaskListStore: ObservableObject {
     @Published private(set) var listState: ListLoadState = .idle
     @Published private(set) var cursor: String?
     @Published private(set) var status: TaskListStatus = .active
+    @Published private(set) var pending: [PendingApproval] = []
     private var generation = UUID()
     let identity: IdentityStore
 
     init(identity: IdentityStore) { self.identity = identity }
+
+    func loadPending() async {
+        do {
+            let data = try await identity.productRequest("GET", "v1/approvals?state=pending")
+            try Task.checkCancellation()
+            struct Page: Decodable { let items: [PendingApproval] }
+            pending = try productDecode(Page.self, from: data).items.filter { $0.reminder != nil }
+        } catch {
+            if !Task.isCancelled { pending = [] }
+        }
+    }
 
     func select(_ status: TaskListStatus) {
         guard self.status != status else { return }
@@ -72,6 +87,8 @@ struct TasksHome: View {
     @StateObject private var store: TaskListStore
     @State private var create = false
     @State private var actions = false
+    @State private var approval: PendingApproval?
+    @EnvironmentObject private var deviceRules: DeviceRules
     @Environment(\.scenePhase) private var scene
 
     init(identity: IdentityStore, chat: ConversationStore, account: UUID, didChangeTasks: @escaping () -> Void) {
@@ -93,40 +110,35 @@ struct TasksHome: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                PageHeading(title: "帮你跟进", subtitle: "想做的事，都有清楚的下一步。")
-                Button { actions = true } label: {
-                    AppCard { FeatureLabel(title: "待处理事项", subtitle: "审批、原设备执行与结果核对", symbol: "checkmark.bubble") }
-                }.buttonStyle(.plain)
-                NavigationLink {
-                    GoalsHome(identity: identity, chat: chat, account: account)
-                } label: {
-                    AppCard { FeatureLabel(title: "长期目标", subtitle: "四周只读回顾与周期进度", symbol: "flag") }
-                }.buttonStyle(.plain)
+                if store.status == .active {
+                    let attention = store.items.filter(\.needsAttention)
+                    if !attention.isEmpty || !store.pending.isEmpty {
+                        Text("需要你处理").font(.headline)
+                        ForEach(attention) { task in taskRow(task) }
+                        ForEach(store.pending) { item in
+                            Button { approval = item } label: {
+                                AppCard { FeatureLabel(title: item.title, subtitle: "等你确认", symbol: "checkmark.bubble") }
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
                 Picker("任务状态", selection: Binding(get: { store.status }, set: { store.select($0) })) {
                     Text("进行中").tag(TaskListStatus.active)
                     Text("已暂停").tag(TaskListStatus.paused)
                     Text("已结束").tag(TaskListStatus.ended)
                 }.pickerStyle(.segmented)
-                ForEach(store.items) { task in
-                    NavigationLink {
-                        TaskDetail(task: task, identity: identity, chat: chat, account: account) {
-                            Task { await store.load(); didChangeTasks() }
-                        }
-                    } label: {
-                        AppCard {
-                            Text(task.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
-                            if let rule = task.rule {
-                                Text(rule.descriptionText).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                            StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
-                        }
-                    }.buttonStyle(.plain).accessibilityIdentifier("tasks.row." + task.id.uuidString.lowercased())
-                }
+                ForEach(store.items.filter { store.status != .active || !$0.needsAttention }) { task in taskRow(task) }
                 if store.cursor != nil && !store.listState.hasPageRetry {
                     Button("加载更多任务") { Task { await store.load(more: true) } }.disabled(store.listState.isLoading)
                 }
                 ListLoadFeedback(state: store.listState, isEmpty: store.items.isEmpty, retry: { more in Task { await store.load(more: more) } }) {
                     AppEmptyState(title: emptyState.title, explanation: emptyState.explanation, symbol: "checkmark.square")
+                }
+                Button("待处理事项", systemImage: "checkmark.bubble") { actions = true }
+                NavigationLink {
+                    GoalsHome(identity: identity, chat: chat, account: account)
+                } label: {
+                    Label("长期目标", systemImage: "flag")
                 }
             }
             .padding(20)
@@ -135,13 +147,72 @@ struct TasksHome: View {
         .navigationTitle("任务").navigationBarTitleDisplayMode(.inline)
         .toolbar { Button { create = true } label: { Image(systemName: "plus") }.accessibilityLabel("创建条件提醒") }
         .sheet(isPresented: $create) {
-            TaskCreationFlow(identity: identity, chat: chat) {
+            EventTaskForm(identity: identity, chat: chat, conversation: chat.selected) {
                 Task { await store.load(); didChangeTasks() }
             }
         }
-        .sheet(isPresented: $actions) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChangeTasks) }
-        .task(id: scene == .active ? store.status : nil) { if scene == .active { await store.load() } }
-        .refreshable { await store.load() }
+        .sheet(isPresented: $actions, onDismiss: reload) { ActionCenter(chat: chat, didChangeTasks: didChangeTasks) }
+        .sheet(item: $approval, onDismiss: reload) { item in
+            ActionCenter(chat: chat, didChangeTasks: didChangeTasks, operationFilter: item.operationId)
+        }
+        .task(id: scene == .active ? store.status : nil) {
+            if scene == .active {
+                async let pending: Void = store.loadPending()
+                await store.load()
+                await pending
+            }
+        }
+        .refreshable { await store.load(); await store.loadPending() }
+    }
+
+    private func reload() { Task { await store.load(); await store.loadPending() } }
+
+    private func taskRow(_ task: ProductTask) -> some View {
+        NavigationLink {
+            TaskDetail(task: task, identity: identity, chat: chat, account: account) {
+                reload()
+                didChangeTasks()
+            }
+        } label: {
+            AppCard {
+                Text(task.title).font(.headline).foregroundStyle(.primary)
+                if let rule = task.rule {
+                    Text(rule.descriptionText).font(.subheadline).foregroundStyle(.secondary)
+                }
+                if let status = triggerText(task.detail.deviceTrigger?.state), !task.needsAttention {
+                    Label(status, systemImage: "bell").font(.subheadline)
+                } else {
+                    StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
+                    if let rule = task.rule, !task.ended, task.intentState == "active",
+                       task.originDeviceId == identity.snapshot?.deviceID,
+                       let watch = deviceRules.watches.first(where: { $0.rule == rule }),
+                       let diagnosis = deviceRules.diagnoses[watch.id] {
+                        if let status = diagnosis.eventStatus ?? diagnosis.healthStatus ?? diagnosis.locationStatus {
+                            Text(status).font(.subheadline)
+                        }
+                        if let count = diagnosis.steps,
+                           let goal = rule.conditions.first(where: { $0.kind == "health.daily_steps" })?.value {
+                            Text("今天 \(count.formatted(.number.precision(.fractionLength(0)))) / \(goal.formatted()) 步")
+                                .font(.subheadline)
+                        }
+                        Text("最近检查 " + diagnosis.checkedAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }.buttonStyle(.plain).accessibilityIdentifier("tasks.row." + task.id.uuidString.lowercased())
+    }
+}
+
+private func triggerText(_ state: String?) -> String? {
+    switch state {
+    case "queued": "条件已满足，等待发送提醒"
+    case "running": "正在准备提醒"
+    case "skipped": "本次条件命中未执行"
+    case "failed": "本次提醒未送出"
+    case "published": "提醒消息已发布"
+    case "displayed": "提醒已在设备展示"
+    default: nil
     }
 }
 
@@ -152,56 +223,6 @@ extension WatchRule {
             if leaf.kind == "location.entered" && leaf.placeRef == "home" { return "进入家附近" }
             return "条件暂不可识别"
         }.joined(separator: "，且")
-    }
-}
-
-private struct TaskCreationFlow: View {
-    let identity: IdentityStore
-    @ObservedObject var chat: ConversationStore
-    let didSave: () -> Void
-    @State private var conversation: UUID?
-    @State private var creating = false
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        Group {
-            if let conversation {
-                EventTaskForm(identity: identity, conversation: conversation, didSave: didSave)
-            } else {
-                NavigationStack {
-                    List {
-                        Section {
-                            Text("提醒结果会发送到你选择的对话。")
-                                .foregroundStyle(.secondary)
-                            Button("为提醒新建对话") {
-                                guard !creating else { return }
-                                creating = true
-                                Task { conversation = await chat.create(); creating = false }
-                            }
-                            .disabled(creating)
-                        }
-                        Section("选择已有对话") {
-                            ForEach(chat.list) { item in
-                                Button(item.title ?? "新对话") { conversation = item.id }
-                            }
-                            if chat.hasMoreConversations && !chat.conversationListState.hasPageRetry {
-                                Button("加载更多") { Task { await chat.loadMoreConversations() } }
-                                    .disabled(chat.conversationListState.isLoading)
-                            }
-                            ListLoadFeedback(state: chat.conversationListState, isEmpty: chat.list.isEmpty,
-                                             retry: { more in Task { await chat.loadConversations(more: more) } }) {
-                                Text("还没有可选的对话。")
-                            }
-                        }
-                        if let error = chat.error { Text(error).foregroundStyle(.secondary) }
-                    }
-                    .navigationTitle("提醒发到哪里")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-                    .task { await chat.refreshList() }
-                }
-            }
-        }
     }
 }
 
@@ -232,6 +253,7 @@ struct TaskDetail: View {
     @State private var updatedAt: Date?
     @State private var showingCache = false
     @Environment(\.scenePhase) private var scene
+    @EnvironmentObject private var deviceRules: DeviceRules
 
     var body: some View {
         ScrollView {
@@ -257,6 +279,41 @@ struct TaskDetail: View {
                         Text("提醒条件").font(.headline)
                         Text(rule.descriptionText)
                         LabeledContent("时区", value: rule.window.timeZone).font(.subheadline)
+                        if task.originDeviceId == identity.snapshot?.deviceID {
+                            if let watch = deviceRules.watches.first(where: { $0.rule == rule }) {
+                                RuleDiagnosisRows(watch: watch, deviceRules: deviceRules)
+                                    .font(.subheadline)
+                                if deviceRules.diagnoses[watch.id]?.healthStatus == "暂无可读步数" {
+                                    Text("可在健康 App 检查小皮的步数读取权限。").font(.caption)
+                                    Button("设置步数权限") { Task { await deviceRules.authorizeHealth() } }
+                                }
+                                if rule.conditions.contains(where: { $0.kind == "location.entered" }), !deviceRules.homeReady {
+                                    Text(deviceRules.homeSetupStatus).font(.caption)
+                                    if !deviceRules.locationReady { Button("设置定位权限") { deviceRules.authorizeLocation() } }
+                                    Button("将当前位置设为家") { deviceRules.setHome() }.disabled(!deviceRules.locationReady)
+                                }
+                            } else {
+                                Text("这台 iPhone 尚未收到对应的监听规则。")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Button("立即检查") {
+                                Task {
+                                    await deviceRules.checkNow()
+                                    await reload()
+                                }
+                            }
+                            .accessibilityIdentifier("task.checkDeviceRule")
+                        }
+                    }
+                }
+                if let trigger = task.detail.deviceTrigger {
+                    AppCard {
+                        let status = ["queued": "服务已接收，等待执行", "skipped": "本次事件未执行",
+                                      "running": "任务正在处理", "failed": "本次任务未完成",
+                                      "published": "提醒消息已发布", "displayed": "提醒已在设备展示"]
+                        LabeledContent("最近触发", value: status[trigger.state] ?? "状态待确认")
+                            .accessibilityIdentifier("task.deviceTrigger")
+                        Text(date(trigger.updatedAtMs)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 AppCard {
@@ -326,7 +383,7 @@ struct TaskDetail: View {
         .onDisappear { generation = UUID() }
         .refreshable { await reload() }
         .sheet(isPresented: $editing) { TaskEditForm(task: task, identity: identity) { Task { await reload() }; didChange() } }
-        .sheet(isPresented: $actions, onDismiss: { Task { await reload(); didChange() } }) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChange, operationFilter: task.detail.latestOccurrence?.operationId) }
+        .sheet(isPresented: $actions, onDismiss: { Task { await reload(); didChange() } }) { ActionCenter(chat: chat, didChangeTasks: didChange, operationFilter: task.detail.latestOccurrence?.operationId) }
         .confirmationDialog("取消这项任务？", isPresented: $confirmCancel) {
             Button("取消任务", role: .destructive) { Task { await command("cancel") } }
         } message: { Text("未开始的工作会按现有规则撤销，已开始的日历操作仍需核对实际结果。") }

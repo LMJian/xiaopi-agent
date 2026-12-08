@@ -33,6 +33,10 @@ struct RunStatus: Codable, Identifiable {
     let runVersion: Int64
     let state: String
     let publicationState: String
+    let inputMessageId: UUID?
+    let retryOfRunId: UUID?
+    let reason: String?
+    let recovery: String
     var id: UUID { runId }
     var displayID: String { "run." + runId.uuidString.lowercased() }
 }
@@ -46,12 +50,31 @@ struct DraftStatus: Codable, Identifiable {
     var id: UUID { runId }
     var displayID: String { "draft." + runId.uuidString.lowercased() }
 }
+struct ConversationAction: Decodable {
+    let approval: PendingApproval
+    let operation: OperationFact
+    let taskId: UUID?
+}
+
+private struct ConversationRunSnapshot: Decodable {
+    let run: RunStatus
+    let action: ConversationAction?
+
+    init(from decoder: Decoder) throws {
+        run = try RunStatus(from: decoder)
+        action = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(ConversationAction.self, forKey: .action)
+    }
+
+    private enum CodingKeys: String, CodingKey { case action }
+}
+
 private struct ConversationPage: Decodable {
     let snapshotSeq: Int64
     let contextVersion: Int64
     let messages: [ChatMessage]
-    let runs: [RunStatus]
+    let runs: [ConversationRunSnapshot]
     let draftSnapshots: [DraftStatus]
+    let calendarDraft: CalendarInputDraft?
     let nextCursor: String?
 }
 
@@ -80,6 +103,14 @@ struct TaskDetailState: Codable {
     let allowedActions: [String]
     let latestOccurrence: TaskAttemptDetail?
     let resultMessageId: UUID?
+    let deviceTrigger: DeviceTriggerStatus?
+}
+
+struct DeviceTriggerStatus: Codable, Equatable {
+    let eventId: UUID
+    let dispatchId: UUID
+    let updatedAtMs: Int64
+    let state: String
 }
 
 struct TaskContinuationPayload: Codable {
@@ -162,6 +193,9 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var list: [ConversationItem] = []
     @Published private(set) var selected: UUID?
     @Published private(set) var state = LocalConversation()
+    @Published private(set) var actionCards: [UUID: ConversationAction] = [:]
+    @Published private(set) var calendarDraft: CalendarInputDraft?
+    @Published private(set) var retryingRun: UUID?
     @Published private(set) var error: String?
     @Published private(set) var approvalListRevision = 0
     @Published private(set) var hasMoreConversations = false
@@ -173,12 +207,14 @@ final class ConversationStore: ObservableObject {
     private let account: UUID
     private let directory: URL
     private let presentations: PresentationOutbox
+    let calendarInbox: CalendarInbox
 
     init(identity: IdentityStore, account: UUID) {
         self.identity = identity
         self.account = account
         directory = identity.localProductDirectory(account)
         presentations = PresentationOutbox(identity: identity, account: account)
+        calendarInbox = CalendarInbox(identity: identity, account: account)
     }
 
     private func url(_ uuid: UUID) -> URL {
@@ -250,6 +286,12 @@ final class ConversationStore: ObservableObject {
         return try decode(ConversationItem.self, data)
     }
 
+    func createReminderConversation(_ id: UUID) async throws -> UUID {
+        let added = try await createConversation(id)
+        if !list.contains(where: { $0.id == added.id }) { list.insert(added, at: 0) }
+        return added.id
+    }
+
     @discardableResult
     func create() async -> UUID? {
         do {
@@ -284,6 +326,8 @@ final class ConversationStore: ObservableObject {
     func select(_ uuid: UUID) {
         if selected == uuid { return }
         selected = uuid
+        actionCards = [:]
+        calendarDraft = nil
         do {
             state = try cached(uuid)
         } catch {
@@ -430,7 +474,7 @@ final class ConversationStore: ObservableObject {
             let retained = after.map { offset in state.messages.prefix { $0.seq <= offset } } ?? []
             next.messages = Array(retained) + messages + newerSupplements
             next.pending.removeAll { committed.contains($0.id) }
-            next.runs = saved.runs.map { newer in
+            next.runs = saved.runs.map(\.run).map { newer in
                 let older = state.runs.first(where: { $0.id == newer.id })
                 return (older?.runVersion ?? 0) > newer.runVersion ? older ?? newer : newer
             }
@@ -439,6 +483,15 @@ final class ConversationStore: ObservableObject {
             next.cursor = saved.snapshotSeq
             next.contextVersion = saved.contextVersion
             try persist(next, for: uuid)
+            actionCards = Dictionary(uniqueKeysWithValues: saved.runs.compactMap { item in
+                guard let action = item.action else { return nil }
+                if sameContext, let previous = actionCards[item.run.id], previous.operation.id == action.operation.id,
+                   previous.operation.version > action.operation.version {
+                    return (item.run.id, previous)
+                }
+                return (item.run.id, action)
+            })
+            calendarDraft = saved.calendarDraft
             state = next
             presentations.record(messages.filter { $0.role == "assistant" }.map { receipt($0, stage: "stored") })
             error = nil
@@ -469,6 +522,41 @@ final class ConversationStore: ObservableObject {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+    }
+
+    func retryReply(_ run: RunStatus, in conversation: UUID) async {
+        guard selected == conversation, retryingRun == nil else { return }
+        retryingRun = run.id
+        defer { retryingRun = nil }
+        do {
+            let path = "v1/conversations/\(conversation.uuidString.lowercased())/runs/\(run.id.uuidString.lowercased())/retry"
+            _ = try await identity.productRequest("POST", path, payload: Data("{}".utf8))
+            await refresh()
+        } catch {
+            await refresh()
+            report(error)
+        }
+    }
+
+    func taskForRecovery(_ run: RunStatus, in conversation: UUID) async -> ProductTask? {
+        var cursor: String?
+        for _ in 0..<4 {
+            do {
+                let path = "v1/tasks" + (cursor.map { "?cursor=" + $0 } ?? "")
+                let data = try await identity.productRequest("GET", path)
+                struct OperationPage: Decodable { let items: [ProductTask]; let nextCursor: String? }
+                let page = try productDecode(OperationPage.self, from: data)
+                if let task = page.items.first(where: { $0.conversationId == conversation && $0.latestRunId == run.id }) {
+                    return task
+                }
+                guard let next = page.nextCursor, next != cursor else { return nil }
+                cursor = next
+            } catch {
+                report(error)
+                return nil
+            }
+        }
+        return nil
     }
 
     func supplement(_ locator: MessageLocator) async {
@@ -549,7 +637,11 @@ final class ConversationStore: ObservableObject {
                 next.runs = []
                 next.drafts = []
                 next.contextVersion = cleared.version
-                if isSelected { state = next }
+                if isSelected {
+                    actionCards = [:]
+                    calendarDraft = nil
+                    state = next
+                }
                 try persist(next, for: uuid)
             }
             NotificationCenter.default.post(name: .xiaopiSourcesChanged, object: SourceInvalidation(account: account, memory: nil, conversation: uuid))
@@ -561,6 +653,8 @@ final class ConversationStore: ObservableObject {
 
     func eraseLocal() {
         try? FileManager.default.removeItem(at: directory)
+        actionCards = [:]
+        calendarDraft = nil
         state = LocalConversation()
     }
 
@@ -649,7 +743,7 @@ struct ChatHome: View {
             }
         }
         .sheet(isPresented: $history) { NavigationStack { BusinessHome(chat: chat, identity: identity, didChangeTasks: didChangeTasks) } }
-        .sheet(isPresented: $actions) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: didChangeTasks) }
+        .sheet(isPresented: $actions) { ActionCenter(chat: chat, didChangeTasks: didChangeTasks) }
     }
 }
 
@@ -730,7 +824,10 @@ struct ChatDetail: View {
     @State private var retryContext: TaskChatContext?
     @State private var taskError: String?
     @State private var taskActions = false
+    @State private var recoveryTask: ProductTask?
+    @State private var recoveryPreferences = false
     @State private var taskRequest = UUID()
+    @State private var editingDraft = false
     @Environment(\.scenePhase) private var scene
 
     private var currentTaskContext: TaskChatContext? {
@@ -748,6 +845,28 @@ struct ChatDetail: View {
                     ForEach(store.state.messages) { message in
                         MessageRow(message: message, store: store)
                             .onAppear { if scene == .active { store.displayed(message) } }
+                        if let calendar = store.calendarDraft, calendar.sourceMessageId == message.id, !calendar.isExpired {
+                            AppCard {
+                                Text(calendar.fields.title ?? "日程草稿").font(.headline)
+                                if let date = calendar.fields.date {
+                                    Text([date, calendar.fields.startLocal, calendar.fields.endDate,
+                                          calendar.fields.endLocal, calendar.fields.timeZone].compactMap { $0 }.joined(separator: " · "))
+                                        .font(.subheadline)
+                                }
+                                Text("需要补充或检查" + calendar.needs).foregroundStyle(.secondary)
+                                Button("补充日程") { editingDraft = true }.buttonStyle(.bordered)
+                            }
+                        }
+                        if let run = store.state.runs.first(where: { $0.inputMessageId == message.id }) {
+                            if let action = store.actionCards[run.id] {
+                                ConversationActionCard(action: action, inbox: store.calendarInbox, identity: identity,
+                                                       refresh: { await store.refresh() }, didChangeTasks: didChangeTasks)
+                                    .id(action.operation.id)
+                            }
+                            if store.actionCards[run.id]?.approval.supported != true || run.recovery == "retry_publication" {
+                                responseStatus(run)
+                            }
+                        }
                     }
                     ForEach(store.state.drafts, id: \.displayID) { item in
                         VStack(alignment: .leading, spacing: 9) {
@@ -767,23 +886,8 @@ struct ChatDetail: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    let endedRuns = store.state.runs.filter { $0.state == "failed" || $0.state == "canceled" }
-                    let activeRuns = store.state.runs.filter { !["succeeded", "failed", "canceled"].contains($0.state) }
-                    ForEach(endedRuns + activeRuns, id: \.displayID) { run in
-                        if run.state == "failed" || run.state == "canceled" {
-                            InlineNotice(text: run.state == "failed" ? "这次回复未完成。内容已保留，可查看任务或重试同步。" : "这次回复已取消。")
-                                .accessibilityIdentifier("chat.run." + run.id.uuidString.lowercased() + "." + run.state)
-                        } else {
-                            AppCard {
-                                HStack {
-                                    ProgressView()
-                                    Text(["waiting_approval": "等你确认", "waiting_device": "等待原 iPhone 执行", "waiting_result": "正在等待设备结果"][run.state] ?? "正在处理")
-                                        .font(.subheadline)
-                                }
-                                Button("取消这次回复") { Task { await store.cancel(run) } }.font(.subheadline)
-                                    .accessibilityIdentifier("chat.cancel." + run.id.uuidString.lowercased())
-                            }
-                        }
+                    ForEach(store.state.runs.filter { $0.inputMessageId == nil && !["succeeded", "failed", "canceled"].contains($0.state) }) { run in
+                        responseStatus(run)
                     }
                     if let error = store.error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
                     Color.clear.frame(height: 1).id("latest")
@@ -842,14 +946,24 @@ struct ChatDetail: View {
                         }
                     }
                     Button("创建条件提醒", systemImage: "checkmark.square") { newTask = true }
-                    Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush() } }
+                    Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush(); await store.refresh() } }
                     Button("清除对话历史", systemImage: "trash", role: .destructive) { confirmDelete = true }
                 } label: { Image(systemName: "ellipsis.circle") }
                 .accessibilityLabel("对话选项")
             }
         }
         .sheet(isPresented: $taskActions) {
-            if let account = identity.snapshot?.userID { ActionCenter(identity: identity, account: account, chat: store, didChangeTasks: didChangeTasks) }
+            ActionCenter(chat: store, didChangeTasks: didChangeTasks)
+        }
+        .sheet(item: $recoveryTask) { task in
+            if let account = identity.snapshot?.userID {
+                NavigationStack {
+                    TaskDetail(task: task, identity: identity, chat: store, account: account, didChange: didChangeTasks)
+                }
+            }
+        }
+        .sheet(isPresented: $recoveryPreferences) {
+            NavigationStack { MemoryPanel(identity: identity, chat: store) }
         }
         .confirmationDialog("任务状态已刷新，按当前版本重新提交？", isPresented: Binding(get: { retryContext != nil }, set: { if !$0 { retryContext = nil; retryItem = nil } })) {
             if let item = retryItem, let context = retryContext {
@@ -860,7 +974,19 @@ struct ChatDetail: View {
                 Text("任务版本 \(context.continuation.expectedTaskVersion)，操作版本 \(context.continuation.expectedOperationVersion.map(String.init) ?? "无")。原截止 \(Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted())。发送内容保持原文。")
             }
         }
-        .sheet(isPresented: $newTask) { EventTaskForm(identity: identity, conversation: conversation, didSave: didChangeTasks) }
+        .sheet(isPresented: $newTask) { EventTaskForm(identity: identity, chat: store, conversation: conversation, didSave: didChangeTasks) }
+        .sheet(isPresented: $editingDraft) {
+            if let calendar = store.calendarDraft {
+                CalendarDraftEditor(draft: calendar) { text in
+                    guard !calendar.isExpired,
+                          store.calendarDraft?.sourceMessageId == calendar.sourceMessageId,
+                          store.calendarDraft?.version == calendar.version,
+                          store.enqueue(text, in: conversation, taskContext: nil) else { return false }
+                    Task { await store.flush() }
+                    return true
+                }
+            }
+        }
         .confirmationDialog("清除对话历史？", isPresented: $confirmDelete) {
             Button("清除历史", role: .destructive) { Task { await store.clearHistory() } }
         } message: { Text("相关来源记忆与旧上下文会失效，已独立确认的任务会保留。") }
@@ -873,6 +999,63 @@ struct ChatDetail: View {
         }
     }
     @discardableResult
+    @ViewBuilder
+    private func responseStatus(_ run: RunStatus) -> some View {
+        if run.state == "failed" || run.publicationState == "failed" || run.state == "canceled" {
+            AppCard {
+                let explanation = switch run.recovery {
+                case "retry_publication": "回复已生成，等待同步"
+                case "review_operation": "请核对原设备操作的结果"
+                case "review_suggestion": "偏好候选已保留，等待确认"
+                default: run.state == "canceled" ? "这次回复已取消。" :
+                    (run.reason == "result_unresolved" ? "回复生成中断，原消息已保留。" : "这次回复未完成，原消息已保留。")
+                }
+                Text(explanation).font(.subheadline).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("chat.run." + run.id.uuidString.lowercased() + "." + run.state)
+                switch run.recovery {
+                case "retry_reply", "retry_publication":
+                    Button(run.recovery == "retry_reply" ? "重试回复" : "重新同步回复") {
+                        Task { await store.retryReply(run, in: conversation) }
+                    }
+                    .disabled(store.retryingRun != nil)
+                    .accessibilityIdentifier("chat.recover.\(run.recovery)")
+                case "review_operation":
+                    Button("核对日历") {
+                        Task {
+                            if let task = await store.taskForRecovery(run, in: conversation) {
+                                recoveryTask = task
+                            } else {
+                                taskActions = true
+                            }
+                        }
+                    }
+                case "review_suggestion":
+                    Button("查看待确认偏好") { recoveryPreferences = true }
+                case "sync":
+                    Button("重新同步") { Task { await store.refresh() } }
+                default:
+                    EmptyView()
+                }
+            }
+        } else if run.state != "succeeded" || run.publicationState == "pending" {
+            AppCard {
+                HStack {
+                    ProgressView()
+                    Text(["waiting_approval": "等你确认", "waiting_device": "等待原 iPhone 执行", "waiting_result": "正在等待设备结果"][run.state] ??
+                         (run.state == "succeeded" ? "正在同步回复" : "正在处理"))
+                        .font(.subheadline)
+                }
+                if run.state == "waiting_approval" {
+                    Button("查看待确认事项") { taskActions = true }.font(.subheadline)
+                }
+                if run.state != "succeeded" {
+                    Button("取消这次回复") { Task { await store.cancel(run) } }.font(.subheadline)
+                        .accessibilityIdentifier("chat.cancel." + run.id.uuidString.lowercased())
+                }
+            }
+        }
+    }
+
     private func refreshTaskContext(_ context: TaskChatContext) async -> TaskChatContext? {
         let request = UUID()
         taskRequest = request

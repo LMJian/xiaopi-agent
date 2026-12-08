@@ -17,19 +17,30 @@ import (
 )
 
 type CalendarArguments struct {
-	Title string `json:"title"`
-	Start int64  `json:"start_at_ms"`
-	End   int64  `json:"end_at_ms"`
+	Title    string `json:"title"`
+	Start    int64  `json:"start_at_ms"`
+	End      int64  `json:"end_at_ms"`
+	TimeZone string `json:"time_zone"`
 }
 
 func (c CalendarArguments) valid() bool {
-	return strings.TrimSpace(c.Title) != "" && len(c.Title) <= 240 && c.Start > 0 && c.End > c.Start && c.End-c.Start <= int64((24*time.Hour)/time.Millisecond)
+	_, zoneErr := calendarLocation(c.TimeZone)
+	return c.TimeZone != "" && zoneErr == nil && strings.TrimSpace(c.Title) != "" && len(c.Title) <= 240 &&
+		c.Start > 0 && c.End > c.Start && c.End-c.Start <= int64((24*time.Hour)/time.Millisecond)
 }
 
 type Decision struct {
-	Version int64  `json:"expected_version"`
-	Choice  string `json:"decision"`
-	Key     string `json:"idempotency_key"`
+	Version           int64                      `json:"expected_version"`
+	Choice            string                     `json:"decision"`
+	Key               string                     `json:"idempotency_key"`
+	CalendarArguments *CalendarArguments         `json:"calendar_arguments,omitempty"`
+	ReminderArguments *ReminderApprovalArguments `json:"reminder_arguments,omitempty"`
+}
+
+type ReminderApprovalArguments struct {
+	Instruction string `json:"instruction"`
+	Expires     int64  `json:"expires_at_ms"`
+	Rule        *Rule  `json:"rule"`
 }
 type Operation struct {
 	ID         string `json:"operation_id"`
@@ -168,6 +179,10 @@ func (s *Service) proposeAction(ctx context.Context, l jobs.Lease, wait, action 
 			proposal.Key = operation
 			args = proposal
 		}
+		draft, fromDraft := args.(calendarProposal)
+		if fromDraft {
+			args = draft.arguments
+		}
 		hash := hex.EncodeToString(digest(args))
 		if existing != "" {
 			if existingAction != action || existingHash != hash {
@@ -176,6 +191,21 @@ func (s *Service) proposeAction(ctx context.Context, l jobs.Lease, wait, action 
 			return existing, nil
 		}
 		if action == "calendar.create" {
+			calendar, ok := args.(CalendarArguments)
+			if !ok || !calendar.valid() {
+				return "", fault.Invalid
+			}
+			if fromDraft {
+				tag, err := tx.Exec(ctx, `DELETE FROM calendar_drafts d USING conversation_runs cr
+ WHERE cr.run_id=$1 AND cr.user_id=$2 AND d.user_id=cr.user_id AND d.conversation_id=cr.conversation_id
+ AND d.source_message_id=$3 AND d.version=$4 AND d.expires_at>now()`, l.RunID, l.UserID, draft.source, draft.version)
+				if err != nil {
+					return "", err
+				}
+				if tag.RowsAffected() != 1 {
+					return "", agent.ErrStale
+				}
+			}
 			var unresolved bool
 			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tool_operations WHERE user_id=$1 AND action='calendar.create'
              AND arguments_digest=$2 AND (state IN ('executing','unknown') OR disputed))`, l.UserID, hash).Scan(&unresolved)
@@ -206,7 +236,7 @@ func (s *Service) proposeAction(ctx context.Context, l jobs.Lease, wait, action 
 		approval := id()
 		_, err = tx.Exec(ctx, `INSERT INTO approvals(id,user_id,operation_id,state,expires_at) VALUES($1,$2,$3,'pending',$4)`, approval, l.UserID, operation, l.Deadline)
 		if err == nil && action == "calendar.create" {
-			err = s.recordCalendarTask(ctx, tx, l.UserID, operation)
+			err = s.recordCalendarTask(ctx, tx, l.UserID, operation, args.(CalendarArguments).Title)
 		}
 		if err == nil {
 			err = appendOperationTaskEvent(ctx, tx, l.UserID, operation, taskEvent{Key: "approval-required:" + approval, Kind: "approval_required"})
@@ -250,6 +280,12 @@ func (s *Service) Decide(ctx context.Context, p Session, approval string, in Dec
 	if !isID(approval) || !isID(in.Key) || in.Version < 1 || (in.Choice != "allow" && in.Choice != "deny") {
 		return nil, fault.Invalid
 	}
+	if in.CalendarArguments != nil && (in.Choice != "allow" || !in.CalendarArguments.valid()) {
+		return nil, fault.Invalid
+	}
+	if in.ReminderArguments != nil && (in.Choice != "allow" || in.CalendarArguments != nil) {
+		return nil, fault.Invalid
+	}
 	return withTx(ctx, s.pool, func(tx pgx.Tx) (Object, error) {
 		if _, err := s.auth.CheckUserTx(ctx, tx, p); err != nil {
 			return nil, err
@@ -278,6 +314,64 @@ func (s *Service) Decide(ctx context.Context, p Session, approval string, in Dec
 		}
 		if !ready {
 			return nil, fault.Conflict
+		}
+		if in.CalendarArguments != nil {
+			if info.Action != "calendar.create" {
+				return nil, fault.Invalid
+			}
+			args := *in.CalendarArguments
+			args.Title = strings.TrimSpace(args.Title)
+			hash := hex.EncodeToString(digest(args))
+			var unresolved bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tool_operations WHERE user_id=$1 AND action='calendar.create'
+ AND id<>$2 AND arguments_digest=$3 AND (state IN ('executing','unknown') OR disputed))`, p.UserID, info.Operation, hash).Scan(&unresolved)
+			if err != nil {
+				return nil, err
+			}
+			if unresolved {
+				return nil, fault.Conflict
+			}
+			raw, err := json.Marshal(args)
+			if err != nil {
+				return nil, err
+			}
+			cipher, err := s.seal(p.UserID, info.Operation, "arguments", raw)
+			if err != nil {
+				return nil, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE tool_operations SET arguments=$2,arguments_digest=$3 WHERE id=$1`, info.Operation, cipher, hash); err != nil {
+				return nil, err
+			}
+			info.Arguments, info.Digest = raw, hash
+			if err = s.updateCalendarTaskTitle(ctx, tx, p.UserID, info.Operation, args.Title); err != nil {
+				return nil, err
+			}
+		}
+		if edited := in.ReminderArguments; edited != nil {
+			if info.Action != "task.create" {
+				return nil, fault.Invalid
+			}
+			var proposal CreateTask
+			if err := json.Unmarshal(info.Arguments, &proposal); err != nil {
+				return nil, err
+			}
+			proposal.Instruction, proposal.Expires, proposal.Rule = strings.TrimSpace(edited.Instruction), edited.Expires, edited.Rule
+			if err := proposal.validate(); err != nil {
+				return nil, err
+			}
+			raw, err := json.Marshal(proposal)
+			if err != nil {
+				return nil, err
+			}
+			cipher, err := s.seal(p.UserID, info.Operation, "arguments", raw)
+			if err != nil {
+				return nil, err
+			}
+			hash := hex.EncodeToString(digest(proposal))
+			if _, err = tx.Exec(ctx, `UPDATE tool_operations SET arguments=$2,arguments_digest=$3 WHERE id=$1`, info.Operation, cipher, hash); err != nil {
+				return nil, err
+			}
+			info.Arguments, info.Digest = raw, hash
 		}
 		info.State = "denied"
 		next := "canceled"
@@ -592,7 +686,7 @@ func (s *Service) Resolve(ctx context.Context, p Session, op string, in Resoluti
 	})
 }
 
-func (s *Service) recordCalendarTask(ctx context.Context, tx pgx.Tx, owner, operation string) error {
+func (s *Service) recordCalendarTask(ctx context.Context, tx pgx.Tx, owner, operation, title string) error {
 	var run, conversation, device string
 	var expiry time.Time
 	err := tx.QueryRow(ctx, `SELECT o.run_id::text,cr.conversation_id::text,o.device_id::text,o.expires_at FROM tool_operations o
@@ -612,10 +706,10 @@ func (s *Service) recordCalendarTask(ctx context.Context, tx pgx.Tx, owner, oper
 		if tag.RowsAffected() != 1 {
 			return fault.Conflict
 		}
-		return nil
+		return s.updateCalendarTaskTitle(ctx, tx, owner, operation, title)
 	}
 	task, occ := id(), id()
-	instruction, err := s.seal(owner, task, "instruction", []byte("创建日历日程"))
+	instruction, err := s.seal(owner, task, "instruction", []byte(title))
 	if err != nil {
 		return err
 	}
@@ -640,6 +734,25 @@ func (s *Service) recordCalendarTask(ctx context.Context, tx pgx.Tx, owner, oper
 	if err == nil {
 		err = appendTaskEvent(ctx, tx, owner, task, taskEvent{Key: "created:" + task, Kind: "task_created", Occurrence: occ, Run: run, Operation: operation})
 	}
+	return err
+}
+
+func (s *Service) updateCalendarTaskTitle(ctx context.Context, tx pgx.Tx, owner, operation, title string) error {
+	var task string
+	err := tx.QueryRow(ctx, `SELECT t.id::text FROM task_occurrences o JOIN tasks t ON t.id=o.task_id AND t.user_id=o.user_id
+        WHERE o.user_id=$1 AND o.operation_id=$2 AND o.id=(SELECT latest.id FROM task_occurrences latest
+          WHERE latest.task_id=t.id AND latest.user_id=t.user_id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)`, owner, operation).Scan(&task)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	instruction, err := s.seal(owner, task, "instruction", []byte(title))
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE tasks SET instruction=$3 WHERE user_id=$1 AND id=$2`, owner, task, instruction)
 	return err
 }
 

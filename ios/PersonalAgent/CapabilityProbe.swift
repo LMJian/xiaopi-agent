@@ -49,7 +49,9 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
             phase = "前台"
             Task { await deviceRules.activate() }
         case .inactive: phase = "非活跃"
-        case .background: phase = "后台"
+        case .background:
+            phase = "后台"
+            deviceRules.pauseRetries()
         @unknown default: phase = "未知状态"
         }
         record("App 状态变化")

@@ -44,7 +44,7 @@ type Task struct {
 const taskColumns = `id::text,kind,goal_kind,version,intent_state,CASE WHEN lifecycle_state='open' AND expires_at<=now() THEN 'expired' ELSE lifecycle_state END,
 origin_device_id::text,(extract(epoch FROM expires_at)*1000)::bigint,max_delay_ms`
 
-const taskReadColumns = taskColumns + `,
+const taskReadBaseColumns = taskColumns + `,
  (SELECT o.id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
  (SELECT o.state FROM tool_operations o WHERE o.id=` + latestTaskOperation + ` AND o.action='calendar.create'),
  (SELECT COALESCE(p.state,CASE WHEN t.state='failed' THEN 'failed' ELSE 'pending' END)
@@ -58,7 +58,10 @@ const taskReadColumns = taskColumns + `,
     CASE WHEN tasks.goal_kind='action' THEN ` + latestTaskOperation + `::text END,
     (SELECT o.run_id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
     (SELECT o.state FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
-    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1)` + taskFactsColumn + `,tasks.timeline_seq`
+    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1)` + taskFactsBase
+
+const taskReadColumns = taskReadBaseColumns + `),tasks.timeline_seq`
+const taskWithDeviceColumns = taskReadBaseColumns + deviceTriggerFact + `),tasks.timeline_seq`
 
 func (s *Service) scanTaskDetails(row pgx.Row, owner string) (Task, error) {
 	var t Task
@@ -98,7 +101,7 @@ func (s *Service) Tasks(ctx context.Context, p Session, cursor, status string) (
 	default:
 		return nil, fault.Invalid
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1
+	rows, err := s.pool.Query(ctx, `SELECT `+taskWithDeviceColumns+` FROM tasks WHERE user_id=$1
       AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT created_at,id FROM tasks WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
       AND ($4='' OR $4=CASE WHEN lifecycle_state<>'open' OR expires_at<=now() OR intent_state='canceled'
         THEN 'ended' ELSE intent_state END)
@@ -127,7 +130,7 @@ func (s *Service) Task(ctx context.Context, p Session, task string) (Task, error
 	if !isID(task) {
 		return Task{}, fault.NotFound
 	}
-	return s.scanTaskDetails(s.pool.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
+	return s.scanTaskDetails(s.pool.QueryRow(ctx, `SELECT `+taskWithDeviceColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
 }
 
 type UpdateTask struct {
@@ -308,7 +311,7 @@ func (s *Service) taskSubscription(ctx context.Context, tx pgx.Tx, owner, task, 
 			return err
 		}
 	}
-	if _, err = tx.Exec(ctx, `UPDATE event_dispatches SET state='skipped' WHERE subscription_id=(SELECT id FROM subscriptions WHERE task_id=$1)
+	if _, err = tx.Exec(ctx, `UPDATE event_dispatches SET state='skipped',updated_at=now() WHERE subscription_id=(SELECT id FROM subscriptions WHERE task_id=$1)
        AND state='pending'`, task); err != nil {
 		return err
 	}

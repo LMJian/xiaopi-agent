@@ -4,15 +4,37 @@ import Identity
 import SwiftUI
 import UIKit
 
-private struct CalendarPayload: Codable {
+struct CalendarPayload: Codable {
     let title: String
     let startAtMs: Int64
     let endAtMs: Int64
+    let timeZone: String
     var start: Date { Date(timeIntervalSince1970: Double(startAtMs) / 1000) }
     var end: Date { Date(timeIntervalSince1970: Double(endAtMs) / 1000) }
+    var zone: TimeZone { Self.resolveZone(timeZone) ?? .gmt }
+
+    static func resolveZone(_ name: String) -> TimeZone? {
+        if let named = TimeZone(identifier: name) { return named }
+        guard name.count == 9, name.hasPrefix("UTC"), let sign = name.dropFirst(3).first,
+              sign == "+" || sign == "-", name.dropFirst(6).first == ":",
+              let hours = Int(name.dropFirst(4).prefix(2)), let minutes = Int(name.suffix(2)),
+              (0...14).contains(hours), (0...59).contains(minutes), hours < 14 || minutes == 0 else { return nil }
+        return TimeZone(secondsFromGMT: (hours * 3600 + minutes * 60) * (sign == "-" ? -1 : 1))
+    }
+    var summary: String {
+        "\(title) · \(dateSummary)"
+    }
+
+    var dateSummary: String {
+        let formatter = DateFormatter()
+        formatter.timeZone = zone
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return "\(formatter.string(from: start)) 到 \(formatter.string(from: end)) · \(timeZone)"
+    }
 }
 
-private struct ProposedReminder: Decodable {
+struct ProposedReminder: Decodable {
     let instruction: String
     let expiresAtMs: Int64
     let rule: WatchRule
@@ -26,7 +48,7 @@ private struct ProposedReminder: Decodable {
     }
 }
 
-private struct PendingApproval: Decodable, Identifiable {
+struct PendingApproval: Decodable, Identifiable {
     let approvalId: UUID
     let operationId: UUID
     let version: Int64
@@ -58,7 +80,7 @@ private struct PendingApproval: Decodable, Identifiable {
     }
 }
 
-private struct CalendarCommand: Codable, Identifiable {
+struct CalendarCommand: Codable, Identifiable {
     let commandId: UUID
     let operationId: UUID
     let argumentsDigest: String
@@ -71,7 +93,7 @@ private struct CalendarCommand: Codable, Identifiable {
 
 private struct PermissionPage: Decodable { let items: [PendingApproval]; let nextCursor: String? }
 
-private struct OperationFact: Decodable, Identifiable {
+struct OperationFact: Decodable, Identifiable {
     let operationId: UUID
     let version: Int64
     let state: String
@@ -80,7 +102,7 @@ private struct OperationFact: Decodable, Identifiable {
     var id: UUID { operationId }
 }
 
-private struct CalendarReconciliation: Identifiable {
+struct CalendarReconciliation: Identifiable {
     let fact: OperationFact
     let event: CalendarPayload?
     var id: UUID { fact.operationId }
@@ -93,7 +115,7 @@ private struct CalendarReconciliationTitle: View {
     var body: some View {
         if let event = item.event {
             Text(event.title).font(.headline)
-            Text("\(event.start.formatted()) – \(event.end.formatted())")
+            Text(event.dateSummary)
                 .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
         } else {
             Text("日历操作 \(item.id.uuidString.prefix(8))").font(.headline)
@@ -104,7 +126,7 @@ private struct CalendarReconciliationTitle: View {
 private struct CommandPage: Decodable { let items: [CalendarCommand] }
 private struct StartResponse: Decodable { let operationId: UUID; let granted: Bool }
 
-private struct CalendarRecord: Codable, Identifiable {
+struct CalendarRecord: Codable, Identifiable {
     let command: CalendarCommand
     let request: UUID
     var state: String  // claiming/started are uncertain after process loss
@@ -113,7 +135,7 @@ private struct CalendarRecord: Codable, Identifiable {
 }
 
 @MainActor
-private final class CalendarInbox: ObservableObject {
+final class CalendarInbox: ObservableObject {
     @Published private(set) var approvals: [PendingApproval] = []
     @Published private(set) var commands: [CalendarCommand] = []
     @Published private(set) var unresolved: [CalendarReconciliation] = []
@@ -124,13 +146,11 @@ private final class CalendarInbox: ObservableObject {
     @Published private(set) var loadingApprovals = false
     private var refreshRevision = 0
     private let identity: IdentityStore
-    private let operationFilter: UUID?
     private let calendar = EKEventStore()
     private let path: URL
 
-    init(identity: IdentityStore, account: UUID, operationFilter: UUID?) {
+    init(identity: IdentityStore, account: UUID) {
         self.identity = identity
-        self.operationFilter = operationFilter
         path = identity.localProductDirectory(account).appendingPathComponent("calendar.json")
         if let data = try? Data(contentsOf: path),
            let saved = try? JSONDecoder().decode([CalendarRecord].self, from: data) {
@@ -165,7 +185,7 @@ private final class CalendarInbox: ObservableObject {
         return "v1/devices/" + device.uuidString.lowercased() + "/commands"
     }
 
-    func refresh() async {
+    func refresh(operationFilter: UUID? = nil) async {
         refreshRevision += 1
         let revision = refreshRevision
         loadingApprovals = false
@@ -223,18 +243,46 @@ private final class CalendarInbox: ObservableObject {
         }
     }
 
-    func decide(_ approval: PendingApproval, allow: Bool) async {
-        guard !busy else { return }
+    @discardableResult
+    func decide(_ approval: PendingApproval, allow: Bool, edited: CalendarPayload? = nil,
+                reminder: [String: Any]? = nil, reloadInbox: Bool = true) async -> Bool {
+        guard !busy else { return false }
         busy = true
         defer { busy = false }
         do {
             let id = UUID()
-            let data = try payload(["expected_version": approval.version, "decision": allow ? "allow" : "deny",
-                                    "idempotency_key": id.uuidString.lowercased()])
+            var request: [String: Any] = ["expected_version": approval.version, "decision": allow ? "allow" : "deny",
+                                          "idempotency_key": id.uuidString.lowercased()]
+            if let edited {
+                request["calendar_arguments"] = ["title": edited.title, "start_at_ms": edited.startAtMs,
+                                                 "end_at_ms": edited.endAtMs, "time_zone": edited.timeZone]
+            }
+            if let reminder { request["reminder_arguments"] = reminder }
+            let data = try payload(request)
             _ = try await identity.productRequest("POST", "v1/approvals/" + approval.id.uuidString.lowercased() + "/decision",
                                                   payload: data, requestID: id)
-            await refresh()
-        } catch { self.error = "审批已变化或连接暂不可用，请刷新。" }
+            error = nil
+            if reloadInbox { await refresh() }
+            return true
+        } catch {
+            self.error = "审批已变化或连接暂不可用，请刷新。"
+            return false
+        }
+    }
+
+    func perform(operation: UUID) async {
+        guard !busy else { return }
+        error = nil
+        do {
+            let data = try await identity.productRequest("GET", deviceBase(), device: true)
+            guard let command = try decode(CommandPage.self, data).items.first(where: { $0.operationId == operation }) else {
+                error = "这项写入暂不可执行，请刷新日程状态。"
+                return
+            }
+            await perform(command, reloadInbox: false)
+        } catch {
+            self.error = "暂时无法取得写入请求，请重试。"
+        }
     }
 
     func resolve(_ item: CalendarReconciliation, decision: String, note: String, key: UUID) async throws {
@@ -261,11 +309,12 @@ private final class CalendarInbox: ObservableObject {
         }
     }
 
-    func perform(_ command: CalendarCommand) async {
+    func perform(_ command: CalendarCommand, reloadInbox: Bool = true) async {
         guard !busy, !records.contains(where: { $0.id == command.id }), command.action == "calendar.create",
               identity.snapshot?.deviceID == command.originDeviceId, UIApplication.shared.applicationState == .active else { return }
         busy = true
         defer { busy = false }
+        error = nil
         do {
             guard try await calendar.requestWriteOnlyAccessToEvents(),
                   UIApplication.shared.applicationState == .active,
@@ -290,7 +339,7 @@ private final class CalendarInbox: ObservableObject {
                 record.state = "unconfirmed"
                 try replace(record)
                 error = "没有取得写入许可，请在日历中核对。"
-                await refresh()
+                if reloadInbox { await refresh() }
                 return
             }
             record.state = "started"
@@ -304,6 +353,7 @@ private final class CalendarInbox: ObservableObject {
                 event.title = command.arguments.title
                 event.startDate = command.arguments.start
                 event.endDate = command.arguments.end
+                event.timeZone = command.arguments.zone
                 do {
                     try calendar.save(event, span: .thisEvent)
                     record.state = "succeeded"
@@ -313,7 +363,7 @@ private final class CalendarInbox: ObservableObject {
             }
             try replace(record)
             try await upload(record)
-            await refresh()
+            if reloadInbox { await refresh() }
         } catch {
             self.error = "操作结果未完全同步。请先核对日历，再重试回传。"
         }
@@ -332,14 +382,19 @@ private final class CalendarInbox: ObservableObject {
         try replace(record)
     }
 
-    func retryResults() async {
+    func retryResults(operation: UUID? = nil) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        do {
-            for record in records where !record.uploaded { try await upload(record) }
-            error = nil
-        } catch { self.error = "当前无法回传，设备记录已保留。" }
+        var hasFailedUpload = false
+        for record in records where !record.uploaded && (operation == nil || record.command.operationId == operation) {
+            do {
+                try await upload(record)
+            } catch {
+                hasFailedUpload = true
+            }
+        }
+        error = hasFailedUpload ? "有结果未能回传，设备记录已保留。" : nil
     }
 }
 
@@ -348,8 +403,9 @@ private extension TimeInterval {
 }
 
 struct ActionCenter: View {
-    @StateObject private var inbox: CalendarInbox
+    @ObservedObject private var inbox: CalendarInbox
     @State private var approval: PendingApproval?
+    @State private var calendarEdit: PendingApproval?
     @State private var command: CalendarCommand?
     @State private var resolution: CalendarReconciliation?
     @State private var resolutionSaved = false
@@ -358,11 +414,11 @@ struct ActionCenter: View {
     let didChangeTasks: () -> Void
     let operationFilter: UUID?
 
-    init(identity: IdentityStore, account: UUID, chat: ConversationStore, didChangeTasks: @escaping () -> Void, operationFilter: UUID? = nil) {
+    init(chat: ConversationStore, didChangeTasks: @escaping () -> Void, operationFilter: UUID? = nil) {
         self.chat = chat
         self.didChangeTasks = didChangeTasks
         self.operationFilter = operationFilter
-        _inbox = StateObject(wrappedValue: CalendarInbox(identity: identity, account: account, operationFilter: operationFilter))
+        self.inbox = chat.calendarInbox
     }
 
     private var pendingApprovals: some View {
@@ -405,7 +461,7 @@ struct ActionCenter: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Button("重试回传") { Task { await inbox.retryResults() } }
+                Button("重试回传") { Task { await inbox.retryResults(operation: operationFilter) } }
             }
             let unresolved = inbox.unresolved.filter { operationFilter == nil || $0.id == operationFilter }
             if !unresolved.isEmpty {
@@ -436,19 +492,32 @@ struct ActionCenter: View {
             .sheet(item: $resolution) { item in
                 CalendarResolutionForm(item: item, inbox: inbox) {
                     resolutionSaved = true
-                    Task { await inbox.refresh() }
+                    Task { await inbox.refresh(operationFilter: operationFilter) }
+                }
+            }
+            .sheet(item: $calendarEdit) { item in
+                if let event = item.arguments {
+                    CalendarApprovalEditor(event: event) { edited in
+                        await inbox.decide(item, allow: true, edited: edited)
+                    }
+                } else if let reminder = item.reminder {
+                    EventTaskForm(approval: reminder) { edited in
+                        let saved = await inbox.decide(item, allow: true, reminder: edited)
+                        if saved { didChangeTasks() }
+                        return saved
+                    }
                 }
             }
             .navigationTitle("审批与设备")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { Task { await inbox.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                    Button { Task { await inbox.refresh(operationFilter: operationFilter) } } label: { Image(systemName: "arrow.clockwise") }
                         .accessibilityLabel("刷新待处理事项").disabled(inbox.busy)
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() } }
             }
-            .refreshable { await inbox.refresh() }
-            .task(id: chat.approvalListRevision) { await inbox.refresh() }
+            .refreshable { await inbox.refresh(operationFilter: operationFilter) }
+            .task(id: chat.approvalListRevision) { await inbox.refresh(operationFilter: operationFilter) }
             .onChange(of: inbox.approvals.map(\.id)) { _, ids in
                 if let selected = approval, !ids.contains(selected.id) { approval = nil }
             }
@@ -456,11 +525,15 @@ struct ActionCenter: View {
             .confirmationDialog("允许这项操作？", isPresented: Binding(
                 get: { approval != nil }, set: { if !$0 { approval = nil } }
             ), presenting: approval) { item in
-                if item.supported {
+                if item.arguments != nil {
+                    Button("编辑日程") { calendarEdit = item }
+                }
+                if item.reminder != nil {
+                    Button("确认或编辑提醒") { calendarEdit = item }
+                } else if item.supported {
                     Button("允许") {
                         Task {
                             await inbox.decide(item, allow: true)
-                            if item.reminder != nil { didChangeTasks() }
                         }
                     }
                 }
@@ -468,7 +541,7 @@ struct ActionCenter: View {
                 Button("稍后", role: .cancel) {}
             } message: { item in
                 if let event = item.arguments {
-                    Text("\(event.title) · \(event.start.formatted()) 到 \(event.end.formatted())")
+                    Text(event.summary)
                 } else if let rule = item.reminder {
                     Text("\(rule.instruction) · \(rule.conditions) · \(rule.rule.window.timeZone) · 截止 \(rule.expires.formatted())")
                 }
@@ -479,13 +552,65 @@ struct ActionCenter: View {
                 Button("写入") { Task { await inbox.perform(item) } }
                 Button("取消", role: .cancel) {}
             } message: { item in
-                Text("\(item.arguments.title) · \(item.arguments.start.formatted()) 到 \(item.arguments.end.formatted())")
+                Text(item.arguments.summary)
             }
         }
     }
 }
 
-private struct CalendarResolutionForm: View {
+struct CalendarApprovalEditor: View {
+    let event: CalendarPayload
+    let submit: (CalendarPayload) async -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var start: Date
+    @State private var end: Date
+    @State private var busy = false
+    @State private var failed = false
+
+    init(event: CalendarPayload, submit: @escaping (CalendarPayload) async -> Bool) {
+        self.event = event
+        self.submit = submit
+        _title = State(initialValue: event.title)
+        _start = State(initialValue: event.start)
+        _end = State(initialValue: event.end)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("日程标题", text: $title)
+                    .accessibilityIdentifier("calendar.approval.title")
+                DatePicker("开始时间", selection: $start)
+                DatePicker("结束时间", selection: $end)
+                LabeledContent("时区", value: event.timeZone)
+                if failed { Text("审批暂未提交，请刷新后再试。").foregroundStyle(.secondary) }
+            }
+            .environment(\.timeZone, event.zone)
+            .navigationTitle("编辑日程")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("允许") {
+                        Task {
+                            busy = true
+                            defer { busy = false }
+                            let edited = CalendarPayload(title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                         startAtMs: start.timeIntervalSince1970.milliseconds,
+                                                         endAtMs: end.timeIntervalSince1970.milliseconds,
+                                                         timeZone: event.timeZone)
+                            if await submit(edited) { dismiss() } else { failed = true }
+                        }
+                    }
+                    .disabled(busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              title.utf8.count > 240 || end <= start || end.timeIntervalSince(start) > 86_400)
+                }
+            }
+        }
+    }
+}
+
+struct CalendarResolutionForm: View {
     private enum Work: String {
         case submitting = "正在登记"
         case refreshing = "正在刷新核对状态"
@@ -572,5 +697,202 @@ private struct CalendarResolutionForm: View {
                 error = productErrorText(failure)
             }
         }
+    }
+}
+
+struct CalendarInputDraft: Decodable {
+    struct Fields: Decodable {
+        let title: String?
+        let date: String?
+        let endDate: String?
+        let startLocal: String?
+        let endLocal: String?
+        let timeZone: String?
+    }
+
+    let sourceMessageId: UUID
+    let version: Int64
+    let expiresAtMs: Int64
+    let fields: Fields
+    let missingFields: [String]
+    let invalidFields: [String]
+
+    var isExpired: Bool { expiresAtMs <= Date.now.timeIntervalSince1970.milliseconds }
+
+    var needs: String {
+        let labels = ["title": "标题", "start_local": "开始日期和时间", "end_local": "结束日期和时间", "time_zone": "时区"]
+        return (missingFields + invalidFields).compactMap { labels[$0] }.joined(separator: "、")
+    }
+}
+
+struct CalendarDraftEditor: View {
+    let draft: CalendarInputDraft
+    let submit: (String) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var start: Date
+    @State private var end: Date
+    @State private var zone: String
+
+    private static func formatter(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .iso8601)
+        // Keep picker values as wall-clock dates. The confirmed time zone is sent separately.
+        formatter.timeZone = .gmt
+        formatter.dateFormat = pattern
+        return formatter
+    }
+
+    private static func localDate(_ day: String?, _ clock: String?) -> Date? {
+        guard let day, let clock else { return nil }
+        let time = clock.split(separator: "T", maxSplits: 1).dropFirst().first.map { String($0.prefix(5)) } ?? clock
+        if time == "24:00" {
+            return formatter("yyyy-MM-dd HH:mm").date(from: day + " 00:00")?.addingTimeInterval(86_400)
+        }
+        return formatter("yyyy-MM-dd HH:mm").date(from: day + " " + time)
+    }
+
+    init(draft: CalendarInputDraft, submit: @escaping (String) -> Bool) {
+        self.draft = draft
+        self.submit = submit
+        let fields = draft.fields
+        let start = Self.localDate(fields.date, fields.startLocal)
+            ?? Self.localDate(fields.date, "09:00") ?? .now
+        _title = State(initialValue: fields.title ?? "")
+        _start = State(initialValue: start)
+        _end = State(initialValue: Self.localDate(fields.endDate ?? fields.date, fields.endLocal) ?? start.addingTimeInterval(3600))
+        _zone = State(initialValue: fields.timeZone ?? TimeZone.current.identifier)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !draft.needs.isEmpty { Text("请补齐或检查" + draft.needs).foregroundStyle(.secondary) }
+                TextField("日程标题", text: $title)
+                DatePicker("开始日期和时间", selection: $start).accessibilityIdentifier("calendar.draft.start")
+                DatePicker("结束日期和时间", selection: $end).accessibilityIdentifier("calendar.draft.end")
+                TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityIdentifier("calendar.draft.zone")
+                if end <= start { InlineNotice(text: "结束时间要晚于开始时间。") }
+                if draft.isExpired { InlineNotice(text: "这份日程草稿已过期。可以回到对话重新描述。") }
+                Button("提交日程信息") {
+                    let formatter = Self.formatter("yyyy-MM-dd HH:mm")
+                    let message = "补充日程标题「\(title)」，从 \(formatter.string(from: start)) 到 \(formatter.string(from: end))，补充时区 \(zone)。"
+                    if submit(message) { dismiss() }
+                }
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || title.utf8.count > 240 || end <= start
+                          || CalendarPayload.resolveZone(zone) == nil
+                          || draft.isExpired)
+            }
+            .environment(\.timeZone, TimeZone.gmt)
+            .navigationTitle("补充日程")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+        }
+    }
+}
+
+struct ConversationActionCard: View {
+    let action: ConversationAction
+    @ObservedObject var inbox: CalendarInbox
+    let identity: IdentityStore
+    let refresh: () async -> Void
+    let didChangeTasks: () -> Void
+    @State private var editing = false
+    @State private var resolving = false
+    @State private var touched = false
+
+    private var approval: PendingApproval { action.approval }
+    private var operation: OperationFact { action.operation }
+    private var record: CalendarRecord? { inbox.records.first { $0.command.operationId == operation.id } }
+    private var isOriginalDevice: Bool { identity.snapshot?.deviceID == approval.originDeviceId }
+    private var canConfirm: Bool {
+        approval.state == "pending" && approval.expiresAtMs > Date.now.timeIntervalSince1970.milliseconds
+    }
+    private var status: String {
+        if operation.disputed { return "日历结果存在冲突，请核对" }
+        if operation.state == "succeeded" { return approval.reminder == nil ? "已写入日历" : "提醒已创建" }
+        if record?.state == "succeeded" && operation.state != "failed" { return "已写入日历，待同步" }
+        if operation.state == "unknown" || record?.state == "unknown" || record?.state == "unconfirmed" {
+            return "日历写入结果待核对"
+        }
+        if canConfirm { return "等你确认" }
+        if approval.state == "pending" || approval.state == "expired" { return "已过期" }
+        if approval.state == "denied" { return "已拒绝" }
+        switch operation.state {
+        case "ready":
+            if approval.expiresAtMs <= Date.now.timeIntervalSince1970.milliseconds { return "写入已过期" }
+            return isOriginalDevice ? "已确认，等待写入日历" : "等待原 iPhone 写入"
+        case "executing": return "等待日历写入结果"
+        case "failed": return "未写入日历"
+        case "canceled": return "已取消"
+        default: return "等待操作状态"
+        }
+    }
+
+    var body: some View {
+        AppCard {
+            Text(approval.title).font(.headline)
+            if let event = approval.arguments {
+                Text(event.dateSummary).font(.subheadline)
+            } else if let reminder = approval.reminder {
+                Text(reminder.conditions + " · 提醒一次").font(.subheadline)
+                Text("截至 " + reminder.expires.formatted()).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(status).font(.subheadline).accessibilityIdentifier("chat.action.status")
+            if canConfirm && approval.supported {
+                Button(approval.reminder == nil ? "确认日程" : "确认提醒") {
+                    if approval.reminder != nil {
+                        editing = true
+                    } else {
+                        Task { _ = await decide(allow: true) }
+                    }
+                }.buttonStyle(.borderedProminent)
+                Button(approval.reminder == nil ? "编辑日程" : "编辑提醒") { editing = true }
+                Button("拒绝", role: .destructive) { Task { _ = await decide(allow: false) } }
+            } else if operation.state == "ready", approval.arguments != nil, isOriginalDevice,
+                      record == nil, approval.expiresAtMs > Date.now.timeIntervalSince1970.milliseconds {
+                Button("写入日历") {
+                    touched = true
+                    Task { await inbox.perform(operation: operation.id); await refresh() }
+                }.buttonStyle(.borderedProminent)
+            } else if operation.state == "unknown", !operation.disputed {
+                Button("核对日历") { resolving = true }.buttonStyle(.bordered)
+            }
+            if let record, !record.uploaded, ["succeeded", "failed", "unknown"].contains(record.state) {
+                Button("同步日历结果") {
+                    touched = true
+                    Task { await inbox.retryResults(operation: operation.id); await refresh() }
+                }
+            } else if let record, ["claiming", "started", "unconfirmed"].contains(record.state),
+                      operation.state == "ready" || operation.state == "executing" {
+                Text("请先检查系统日历，再刷新这项操作。").font(.caption).foregroundStyle(.secondary)
+                Button("刷新日程状态") { Task { await refresh() } }
+            }
+            if inbox.busy && touched { ProgressView() }
+            if touched, let error = inbox.error { InlineNotice(text: error) }
+        }
+        .disabled(inbox.busy && touched)
+        .sheet(isPresented: $editing) {
+            if let event = approval.arguments {
+                CalendarApprovalEditor(event: event) { await decide(allow: true, edited: $0) }
+            } else if let reminder = approval.reminder {
+                EventTaskForm(approval: reminder) { await decide(allow: true, reminder: $0) }
+            }
+        }
+        .sheet(isPresented: $resolving) {
+            CalendarResolutionForm(item: CalendarReconciliation(fact: operation, event: approval.arguments), inbox: inbox) {
+                Task { await refresh() }
+            }
+        }
+    }
+
+    private func decide(allow: Bool, edited: CalendarPayload? = nil, reminder: [String: Any]? = nil) async -> Bool {
+        touched = true
+        let saved = await inbox.decide(approval, allow: allow, edited: edited, reminder: reminder, reloadInbox: false)
+        if saved, approval.reminder != nil { didChangeTasks() }
+        await refresh()
+        return saved
     }
 }

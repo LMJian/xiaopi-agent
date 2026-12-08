@@ -19,7 +19,7 @@ import (
 	"personal-agent/server/internal/jobs"
 )
 
-const mainSystemInstruction = "You are a personal assistant. Reply in the user's language. Ask for an explicit time zone if the event time is ambiguous. Only call calendar_create for a user's requested event with exact times. The service verifies the date and times from the current user message. Use condition_reminder for an explicit request to be reminded based on daily steps or entering home, after clarifying its deadline and time zone. Do not claim that a tool, device action, delivery, or scheduled task happened without a trusted result."
+const mainSystemInstruction = "You are a personal assistant. Reply in the user's language. Call calendar_create for an explicit calendar request or to continue its pending draft. Pass only fields supplied in the current user message. Use the tool result to ask only for missing or invalid fields. Present the native approval as the step that confirms the final event. Use condition_reminder for an explicit request to be reminded based on daily steps or entering home, after clarifying its deadline and time zone. Do not claim that a tool, device action, delivery, or scheduled task happened without a trusted result."
 
 func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	ctx = jobs.WithObservation(ctx, l)
@@ -28,9 +28,12 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	}
 	var conversation, mid string
 	var inputSeq int64
-	err := s.pool.QueryRow(ctx, `SELECT cr.conversation_id::text,m.id::text,m.seq FROM conversation_runs cr
+	var draftPending bool
+	err := s.pool.QueryRow(ctx, `SELECT cr.conversation_id::text,m.id::text,m.seq,
+        EXISTS(SELECT 1 FROM calendar_drafts d WHERE d.user_id=cr.user_id AND d.conversation_id=cr.conversation_id AND d.expires_at>now())
+        FROM conversation_runs cr
         JOIN messages m ON m.id=cr.input_message_id AND m.user_id=cr.user_id
-        WHERE cr.run_id=$1 AND cr.user_id=$2 AND m.body IS NOT NULL`, l.RunID, l.UserID).Scan(&conversation, &mid, &inputSeq)
+        WHERE cr.run_id=$1 AND cr.user_id=$2 AND m.body IS NOT NULL`, l.RunID, l.UserID).Scan(&conversation, &mid, &inputSeq, &draftPending)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -51,6 +54,9 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	messages, currentInput, inputCreated, err = s.mainContext(ctx, l, conversation, mid, inputSeq, mainTools)
 	if err != nil {
 		return nil, err
+	}
+	if draftPending && mode == "" {
+		messages[0].Content += " This conversation has a pending calendar draft. Set mode to continue if this message supplies details for it."
 	}
 	if mode != "" {
 		reference, err := s.continuationReference(ctx, l)

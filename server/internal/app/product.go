@@ -83,6 +83,9 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 	h.POST("/v1/conversations/:id/messages", write(a, false, 202, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.PostMessage) (product.Accepted, error) {
 		return s.Post(jobs.WithRequestID(ctx, c.GetString("request_id")), p, c.Param("id"), in)
 	}))
+	h.POST("/v1/conversations/:id/runs/:run_id/retry", write(a, false, 202, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, _ struct{}) (product.RetryReplyResult, error) {
+		return s.RetryReply(jobs.WithRequestID(ctx, c.GetString("request_id")), p, c.Param("id"), c.Param("run_id"))
+	}))
 	h.GET("/v1/conversations/:id", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
 		return s.Snapshot(ctx, p, c.Param("id"), c.Query("cursor"), c.Query("after"))
 	}))

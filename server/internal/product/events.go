@@ -32,44 +32,52 @@ func (s *Service) Ingest(ctx context.Context, p Session, batch []DeviceEvent) ([
 	}
 	items := make([]Object, 0, len(batch))
 	for _, in := range batch {
-		state, err := s.ingestOne(ctx, p, in)
-		item := Object{"id": in.ID, "status": state, "retryable": false}
+		receipt, err := s.ingestOne(ctx, p, in)
+		item := Object{"id": in.ID, "status": receipt.status, "retryable": false}
 		if err != nil {
 			status, code, _ := fault.Public(err)
 			item["status"], item["code"], item["retryable"] = "rejected", code, status >= 500 || status == 429
+			jobs.Observe(ctx, "device_event_rejected", "status", status, "code", code)
 			if status == 401 {
 				return nil, err
 			}
+		} else {
+			item["matched_subscriptions"] = receipt.matched
+			jobs.Observe(ctx, "device_event_received", "event_id", in.ID, "status", receipt.status, "matched_subscriptions", receipt.matched)
 		}
 		items = append(items, item)
 	}
 	return items, nil
 }
 
-func (s *Service) ingestOne(ctx context.Context, p Session, in DeviceEvent) (string, error) {
+type eventIngestReceipt struct {
+	status  string
+	matched int64
+}
+
+func (s *Service) ingestOne(ctx context.Context, p Session, in DeviceEvent) (eventIngestReceipt, error) {
 	occurred := time.UnixMilli(in.At)
-	if !isID(in.ID) || !isID(in.Watch) || in.Revision < 1 || len(in.Window) != 10 || in.Data == nil || len(in.Data) > 1 ||
+	if !isID(in.ID) || !isID(in.Watch) || in.Revision < 1 || len(in.Window) != 10 || len(in.Data) != 1 || in.Data["matched"] != true ||
 		occurred.After(time.Now().Add(2*time.Minute)) || occurred.Before(time.Now().Add(-24*time.Hour)) {
-		return "", fault.Invalid
+		return eventIngestReceipt{}, fault.Invalid
 	}
-	if flag, exists := in.Data["matched"]; len(in.Data) > 0 && (!exists || flag != true) {
-		return "", fault.Invalid
-	}
-	return withTx(ctx, s.pool, func(tx pgx.Tx) (string, error) {
+	return withTx(ctx, s.pool, func(tx pgx.Tx) (eventIngestReceipt, error) {
 		if err := s.checkDevice(ctx, tx, p); err != nil {
-			return "", err
+			return eventIngestReceipt{}, err
 		}
 		var prior []byte
 		hash := digest(in)
 		e := tx.QueryRow(ctx, `SELECT body_digest FROM events WHERE device_id=$1 AND id=$2 AND user_id=$3`, p.DeviceID, in.ID, p.UserID).Scan(&prior)
 		if e == nil {
 			if !bytes.Equal(prior, hash) {
-				return "", fault.Conflict
+				return eventIngestReceipt{}, fault.Conflict
 			}
-			return "duplicate", nil
+			var matched int64
+			err := tx.QueryRow(ctx, `SELECT count(*) FROM event_dispatches WHERE device_id=$1 AND event_id=$2 AND user_id=$3`, p.DeviceID, in.ID, p.UserID).Scan(&matched)
+			return eventIngestReceipt{status: "duplicate", matched: matched}, err
 		}
 		if !errors.Is(e, pgx.ErrNoRows) {
-			return "", e
+			return eventIngestReceipt{}, e
 		}
 		var raw []byte
 		var evaluation int64
@@ -78,39 +86,39 @@ func (s *Service) ingestOne(ctx context.Context, p Session, in DeviceEvent) (str
                 WHERE lc.device_id=w.device_id AND lc.user_id=w.user_id AND lc.revision=$4 AND item->>'watch_instance_id'=w.id::text)`,
 			in.Watch, p.UserID, p.DeviceID, in.Revision).Scan(&raw, &evaluation)
 		if e != nil {
-			return "", notFound(e)
+			return eventIngestReceipt{}, notFound(e)
 		}
 		if in.Revision < evaluation {
-			return "", fault.Conflict
+			return eventIngestReceipt{}, fault.Conflict
 		}
 		var rule Rule
 		if e = json.Unmarshal(raw, &rule); e != nil {
-			return "", e
+			return eventIngestReceipt{}, e
 		}
 		zone, e := time.LoadLocation(rule.Window.Zone)
 		if e != nil {
-			return "", e
+			return eventIngestReceipt{}, e
 		}
 		if occurred.In(zone).Format("2006-01-02") != in.Window {
-			return "", fault.Invalid
+			return eventIngestReceipt{}, fault.Invalid
 		}
 		_, e = tx.Exec(ctx, `INSERT INTO events(user_id,device_id,id,watch_id,config_revision,occurred_at,window_key,body_digest)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, p.UserID, p.DeviceID, in.ID, in.Watch, in.Revision, occurred, in.Window, hash)
 		if e != nil {
-			return "", e
+			return eventIngestReceipt{}, e
 		}
-		_, e = tx.Exec(ctx, `INSERT INTO event_dispatches(id,user_id,event_id,device_id,subscription_id,generation,task_version)
+		dispatches, e := tx.Exec(ctx, `INSERT INTO event_dispatches(id,user_id,event_id,device_id,subscription_id,generation,task_version)
             SELECT gen_random_uuid(),s.user_id,$1,$2,s.id,s.generation,t.version FROM subscriptions s JOIN tasks t ON t.id=s.task_id
             WHERE s.user_id=$3 AND s.watch_id=$4 AND s.state IN ('active','pending_config') AND s.active_from_revision<=$5
             AND t.intent_state='active' AND t.lifecycle_state='open' AND t.expires_at>now()
             AND $6::timestamptz+t.max_delay_ms*interval '1 millisecond'>now()`, in.ID, p.DeviceID, p.UserID, in.Watch, in.Revision, occurred)
 		if e != nil {
-			return "", e
+			return eventIngestReceipt{}, e
 		}
 		if e = s.queueDispatches(ctx, tx, p.UserID, p.DeviceID, dispatchBatchSize); e != nil {
-			return "", e
+			return eventIngestReceipt{}, e
 		}
-		return "accepted", nil
+		return eventIngestReceipt{status: "accepted", matched: dispatches.RowsAffected()}, nil
 	})
 }
 
@@ -136,7 +144,8 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	if json.Unmarshal(l.Payload, &in) != nil || !isID(in.ID) {
 		return nil, fault.Invalid
 	}
-	return withTx(ctx, s.pool, func(tx pgx.Tx) ([]byte, error) {
+	var event, state, runID string
+	result, err := withTx(ctx, s.pool, func(tx pgx.Tx) ([]byte, error) {
 		epoch, e := auth.Lock(ctx, tx, l.UserID, true)
 		if e != nil {
 			return nil, e
@@ -145,7 +154,7 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		var version, generation int64
 		var eligible bool
 		var deadline time.Time
-		e = tx.QueryRow(ctx, `SELECT t.id::text,t.conversation_id::text,e.device_id::text,e.window_key,s.id::text,
+		e = tx.QueryRow(ctx, `SELECT t.id::text,t.conversation_id::text,e.device_id::text,e.window_key,s.id::text,e.id::text,
              t.version,d.generation,
              (d.state='pending' AND s.state='active' AND s.generation=d.generation AND t.version=d.task_version
                 AND t.active_run_id IS NULL AND t.intent_state='active' AND t.lifecycle_state='open'
@@ -156,12 +165,13 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
           JOIN events e ON e.device_id=d.device_id AND e.id=d.event_id JOIN watches w ON w.id=e.watch_id JOIN devices dev ON dev.id=d.device_id
           JOIN jobs j ON j.id=$3 AND j.user_id=d.user_id AND j.state='leased' AND j.lease_token=$4 AND j.lease_until>now()
           WHERE d.id=$1 AND d.user_id=$2 FOR UPDATE OF d,t`, in.ID, l.UserID, l.JobID, l.Token).Scan(
-			&task, &conversation, &device, &window, &trigger, &version, &generation, &eligible, &deadline)
+			&task, &conversation, &device, &window, &trigger, &event, &version, &generation, &eligible, &deadline)
 		if e != nil {
 			return nil, notFound(e)
 		}
 		if !eligible {
-			return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, "skipped")
+			state = "skipped"
+			return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, state, "")
 		}
 		occurrence := id()
 		tag, e := tx.Exec(ctx, `INSERT INTO task_occurrences(id,user_id,task_id,trigger_key,trigger_version,window_key,state,deadline)
@@ -171,7 +181,8 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			return nil, e
 		}
 		if tag.RowsAffected() == 0 {
-			return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, "skipped")
+			state = "skipped"
+			return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, state, "")
 		}
 		run, e := s.runtime.CreateTx(ctx, tx, l.UserID, epoch, agent.Spec{Aggregate: "task:" + task, Profile: eventProfile,
 			OriginDevice: device, Deadline: deadline, MaxSteps: 1, MaxCost: 1})
@@ -195,12 +206,17 @@ func (s *Service) Dispatch(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if e = appendRunTaskEvent(ctx, tx, l.UserID, run, taskEvent{Key: "attempt-started:" + run, Kind: "attempt_started"}); e != nil {
 			return nil, e
 		}
-		return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, "dispatched")
+		state, runID = "dispatched", run
+		return nil, s.finishDispatch(ctx, tx, l.UserID, device, in.ID, state, runID)
 	})
+	if err == nil {
+		jobs.Observe(ctx, "device_dispatch_advanced", "event_id", event, "dispatch_id", in.ID, "run_id", runID, "state", state)
+	}
+	return result, err
 }
 
-func (s *Service) finishDispatch(ctx context.Context, tx pgx.Tx, owner, device, dispatch, state string) error {
-	if _, err := tx.Exec(ctx, `UPDATE event_dispatches SET state=$2 WHERE id=$1 AND state='pending'`, dispatch, state); err != nil {
+func (s *Service) finishDispatch(ctx context.Context, tx pgx.Tx, owner, device, dispatch, state, run string) error {
+	if _, err := tx.Exec(ctx, `UPDATE event_dispatches SET state=$2,run_id=NULLIF($3,'')::uuid,updated_at=now() WHERE id=$1 AND state='pending'`, dispatch, state, run); err != nil {
 		return err
 	}
 	return s.queueDispatches(ctx, tx, owner, device, 1)

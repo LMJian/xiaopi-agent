@@ -19,6 +19,7 @@ import (
 
 const pageSize = 32
 const conversationWireLimit = 1 << 20
+const conversationActionBytes = 512 << 10
 
 // Reserve space for at least one message, including its duplicated text and JSON escaping.
 const snapshotMessageReserve = 128 << 10
@@ -340,21 +341,75 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor,
 		return nil, err
 	}
 	rrows, err := tx.Query(ctx, `SELECT r.id::text,r.version,r.state,r.reason,
-        COALESCE(o.state,CASE WHEN r.state IN ('canceled','failed','succeeded') THEN 'suppressed' ELSE 'pending' END)
+        COALESCE(o.state,CASE WHEN r.state IN ('canceled','failed','succeeded') THEN 'suppressed' ELSE 'pending' END),
+        cr.input_message_id::text,cr.retry_of_run_id::text,`+replyRecovery+`,
+        CASE WHEN a.id IS NOT NULL THEN jsonb_build_object(
+          'approval',jsonb_build_object('approval_id',a.id,'version',a.version,'operation_id',action.id,
+            'arguments_digest',action.arguments_digest,'state',CASE
+              WHEN a.state='pending' AND (a.expires_at<=now() OR r.deadline<=now()) THEN 'expired'
+              WHEN a.state='pending' AND (action.state<>'awaiting_approval' OR r.state IN ('succeeded','failed','canceled')) THEN 'canceled'
+              WHEN a.state='approved' THEN 'allowed' ELSE a.state END,
+            'expires_at_ms',(extract(epoch FROM a.expires_at)*1000)::bigint,
+            'action',action.action,'origin_device_id',action.device_id),
+          'operation',jsonb_build_object('operation_id',action.id,'version',action.version,'state',action.state,
+            'disputed',action.disputed,'result_provenance',action.result_provenance),
+          'task_id',t.id) END, action.arguments
         FROM conversation_runs cr JOIN runs r ON r.id=cr.run_id LEFT JOIN prepared_outputs o ON o.run_id=r.id
-        WHERE cr.user_id=$1 AND cr.conversation_id=$2 ORDER BY cr.created_at DESC LIMIT 64`, p.UserID, conversation)
+        LEFT JOIN messages input ON input.id=cr.input_message_id AND input.user_id=cr.user_id
+          AND input.conversation_id=cr.conversation_id AND input.body IS NOT NULL AND input.seq>$3 AND input.seq<=$4
+        LEFT JOIN LATERAL (SELECT op.* FROM run_waits w JOIN tool_operations op ON op.wait_id=w.id
+          WHERE w.run_id=r.id AND op.run_id=r.id AND op.user_id=cr.user_id AND input.id IS NOT NULL
+          AND op.action IN ('calendar.create','task.create') ORDER BY op.id LIMIT 1) action ON true
+        LEFT JOIN approvals a ON a.operation_id=action.id AND a.user_id=cr.user_id
+        LEFT JOIN tasks t ON t.creation_operation_id=action.id AND t.user_id=cr.user_id AND t.conversation_id=cr.conversation_id
+        WHERE cr.user_id=$1 AND cr.conversation_id=$2 ORDER BY cr.created_at DESC,cr.run_id DESC LIMIT 64`, p.UserID, conversation, floor, seq)
 	if err != nil {
 		return nil, err
 	}
 	defer rrows.Close()
 	runs := make([]Object, 0)
+	actionBytes := conversationActionBytes
 	for rrows.Next() {
-		var runID, state, reason, publication string
+		var runID, state, reason, publication, recovery string
+		var input, retry *string
 		var v int64
-		if err = rrows.Scan(&runID, &v, &state, &reason, &publication); err != nil {
+		var projection, encrypted []byte
+		if err = rrows.Scan(&runID, &v, &state, &reason, &publication, &input, &retry, &recovery, &projection, &encrypted); err != nil {
 			return nil, err
 		}
-		runs = append(runs, Object{"run_id": runID, "run_version": v, "state": state, "reason": reason, "publication_state": publication})
+		run := Object{"run_id": runID, "run_version": v, "state": state, "reason": reason, "publication_state": publication,
+			"input_message_id": input, "retry_of_run_id": retry, "recovery": recovery}
+		if len(projection) > 0 && actionBytes > 0 {
+			var action struct {
+				Approval  Approval
+				Operation Operation
+				TaskID    *string `json:"task_id"`
+			}
+			if err := json.Unmarshal(projection, &action); err != nil {
+				return nil, err
+			}
+			if len(encrypted) > 0 {
+				raw, err := s.open(p.UserID, action.Approval.Operation, "arguments", encrypted)
+				if err != nil {
+					return nil, err
+				}
+				action.Approval.Arguments = json.RawMessage(raw)
+			}
+			fact := Object{"approval": action.Approval, "operation": action.Operation}
+			if action.TaskID != nil {
+				fact["task_id"] = *action.TaskID
+			}
+			wire, err := json.Marshal(fact)
+			if err != nil {
+				return nil, err
+			}
+			const fieldOverhead = len(",\"action\":")
+			if len(wire)+fieldOverhead <= actionBytes {
+				actionBytes -= len(wire) + fieldOverhead
+				run["action"] = json.RawMessage(wire)
+			}
+		}
+		runs = append(runs, run)
 	}
 	if err = rrows.Err(); err != nil {
 		return nil, err
@@ -366,6 +421,15 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor,
 	}
 	out := Object{"conversation_id": conversation, "snapshot_seq": seq, "context_version": version,
 		"runs": runs, "draft_snapshots": drafts[:0], "messages": messages[:0]}
+	if cursor == "" {
+		draft, err := s.visibleCalendarDraft(ctx, tx, p.UserID, conversation, floor, seq)
+		if err != nil {
+			return nil, err
+		}
+		if draft != nil {
+			out["calendar_draft"] = draft
+		}
+	}
 	envelope, err := json.Marshal(out)
 	if err != nil {
 		return nil, err

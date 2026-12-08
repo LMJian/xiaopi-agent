@@ -12,7 +12,7 @@ import (
 	"personal-agent/server/internal/jobs"
 )
 
-const acceptanceCalendarText = "TEST_CALENDAR 2027-01-02 20:00–20:05 UTC"
+const acceptanceCalendarText = "TEST_CALENDAR 「synthetic appointment」 2027-01-02 20:00–20:05 UTC"
 
 func acceptanceCalendar(t *testing.T, ctx context.Context, s *Service, user Session) (Conversation, Accepted, Approval) {
 	t.Helper()
@@ -331,7 +331,7 @@ func TestAcceptanceExpiredLeaseCannotProposeCalendar(t *testing.T) {
 	check(t, err)
 	_, err = s.pool.Exec(ctx, `UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1`, lease.JobID)
 	check(t, err)
-	_, err = s.proposeAction(ctx, *lease, wait, "calendar.create", CalendarArguments{Title: "synthetic", Start: 1790000000000, End: 1790000300000})
+	_, err = s.proposeAction(ctx, *lease, wait, "calendar.create", CalendarArguments{TimeZone: "UTC", Title: "synthetic", Start: 1790000000000, End: 1790000300000})
 	if !errors.Is(err, agent.ErrStale) {
 		t.Fatalf("expired worker could propose an executable operation: %v", err)
 	}
@@ -418,7 +418,7 @@ func TestAcceptanceEarlyDecisionBeforeCheckpoint(t *testing.T) {
 	check(t, err)
 	start := time.Date(2027, 1, 2, 20, 0, 0, 0, time.UTC)
 	_, err = s.proposeAction(ctx, *lease, wait, "calendar.create",
-		CalendarArguments{Title: "synthetic appointment", Start: start.UnixMilli(), End: start.Add(5 * time.Minute).UnixMilli()})
+		CalendarArguments{TimeZone: "UTC", Title: "synthetic appointment", Start: start.UnixMilli(), End: start.Add(5 * time.Minute).UnixMilli()})
 	check(t, err)
 	list, err := s.Approvals(ctx, user, "pending", "")
 	check(t, err)

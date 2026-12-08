@@ -27,8 +27,10 @@ type continuationBinding struct {
 	deadline               time.Time
 }
 
+const mainRunTTL = 5 * time.Minute
+
 func (s *Service) bindContinuation(ctx context.Context, tx pgx.Tx, p Session, conversation string, in PostMessage) (continuationBinding, error) {
-	binding := continuationBinding{deadline: time.Now().Add(5 * time.Minute)}
+	binding := continuationBinding{deadline: time.Now().Add(mainRunTTL)}
 	if in.Continuation == nil {
 		return binding, nil
 	}
@@ -155,6 +157,7 @@ func (s *Service) revisedCalendarArguments(ctx context.Context, l jobs.Lease, in
 		return args, nil
 	}
 	args.Start, args.End = calendarTimes(input, created)
+	args.TimeZone = calendarDisplayZone(input)
 	if !baseline && !renamed {
 		return CalendarArguments{}, nil
 	}

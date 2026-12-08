@@ -20,9 +20,13 @@ type calendarTool struct {
 }
 
 func (t *calendarTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: "calendar_create", Desc: "Propose a calendar event for explicit user approval on the registered phone. Provide the title. The service reads the date, times, and time zone from the current user message.",
+	return &schema.ToolInfo{Name: "calendar_create", Desc: "Collect explicit user details for a calendar draft. Use continue when the user adds to a pending draft, otherwise use new. Provide only fields from the current user message. The registered iPhone shows the final event for explicit approval.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"title": {Type: schema.String, Required: true, Desc: "Event title"},
+			"mode":        {Type: schema.String, Required: true, Enum: []string{"new", "continue"}},
+			"title":       {Type: schema.String, Desc: "Event title as supplied by the user"},
+			"start_local": {Type: schema.String, Desc: "Explicit local ISO 8601 or RFC 3339 start"},
+			"end_local":   {Type: schema.String, Desc: "Explicit local ISO 8601 or RFC 3339 end"},
+			"time_zone":   {Type: schema.String, Desc: "Explicit IANA time zone"},
 		})}, nil
 }
 
@@ -65,28 +69,29 @@ func (t *calendarTool) InvokableRun(ctx context.Context, raw string, _ ...tool.O
 	if mode == "review" {
 		return "This is a read-only task review.", nil
 	}
-	var args CalendarArguments
+	var proposal any
 	if mode == "revise" {
-		args, err = t.s.revisedCalendarArguments(ctx, t.lease, t.input, t.inputCreated)
+		args, err := t.s.revisedCalendarArguments(ctx, t.lease, t.input, t.inputCreated)
 		if err != nil {
 			return "", err
 		}
+		if !args.valid() {
+			return `{"status":"needs_input","missing_fields":["start_local","end_local","time_zone"],"invalid_fields":[]}`, nil
+		}
+		proposal = args
 	} else {
-		var fields struct {
-			Title string `json:"title"`
+		var input calendarInput
+		if json.Unmarshal([]byte(raw), &input) != nil || (input.Mode != "new" && input.Mode != "continue") {
+			jobs.Observe(ctx, "calendar_proposal_rejected", "reason", "invalid_calendar_input")
+			return `{"status":"invalid_tool_input","expected_mode":["new","continue"]}`, nil
 		}
-		if json.Unmarshal([]byte(raw), &fields) != nil {
-			jobs.Observe(ctx, "calendar_proposal_rejected", "reason", "invalid_tool_title")
-			return "No calendar proposal was created. If the current message gives a title, retry calendar_create with that title as a string.", nil
+		draft, response, err := t.s.collectCalendarProposal(ctx, t.lease, input, t.input, t.inputCreated)
+		if err != nil || response != "" {
+			return response, err
 		}
-		args.Title = fields.Title
-		args.Start, args.End = calendarTimes(t.input, t.inputCreated)
+		proposal = draft
 	}
-	if !args.valid() {
-		jobs.Observe(ctx, "calendar_proposal_rejected", "reason", "invalid_event_details")
-		return "No calendar proposal was created. Ask for the event title, date, start and end times, and time zone in the same message. A reply with only confirmation does not provide those details. Use a time range like 2030-04-05 09:00-10:00 Asia/Shanghai. If it crosses midnight, include the end date, as in 2030-04-05 23:00 to 2030-04-06 00:00 Asia/Shanghai. A range ending at midnight can also use 24:00 as its end time.", nil
-	}
-	op, err := t.s.proposeAction(ctx, t.lease, t.wait, "calendar.create", args)
+	op, err := t.s.proposeAction(ctx, t.lease, t.wait, "calendar.create", proposal)
 	if err != nil {
 		return "", err
 	}

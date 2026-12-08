@@ -91,10 +91,12 @@ func fixture(t *testing.T) (context.Context, *Service, Session, Session) {
 			}
 			choice := Object{"message": Object{"content": content}, "finish_reason": "stop"}
 			if len(in.Messages) > 1 && in.Messages[len(in.Messages)-1].Role == "user" && strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_CALENDAR") {
-				start := time.Date(2027, 1, 2, 8, 0, 0, 0, time.UTC).UnixMilli()
-				arguments := fmt.Sprintf(`{"title":"synthetic appointment","start_at_ms":%d,"end_at_ms":%d}`, start, start+300000)
+				arguments := `{"mode":"new","title":"synthetic appointment"}`
 				if strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_CALENDAR_RFC") {
-					arguments = `{"title":"synthetic appointment","start_at_ms":"2027-01-02T23:00:00+08:00","end_at_ms":"2027-01-03T00:00:00+08:00"}`
+					arguments = `{"mode":"new","title":"测试日程","start_local":"2027-01-02T23:00:00+08:00","end_local":"2027-01-03T00:00:00+08:00"}`
+				}
+				if strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_CALENDAR_CONTINUE") {
+					arguments = `{"mode":"continue","time_zone":"Asia/Shanghai"}`
 				}
 				choice = Object{"message": Object{"tool_calls": []Object{{"id": "call_calendar", "type": "function",
 					"function": Object{"name": "calendar_create", "arguments": arguments}}}},
@@ -275,7 +277,7 @@ func TestMVPCalendarCancelWithdrawsApproval(t *testing.T) {
 			ctx, s, user, device := fixture(t)
 			conversation, err := s.CreateConversation(ctx, user, id())
 			check(t, err)
-			input := PostMessage{ClientID: id(), Content: "TEST_CALENDAR 2027-01-02 20:00–20:05 UTC"}
+			input := PostMessage{ClientID: id(), Content: "TEST_CALENDAR 「synthetic appointment」 2027-01-02 20:00–20:05 UTC"}
 			result, err := s.Post(ctx, user, conversation.ID, input)
 			check(t, err)
 			work(t, ctx, s, "agent-shared", s.Main)
@@ -348,7 +350,8 @@ func TestMVPListenerEventAndProactive(t *testing.T) {
 	batch, err := s.Ingest(ctx, device, []DeviceEvent{in, in})
 	check(t, err)
 	results := batch
-	if results[0]["status"] != "accepted" || results[1]["status"] != "duplicate" {
+	if results[0]["status"] != "accepted" || results[1]["status"] != "duplicate" ||
+		results[0]["matched_subscriptions"] != int64(1) || results[1]["matched_subscriptions"] != int64(1) {
 		t.Fatalf("event receipt: %#v", batch)
 	}
 	if l, err := s.runtime.Claim(ctx, "control"); err != nil || l != nil {
@@ -368,6 +371,17 @@ func TestMVPListenerEventAndProactive(t *testing.T) {
 	check(t, err)
 	if after.Lifecycle != "completed" {
 		t.Fatalf("task did not complete: %#v", after)
+	}
+	if after.Detail.DeviceTrigger == nil || after.Detail.DeviceTrigger.EventID != in.ID || after.Detail.DeviceTrigger.State != "published" || after.Detail.ResultMessage == nil {
+		t.Fatalf("expected published trigger correlated to the source event: %#v", after.Detail)
+	}
+	_, err = s.MessageReceipts(ctx, device, []MessageReceipt{{Message: *after.Detail.ResultMessage, Version: 1, Stage: "displayed", Observed: time.Now().UnixMilli()}})
+	check(t, err)
+	seen, err := s.Task(ctx, user, before.ID)
+	check(t, err)
+	if seen.Detail.DeviceTrigger == nil || seen.Detail.DeviceTrigger.State != "displayed" ||
+		seen.Detail.DeviceTrigger.DispatchID != after.Detail.DeviceTrigger.DispatchID {
+		t.Fatalf("device receipt did not advance the existing dispatch: %#v", seen.Detail)
 	}
 	updated, err := s.Listeners(ctx, device, installed.Revision)
 	check(t, err)

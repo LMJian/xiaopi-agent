@@ -367,10 +367,17 @@ struct TopicPanel: View {
 }
 
 struct EventTaskForm: View {
-    let identity: IdentityStore
-    let conversation: UUID
-    let didSave: () -> Void
+    private enum Field: Hashable { case instruction, steps, timeZone }
+
+    private let identity: IdentityStore?
+    private let chat: ConversationStore?
+    private let didSave: () -> Void
+    private let approve: (([String: Any]) async -> Bool)?
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var deviceRules: DeviceRules
+    @FocusState private var focus: Field?
+    @State private var conversation: UUID?
+    @State private var newConversationID = UUID()
     @State private var name = ""
     @State private var useSteps = true
     @State private var steps = 8000
@@ -378,73 +385,166 @@ struct EventTaskForm: View {
     @State private var expiry = Date().addingTimeInterval(86400)
     @State private var zone = TimeZone.current.identifier
     @State private var delay = 15
-    @State private var key = UUID()
+    @State private var attempt: (body: Data, key: UUID)?
     @State private var saving = false
+    @State private var checking = false
+    @State private var stepPreview: String?
     @State private var error: String?
 
+    init(identity: IdentityStore, chat: ConversationStore, conversation: UUID?, didSave: @escaping () -> Void) {
+        self.identity = identity
+        self.chat = chat
+        self.didSave = didSave
+        self.approve = nil
+        _conversation = State(initialValue: conversation)
+    }
+
+    init(approval: ProposedReminder, approve: @escaping ([String: Any]) async -> Bool) {
+        identity = nil
+        chat = nil
+        didSave = {}
+        self.approve = approve
+        let threshold = approval.rule.conditions.first { $0.kind == "health.daily_steps" }?.value
+        _name = State(initialValue: approval.instruction)
+        _useSteps = State(initialValue: threshold != nil)
+        _steps = State(initialValue: Int(threshold ?? 8000))
+        _useHome = State(initialValue: approval.rule.conditions.contains { $0.kind == "location.entered" })
+        _expiry = State(initialValue: max(approval.expires, Date()))
+        _zone = State(initialValue: approval.rule.window.timeZone)
+    }
+
     private var valid: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (useSteps || useHome) &&
-            (!useSteps || (1...100000).contains(steps)) && TimeZone(identifier: zone) != nil && expiry > Date()
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.utf8.count <= 8192
+            && (useSteps || useHome) && (!useSteps || (1...100000).contains(steps))
+            && TimeZone(identifier: zone) != nil && expiry > Date()
+            && (!useHome || deviceRules.homeReady)
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("什么时候提醒") {
+                    Toggle("当天步数", isOn: $useSteps)
+                    if useSteps {
+                        TextField("步数阈值", value: $steps, format: .number).keyboardType(.numberPad)
+                            .focused($focus, equals: .steps)
+                    }
+                    Toggle("进入家附近", isOn: $useHome)
+                    if useSteps && useHome { Text("两项条件在当天都满足时提醒。").font(.footnote) }
+                }
                 Section("想提醒你什么") {
                     TextField("提醒内容", text: $name, axis: .vertical).lineLimit(2...5)
+                        .focused($focus, equals: .instruction)
                         .accessibilityIdentifier("task.instruction")
                 }
-                Section("当天同时满足") {
-                    Toggle("当天步数", isOn: $useSteps)
-                    if useSteps { TextField("步数阈值", value: $steps, format: .number).keyboardType(.numberPad) }
-                    Toggle("进入家附近", isOn: $useHome)
-                    if useHome {
-                        Text("请先在「我的 → 健康与定位」设置家附近位置，并允许需要的系统权限。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                if useSteps || useHome {
+                    Section("在这台 iPhone 上检查") {
+                        if useSteps {
+                            Text(stepPreview ?? "这条提醒需要读取当天累计步数。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            Button("设置步数权限") {
+                                checking = true
+                                Task {
+                                    await deviceRules.authorizeHealth()
+                                    stepPreview = await deviceRules.stepPreview(timeZone: zone)
+                                    checking = false
+                                }
+                            }.disabled(checking)
+                        }
+                        if useHome {
+                            Text(deviceRules.homeSetupStatus).font(.footnote).foregroundStyle(.secondary)
+                            if !deviceRules.locationReady {
+                                Button("设置定位权限") { deviceRules.authorizeLocation() }
+                            }
+                            Button("将当前位置设为家") { deviceRules.setHome() }.disabled(!deviceRules.locationReady)
+                        }
                     }
-                    TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
                 }
-                Section("有效范围") {
+                Section("提醒一次") {
                     DatePicker("截止时间", selection: $expiry,
                                in: Date()...(Calendar.current.date(byAdding: .year, value: 1, to: Date()) ?? expiry))
-                    Stepper("允许迟到 \(delay) 分钟", value: $delay, in: 1...1440)
-                    Text("有效期内满足所选条件后提醒一次，结果保存在归属对话中。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    DisclosureGroup("时间设置") {
+                        TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .focused($focus, equals: .timeZone)
+                        if approve == nil { Stepper("最多延迟 \(delay) 分钟", value: $delay, in: 1...1440) }
+                    }
                 }
-                Button("确认创建提醒") { Task { await save() } }
-                    .disabled(saving || !valid).accessibilityIdentifier("task.create")
-                if let error { Text(error).foregroundStyle(.secondary) }
+                if let chat {
+                    Section("提醒发到哪里") {
+                        Picker("接收对话", selection: $conversation) {
+                            Text("为提醒新建对话").tag(Optional<UUID>.none)
+                            if let conversation, !chat.list.contains(where: { $0.id == conversation }) {
+                                Text("当前对话").tag(Optional(conversation))
+                            }
+                            ForEach(chat.list) { item in
+                                Text(item.title ?? "新对话").tag(Optional(item.id))
+                            }
+                        }
+                        if chat.hasMoreConversations {
+                            Button("加载更多对话") { Task { await chat.loadMoreConversations() } }
+                                .disabled(chat.conversationListState.isLoading)
+                        }
+                    }
+                }
+                if let error { InlineNotice(text: error) }
             }
             .disabled(saving)
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("创建条件提醒").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) } }
-            .onChange(of: name) { key = UUID() }
-            .onChange(of: useSteps) { key = UUID() }
-            .onChange(of: steps) { key = UUID() }
-            .onChange(of: useHome) { key = UUID() }
-            .onChange(of: expiry) { key = UUID() }
-            .onChange(of: zone) { key = UUID() }
-            .onChange(of: delay) { key = UUID() }
+            .navigationTitle(approve == nil ? "创建条件提醒" : "确认条件提醒")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(approve == nil ? "确认创建提醒" : "确认提醒") { Task { await save() } }
+                        .disabled(saving || !valid).accessibilityIdentifier("task.create")
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { focus = nil }
+                }
+            }
+            .task {
+                if let chat { await chat.refreshList() }
+            }
         }
         .interactiveDismissDisabled(saving)
     }
 
     private func save() async {
-        guard !saving, valid, let device = identity.snapshot?.deviceID else { return }
+        guard !saving, valid else { return }
         saving = true
         defer { saving = false }
         var conditions: [[String: Any]] = []
         if useSteps { conditions.append(["id":"steps","kind":"health.daily_steps","operator":"gte","value":steps]) }
         if useHome { conditions.append(["id":"home","kind":"location.entered","place_ref":"home"]) }
+        var payload: [String: Any] = [
+            "instruction":name,
+            "expires_at_ms":Int64(expiry.timeIntervalSince1970 * 1000),
+            "rule":["op":"all","window":["kind":"local_day","time_zone":zone],"conditions":conditions,
+                    "emit":["kind":"once_per_window","on_new_subscription":"recheck"]]
+        ]
+        if let approve {
+            if await approve(payload) { dismiss() }
+            else { error = "暂未确认提醒，请检查状态后重试。" }
+            return
+        }
+        guard let identity, let chat, let device = identity.snapshot?.deviceID else { return }
         do {
-            _ = try await identity.productRequest("POST", "v1/tasks", payload: productBody([
-                "kind":"event","goal_kind":"notify","instruction":name,"conversation_id":conversation.uuidString.lowercased(),
-                "origin_device_id":device.uuidString.lowercased(),"expires_at_ms":Int64(expiry.timeIntervalSince1970 * 1000),
-                "max_delay_ms":delay * 60000,"idempotency_key":key.uuidString.lowercased(),
-                "rule":["op":"all","window":["kind":"local_day","time_zone":zone],"conditions":conditions,
-                        "emit":["kind":"once_per_window","on_new_subscription":"recheck"]]
-            ]), requestID: key)
+            let target: UUID
+            if let conversation { target = conversation }
+            else {
+                target = try await chat.createReminderConversation(newConversationID)
+                conversation = target
+            }
+            payload["kind"] = "event"
+            payload["goal_kind"] = "notify"
+            payload["conversation_id"] = target.uuidString.lowercased()
+            payload["origin_device_id"] = device.uuidString.lowercased()
+            payload["max_delay_ms"] = delay * 60000
+            let body = try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
+            let key = attempt.flatMap { $0.body == body ? $0.key : nil } ?? UUID()
+            attempt = (body, key)
+            payload["idempotency_key"] = key.uuidString.lowercased()
+            _ = try await identity.productRequest("POST", "v1/tasks", payload: productBody(payload), requestID: key)
             didSave()
             dismiss()
         } catch { self.error = productErrorText(error) }

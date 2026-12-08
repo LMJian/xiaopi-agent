@@ -193,6 +193,7 @@ GET /v1/tasks 与 GET /v1/tasks/{id} 的 Task 响应必需包含 detail、timeli
 | `detail.allowed_actions` | `review`、`revise`、`open_approval`、`reconcile`、`edit_reminder`、`retry_compute`、`retry_publication`、`pause`、`resume`、`cancel` 的可用子集。未识别的动作按只读降级 |
 | `detail.latest_occurrence` | 可空。提供 `occurrence_id`、`run_id`，有关联时返回 `operation_id`、`operation_version` 和仍有效的 `approval_id` |
 | `detail.result_message_id` | 可空。只指向同会话且仍可读取的既有业务结果。只读解释是独立会话消息。通过现有单条消息接口补读 |
+| `detail.device_trigger` | 可空。最近设备触发的 `event_id`、`dispatch_id`、`state` 与 `updated_at_ms`。显示态以同一运行的正式消息及设备展示回执为依据 |
 
 阶段从当前 Intent、Occurrence、Operation、Approval 和发布数据推导。未知或有争议的写操作优先要求核对。已确认执行而发布失败时优先提供重试发布。其他情况按任务状态和实际审批、端侧能力、运行阶段裁决。状态字段服务于展示，操作是否允许以当前事务内的权威数据为准。审批后返回详情、重连和回前台会重新读取。iOS 丢弃过期请求的响应，并校验任务版本；同一尝试内继续用操作版本防止回退。
 
@@ -215,7 +216,9 @@ GET /v1/tasks 与 GET /v1/tasks/{id} 的 Task 响应必需包含 detail、timeli
 
 如果设备先取得许可，旧操作进入 `executing`，续办返回冲突并刷新。若结果为 `unknown` 或有争议，只开放核对和只读查看。已执行且发布失败时调用既有重试发布接口，只提交原结果。任务已完成、取消、过期时可以查看仍获授权的记录。新的日历写入走新的独立任务与审批。拒绝审批会终结本次尝试，未执行且仍在首次有效期内的 Task 可以再次续办。审批或运行到期后沿前述共同期限将 Task 视为过期。Main每次初次运行及检查点恢复都从持久task_continuation_mode重建review/revise工具集合。新 Run 使用现有 Main 的预算，并受首次 Task 截止时间约束。
 
-### 日历续办参数与澄清
+### 日历提案、续办与澄清
+
+首次创建日程时，`calendar_create` 逐轮收集用户已经给出的标题、起止时间和时区。服务端验证当前输入，把仍待补全的字段及其来源保存在加密草稿中。每个会话保留一份草稿，24 小时到期。字段齐全后生成原生审批卡。审批卡允许编辑标题和日期时间，一次提交将用户看到的最终参数与摘要固定到原 Operation，再由原设备写入并回传结果。
 
 revise 使用目标绑定的专用提案工具和确定性合成器。基准提案从同账号、同 Task、同会话下最近一个有关联 Operation 的尝试读取，按 `created_at DESC,id DESC` 确定，原始用户消息及参数须仍可见。最新无 Operation 的澄清尝试可回查该基准。模型提供的时间仅作为待校验输入，最终审批参数由合成器确定。
 
@@ -247,6 +250,16 @@ revise 使用目标绑定的专用提案工具和确定性合成器。基准提�
 审批推进、设备领命和结果回传只从实际 Occurrence 找到操作。日历首次提议时原子创建 Task，续办保留 Task 与共同截止时间并创建新尝试。澄清尝试或通知任务可以没有 operation_id。每次操作结果只更新其所属执行记录。
 
 代码基线为 [任务查询和重试](../../server/internal/product/tasks.go)、[提案、审批和领命](../../server/internal/product/operations.go)、[日历参数校验](../../server/internal/product/tools.go)、[时间解析](../../server/internal/product/calendar_time.go)、[会话受理](../../server/internal/product/chat.go)、[运行取消](../../server/internal/agent/runtime.go) 和 [现有 iOS 任务详情](../../ios/PersonalAgent/TaskViews.swift)。
+
+### 对话失败恢复
+
+会话快照按 `input_message_id` 关联原输入，iOS 在该消息旁展示最近尝试的状态。服务端依据 `recovery` 区分重新同步、重试计算、仅重试发布，以及查看原操作或待确认偏好。重试计算创建带 `retry_of_run_id` 的新尝试，复用原输入消息。重试发布复用原运行和已经生成的结果。用户重复提交同一尝试时，服务返回同一个目标运行。
+
+### 012 设备触发和恢复存储
+
+`calendar_drafts` 以账号与会话为键保留加密待补字段，形成操作时消费，清除会话、擦除账号或到期时删除。`conversation_runs.retry_of_run_id` 唯一引用被重试的运行。`event_dispatches` 保存同一事件的分发结果和关联运行，设备批量上报回执返回实际匹配数。iOS 以规则时区检查步数，分别呈现无可读样本、读取失败、未达到目标和命中。重试保留事件 ID，前台使用有界退避，离开前台后保留待上传事件。
+
+监听配置返回服务端已接受的 `receipt_seq`。iOS 校验配置后应用序号下限，当回执冲突时全量同步一次，再发送更新的完整回执。待上传事件沿用原身份和命中时间。
 
 ## 6. 用户可查的任务时间线
 
@@ -363,9 +376,10 @@ iOS下载完成后核对当前Session，将文件写入账号隔离的临时目�
 | 009 | conversation_runs 续办绑定、task_occurrences.operation_id 与尝试索引 | 当前 Task 与尝试关联 |
 | 010 | tasks.timeline_seq 与 task_timeline_events | 从创建事务开始的业务时间线 |
 | 011 | `goals`、`goal_review_windows`及Task完成事实索引 | 四周只读回顾；原独立草案的010统一顺延到011 |
+| 012 | `calendar_drafts`、`conversation_runs.retry_of_run_id` 和 `event_dispatches` 的运行关联 | 加密日程草稿、同一回复的幂等重试与设备事件执行状态 |
 | 无DDL | 容量分类、记忆来源和同步导出 | 复用jobs.payload和现有Memory来源，不另建服务或存储 |
 
-当前结构由 001 至 011 按依赖顺序初始化。Ready、运行角色权限与检查脚本使用相同 schema oracle。验证覆盖重复初始化、当前版本快照备份恢复和校验失败拒绝启动。
+启动迁移按依赖顺序初始化当前结构。`/readyz` 核对迁移账本中的名称和摘要是否与当前程序一致。验证覆盖重复迁移、同版本快照恢复及摘要不匹配时拒绝就绪。
 
 全部当前功能直接开放。服务配置、数据权限、主动主题授权和任务暂停属于业务控制。服务端与 iOS 同步使用当前契约，发布分流、旧响应推导、旧候选绕过和旧二进制回滚路径已列入本轮删除范围。
 

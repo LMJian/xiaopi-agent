@@ -239,7 +239,7 @@ final class PersonalAgentUITests: XCTestCase {
     }
 
     func testApprovalPaginationReachesOriginalDecision() throws {
-        send("2027-01-02 20:00 to 20:15 UTC create calendar.")
+        send("「合成日历安排」 2027-01-02 20:00 to 20:15 UTC create calendar.")
         dismissKeyboard()
         try waitForCount("pending_approvals", minimum: 1)
         try control("/approval-pagination")
@@ -268,7 +268,7 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("calendar_unknown", minimum: 1)
         tap("关闭")
         tab("任务")
-        tap("创建日历日程")
+        tap("合成日历安排")
         tap("日历执行与结果核对")
         XCTAssertTrue(app.buttons["已查看系统日历，登记核对结果"].waitForExistence(timeout: 10))
         tap("已查看系统日历，登记核对结果")
@@ -328,7 +328,6 @@ final class PersonalAgentUITests: XCTestCase {
 
         tab("任务")
         tap("创建条件提醒")
-        tap("为提醒新建对话")
         let instruction = field("task.instruction")
         XCTAssertTrue(instruction.waitForExistence(timeout: 6))
         replace(instruction, with: "UI stretch reminder")
@@ -393,8 +392,8 @@ final class PersonalAgentUITests: XCTestCase {
         capture("记忆来源与删除")
         back()
         tap("健康与定位")
-        XCTAssertTrue(app.buttons["同步监听规则"].waitForExistence(timeout: 5))
-        tap("同步监听规则")
+        XCTAssertTrue(app.buttons["device-rules.check"].waitForExistence(timeout: 5))
+        tap("device-rules.check")
         capture("设备监听入口")
         back()
         tap("日历与通知")
@@ -407,7 +406,7 @@ final class PersonalAgentUITests: XCTestCase {
         back(); back()
 
         tab("对话")
-        send("2026-12-01 09:00 to 09:15 Asia/Shanghai create calendar.")
+        send("「合成日历安排」 2026-12-01 09:00 to 09:15 Asia/Shanghai create calendar.")
         dismissKeyboard()
         try waitForCount("pending_approvals", minimum: 1)
         tap("待确认事项")
@@ -505,7 +504,6 @@ final class PersonalAgentUITests: XCTestCase {
     func testNewConversationFromTaskDetailCanSend() throws {
         tab("任务")
         tap("创建条件提醒")
-        tap("为提醒新建对话")
         let instruction = field("task.instruction")
         XCTAssertTrue(instruction.waitForExistence(timeout: 8))
         replace(instruction, with: "Review navigation reminder")
@@ -536,11 +534,11 @@ final class PersonalAgentUITests: XCTestCase {
     }
 
     func testNextTaskContinuationPersistsConflictAndReapproval() throws {
-        send("2027-01-02 20:00 to 20:15 UTC create calendar.")
+        send("「合成日历安排」 2027-01-02 20:00 to 20:15 UTC create calendar.")
         dismissKeyboard()
         try waitForCount("pending_approvals", minimum: 1)
         tab("任务")
-        tap("创建日历日程")
+        tap("合成日历安排")
         tap("task.continue")
         try control("/network", body: ["state":"offline"])
         send("只改标题为“续办合成标题” create calendar")
@@ -552,7 +550,7 @@ final class PersonalAgentUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 12))
         tap("历史会话")
-        tap("2027-01-02 20:00 to 20:15 UTC create calendar.")
+        tap("「合成日历安排」 2027-01-02 20:00 to 20:15 UTC create calendar.")
         XCTAssertTrue(app.staticTexts["任务状态已变化，原请求已保留"].waitForExistence(timeout: 15))
         tap("刷新任务状态")
         tap("按当前状态重新提交")
@@ -564,10 +562,18 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "续办合成标题")).firstMatch.waitForExistence(timeout: 10))
         capture("续办离线重启冲突与新审批")
         tap("续办合成标题")
-        tap("拒绝")
+        let denyButtons = app.buttons.matching(identifier: "拒绝")
+        let attempt = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            denyButtons.allElementsBoundByIndex.contains(where: \.isHittable)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [attempt], timeout: 8), .completed)
+        let denial = try XCTUnwrap(denyButtons.allElementsBoundByIndex.first(where: \.isHittable))
+        let pending = try fixtureCount("pending_approvals")
+        denial.tap()
+        try waitForCount("pending_approvals", minimum: pending - 1, maximum: pending - 1)
         tap("关闭")
         tab("任务")
-        tap("创建日历日程")
+        tap("续办合成标题")
         tap("task.timeline")
         XCTAssertTrue(app.staticTexts["任务已建立"].waitForExistence(timeout: 8))
         for label in ["已受理续办", "你已拒绝"] {
@@ -613,7 +619,7 @@ final class PersonalAgentUITests: XCTestCase {
     }
 
     func testNextReadonlyGoalAndMemoryExport() throws {
-        send("2027-01-03 10:00 to 10:15 Asia/Shanghai create calendar.")
+        send("「合成日历安排」 2027-01-03 10:00 to 10:15 Asia/Shanghai create calendar.")
         dismissKeyboard()
         try waitForCount("pending_approvals", minimum: 1)
         tap("待确认事项")
@@ -708,11 +714,9 @@ final class PersonalAgentUITests: XCTestCase {
     func testNextReminderPausedEditAndRetryCompute() throws {
         tab("任务")
         tap("创建条件提醒")
-        tap("为提醒新建对话")
         replace(field("task.instruction"), with: "UI independent shared-rule reminder")
         tap("确认创建提醒")
         tap("创建条件提醒")
-        tap("为提醒新建对话")
         replace(field("task.instruction"), with: "UI retry reminder")
         tap("确认创建提醒")
         tap("UI retry reminder")
@@ -741,24 +745,164 @@ final class PersonalAgentUITests: XCTestCase {
         capture("真实计算故障后保留原期限重算并发布")
     }
 
-    func testSystemCalendarAndAccountDeletion() throws {
-        send("2026-12-01 10:00 to 10:15 Asia/Shanghai create calendar.")
+    func testCalendarDraftCanBeCompletedAndEdited() throws {
+        let before = try fixtureCount("pending_approvals")
+        let messages = try fixtureCount("assistant_messages")
+        let written = try fixtureCount("calendar_success")
+        send("请创建日程「跨午夜回归日程」 2027-01-06 23:00-24:00")
+        dismissKeyboard()
+        try waitForCount("assistant_messages", minimum: messages + 1)
+        XCTAssertEqual(try fixtureCount("pending_approvals"), before)
+        tap("补充日程")
+        XCTAssertTrue(app.datePickers["calendar.draft.start"].exists)
+        XCTAssertTrue(app.datePickers["calendar.draft.end"].exists)
+        let zone = field("calendar.draft.zone")
+        replace(zone, with: "Asia/Shanghai")
+        dismissKeyboard()
+        tap("提交日程信息")
+        try waitForCount("pending_approvals", minimum: before + 1)
+        tap("编辑日程")
+        replace(field("calendar.approval.title"), with: "跨午夜回归日程已编辑")
+        tap("允许")
+        tap("写入日历")
+        allowCalendarWriteIfPrompted()
+        try waitForCount("calendar_success", minimum: written + 1, maximum: written + 1)
+        let status = app.staticTexts.matching(NSPredicate(format: "identifier == 'chat.action.status' AND label == '已写入日历'")).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["写入日历"].exists)
+        capture("跨午夜日程在原对话补充、编辑及写入")
+    }
+
+    func testConversationReminderCanBeEditedAndConfirmed() throws {
+        send("请创建聊天提醒")
         dismissKeyboard()
         try waitForCount("pending_approvals", minimum: 1)
-        tap("待确认事项")
-        tap("刷新待处理事项")
-        tapApproval()
-        tap("允许")
-        try waitForCount("ready_calendar", minimum: 1)
-        tap("刷新待处理事项")
-        let command = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.command.'")).firstMatch
-        XCTAssertTrue(command.waitForExistence(timeout: 8))
+        tab("任务")
+        XCTAssertTrue(app.staticTexts["需要你处理"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["合成聊天提醒"].exists)
+        tab("对话")
+        tap("编辑提醒")
+        replace(field("task.instruction"), with: "用户编辑后的聊天提醒")
+        dismissKeyboard()
+        tap("task.create")
+        let saved = app.staticTexts.matching(NSPredicate(format: "identifier == 'chat.action.status' AND label == '提醒已创建'")).firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 12))
+        tab("任务")
+        XCTAssertTrue(app.staticTexts["用户编辑后的聊天提醒"].waitForExistence(timeout: 12))
+        capture("待处理事项与对话中编辑后的提醒")
+    }
+
+    func testReplyRetryKeepsOriginalUserMessage() throws {
+        try control("/reply-mode", body: ["state": "interrupted"])
+        defer { try? control("/reply-mode", body: ["state": "normal"]) }
+        let message = "恢复回复的合成请求"
+        let replies = try fixtureCount("assistant_messages")
+        send(message)
+        let retry = app.buttons["chat.recover.retry_reply"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 20))
+        XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
+        capture("回复失败显示在原消息下")
+        try control("/reply-mode", body: ["state": "normal"])
+        retry.tap()
+        try waitForCount("assistant_messages", minimum: replies + 1, maximum: replies + 1)
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 12))
+        XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
+    }
+
+    func testDeviceRuleInspectionAndStableEventRetry() throws {
+        func launchWithSteps(_ value: String) {
+            app.terminate()
+            app.launchEnvironment["PERSONAL_AGENT_UI_HEALTH"] = value
+            app.launch()
+            XCTAssertTrue(app.tabBars.buttons["任务"].waitForExistence(timeout: 12))
+            tab("任务")
+        }
+        let title = "合成步数规则检查与恢复"
+        launchWithSteps("empty")
+        tap("创建条件提醒")
+        let instruction = field("task.instruction")
+        replace(instruction, with: title)
+        dismissKeyboard()
+        let home = app.switches["进入家附近"]
+        XCTAssertTrue(home.waitForExistence(timeout: 8))
+        home.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(home.value as? String, "1")
+        for _ in 0..<3 where !app.buttons["将当前位置设为家"].exists { app.swipeUp() }
+        XCTAssertTrue(app.buttons["将当前位置设为家"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["task.create"].isEnabled)
+        for _ in 0..<3 where !home.isHittable { app.swipeDown() }
+        home.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(home.value as? String, "0")
+        XCTAssertEqual(instruction.value as? String, title)
+        tap("确认创建提醒")
+        tap(title)
+        tap("task.checkDeviceRule")
+        XCTAssertTrue(app.staticTexts["暂无可读步数"].waitForExistence(timeout: 12))
+        capture("没有可读样本时单独展示健康状态")
+
+        launchWithSteps("1000")
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", title, "今天")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 12))
+        tap(title)
+        tap("task.checkDeviceRule")
+        XCTAssertTrue(app.staticTexts["尚未达到目标"].waitForExistence(timeout: 12))
+
+        try control("/device-event-retry", body: ["state": "enabled"])
+        defer { try? control("/device-event-retry", body: ["state": "disabled"]) }
+        launchWithSteps("9000")
+        try waitForCount("device_receipt_rebased", minimum: 1, maximum: 1)
+        try waitForCount("device_event_attempts", minimum: 2, maximum: 2)
+        try waitForCount("device_event_same_id", minimum: 1, maximum: 1)
+        tap("已结束")
+        tap(title)
+        let published = app.staticTexts.matching(NSPredicate(format: "identifier == 'task.deviceTrigger' AND label CONTAINS %@", "提醒消息已发布")).firstMatch
+        XCTAssertTrue(published.waitForExistence(timeout: 12))
+        let previouslyDisplayed = try fixtureCount("displayed_event_messages")
+        tap("查看原始结果")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "提醒条件已满足")).firstMatch.waitForExistence(timeout: 12))
+        try waitForCount("displayed_event_messages", minimum: previouslyDisplayed + 1)
+        back()
+        let displayed = app.staticTexts.matching(NSPredicate(format: "identifier == 'task.deviceTrigger' AND label CONTAINS %@", "提醒已在设备展示")).firstMatch
+        XCTAssertTrue(displayed.waitForExistence(timeout: 12))
+        capture("同一事件重试后可查到已发布的提醒")
+    }
+
+    func testSystemCalendarAndAccountDeletion() throws {
         let previousCalendarSuccesses = try fixtureCount("calendar_success")
-        command.tap()
-        tap("写入")
-        allowCalendarWriteIfPrompted()
-        XCTAssertTrue(app.staticTexts["已写入并回传"].waitForExistence(timeout: 12))
+        try control("/calendar-result-mode", body: ["state": "hold"])
+        defer { try? control("/calendar-result-mode", body: ["state": "pass"]) }
+        for (index, day) in ["01", "02"].enumerated() {
+            send("「合成日历安排」 2026-12-\(day) 10:00 to 10:15 Asia/Shanghai create calendar.")
+            dismissKeyboard()
+            try waitForCount("pending_approvals", minimum: 1)
+            tap("待确认事项")
+            tap("刷新待处理事项")
+            tapApproval()
+            tap("允许")
+            try waitForCount("ready_calendar", minimum: 1)
+            tap("刷新待处理事项")
+            let command = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.command.'")).firstMatch
+            XCTAssertTrue(command.waitForExistence(timeout: 8))
+            command.tap()
+            tap("写入")
+            if index == 0 { allowCalendarWriteIfPrompted() }
+            let pending = app.staticTexts.matching(identifier: "已写入，待回传")
+            let expectedCount = index + 1
+            let writesArePending = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in pending.count == expectedCount }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [writesArePending], timeout: 12), .completed)
+            if index == 0 { tap("关闭") }
+        }
+        XCTAssertEqual(try fixtureCount("calendar_success"), previousCalendarSuccesses)
+        try control("/calendar-result-mode", body: ["state": "reject-latest"])
+        tap("重试回传")
         try waitForCount("calendar_success", minimum: previousCalendarSuccesses + 1, maximum: previousCalendarSuccesses + 1)
+        let uploadError = app.staticTexts["有结果未能回传，设备记录已保留。"]
+        XCTAssertTrue(uploadError.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts.matching(identifier: "已写入，待回传").firstMatch.exists)
+        try control("/calendar-result-mode", body: ["state": "pass"])
+        tap("重试回传")
+        try waitForCount("calendar_success", minimum: previousCalendarSuccesses + 2, maximum: previousCalendarSuccesses + 2)
+        XCTAssertTrue(uploadError.waitForNonExistence(timeout: 8))
         capture("EventKit 写入与服务端回传")
         tap("关闭")
         tab("我的")

@@ -111,6 +111,9 @@ func (s *Service) maintain(ctx context.Context) error {
 		})
 		failures = append(failures, e)
 	}
+	if _, err = s.pool.Exec(ctx, `DELETE FROM calendar_drafts WHERE ctid IN (SELECT ctid FROM calendar_drafts WHERE expires_at<=now() ORDER BY expires_at LIMIT 100)`); err != nil {
+		failures = append(failures, err)
+	}
 	if _, err = s.pool.Exec(ctx, `DELETE FROM message_receipts WHERE ctid IN (SELECT ctid FROM message_receipts WHERE recorded_at<now()-interval '90 days' LIMIT 200)`); err != nil {
 		failures = append(failures, err)
 	}
@@ -121,7 +124,7 @@ func (s *Service) maintain(ctx context.Context) error {
 }
 
 func (s *Service) maintainDispatches(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `UPDATE event_dispatches SET state='skipped' WHERE id IN (
+	_, err := s.pool.Exec(ctx, `UPDATE event_dispatches SET state='skipped',updated_at=now() WHERE id IN (
 	  SELECT d.id FROM event_dispatches d JOIN subscriptions sub ON sub.id=d.subscription_id
 	  JOIN tasks t ON t.id=sub.task_id JOIN events e ON e.id=d.event_id AND e.device_id=d.device_id
 	  WHERE d.state='pending' AND LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')<=now()

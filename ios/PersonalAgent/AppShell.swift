@@ -30,6 +30,7 @@ struct MainAppTabs: View {
             }
             .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
         }
+        .environmentObject(probe.deviceRules)
         .tint(.primary)
         .sheet(isPresented: Binding(get: { probe.notificationTarget != nil }, set: { if !$0 { probe.notificationTarget = nil } })) {
             if let target = probe.notificationTarget {
@@ -160,6 +161,6 @@ private struct NotificationSettings: View {
             }
         }
         .navigationTitle("日历与通知")
-        .sheet(isPresented: $actions) { ActionCenter(identity: identity, account: account, chat: chat, didChangeTasks: { Task { await probe.deviceRules.activate() } }) }
+        .sheet(isPresented: $actions) { ActionCenter(chat: chat, didChangeTasks: { Task { await probe.deviceRules.activate() } }) }
     }
 }

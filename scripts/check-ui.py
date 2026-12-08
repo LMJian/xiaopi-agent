@@ -19,6 +19,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / '.artifacts/current/ui'
 OUTPUT.mkdir(parents=True, exist_ok=True)
+UI_SUITE_TIMEOUT_SECONDS = 1350
 parser = argparse.ArgumentParser()
 parser.add_argument('--read-models', action='store_true')
 parser.add_argument('--serve', action='store_true')
@@ -198,7 +199,8 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         result = OUTPUT / ('ui-results-' + str(int(time.time())) + '.xcresult')
                         run(['xcodebuild','test-without-building','-xctestrun',xctestrun,'-destination','id='+args.simulator,
                              '-resultBundlePath',result,'-parallel-testing-enabled','NO'] +
-                            ['-only-testing:PersonalAgentUITests/PersonalAgentUITests/' + test for test in args.only_test], 'ui-tests', timeout=1200)
+                            ['-only-testing:PersonalAgentUITests/PersonalAgentUITests/' + test for test in args.only_test], 'ui-tests',
+                            timeout=UI_SUITE_TIMEOUT_SECONDS)
                         passed, skipped = test_results(result, args.only_test)
                         with urllib.request.urlopen(ready['control_url'] + '/status', timeout=5) as response:
                             outcome = json.load(response)

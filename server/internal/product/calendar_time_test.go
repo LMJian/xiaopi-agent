@@ -1,9 +1,29 @@
 package product
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestCalendarDraftRetainsIndependentDatesAndRequiresUserEvidence(t *testing.T) {
+	at := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	var draft calendarDraft
+	draft.collect(calendarInput{End: "2027-01-03T00:00:00"},
+		"「跨日讨论」 2027-01-02 23:00 开始，Asia/Shanghai", "start", at)
+	_, missing, invalid := draft.parameters()
+	if !slices.Equal(missing, []string{"end_local"}) || len(invalid) != 0 {
+		t.Fatalf("model-supplied end without user evidence completed the draft: missing=%v invalid=%v", missing, invalid)
+	}
+	draft.collect(calendarInput{}, "结束日期 2027-01-03", "end-date", at)
+	draft.collect(calendarInput{}, "结束时间 00:00", "end-clock", at)
+	args, missing, invalid := draft.parameters()
+	wantStart := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC).UnixMilli()
+	wantEnd := time.Date(2027, 1, 2, 16, 0, 0, 0, time.UTC).UnixMilli()
+	if len(missing)+len(invalid) != 0 || args.Start != wantStart || args.End != wantEnd {
+		t.Fatalf("separate end date replaced or lost the start date: args=%#v missing=%v invalid=%v", args, missing, invalid)
+	}
+}
 
 func TestCalendarTimes(t *testing.T) {
 	// Shanghai is already December 1 when the message is received in UTC.

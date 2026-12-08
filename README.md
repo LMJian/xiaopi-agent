@@ -61,7 +61,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-`/readyz` 检查数据库和迁移版本。要使用对话和主动建议，另在 `.env.local` 配置 `DEEPSEEK_API_KEY`、模型名、输入价格、输出价格及单 Run 预算，并在重启前重新载入。具体单位和服务端部署账号见 [运行手册](docs/runbook.md)。在 iOS 模拟器的 Debug 包中填入 `http://127.0.0.1:8080`，使用刚创建的账号登录。Release 与真机的运行要求见 [iOS 构建](ios/README.md)。
+`/readyz` 检查数据库可用性，并核对迁移账本中的名称和摘要是否匹配当前程序。要使用对话和主动建议，另在 `.env.local` 配置 `DEEPSEEK_API_KEY`、模型名、输入价格、输出价格及单 Run 预算，并在重启前重新载入。具体单位和服务端部署账号见 [运行手册](docs/runbook.md)。在 iOS 模拟器的 Debug 包中填入 `http://127.0.0.1:8080`，使用 Apple 登录。Release 与真机的运行要求见 [iOS 构建](ios/README.md)。
 
 ## 本地验证
 

@@ -286,14 +286,14 @@ func (s *Service) Listeners(ctx context.Context, p Session, since int64) (Object
 		if err := s.checkDevice(ctx, tx, p); err != nil {
 			return nil, err
 		}
-		var revision int64
-		err := tx.QueryRow(ctx, `SELECT listener_revision FROM devices WHERE user_id=$1 AND id=$2`, p.UserID, p.DeviceID).Scan(&revision)
+		var revision, receiptSeq int64
+		err := tx.QueryRow(ctx, `SELECT listener_revision,listener_receipt_seq FROM devices WHERE user_id=$1 AND id=$2`, p.UserID, p.DeviceID).Scan(&revision, &receiptSeq)
 		if err != nil {
 			return nil, notFound(err)
 		}
 		if revision == 0 {
 			empty := []WatchSpec{}
-			return Object{"mode": "snapshot", "base_revision": 0, "revision": 0, "config_digest": hex.EncodeToString(digest(empty)), "upserts": empty, "removed_watch_keys": []string{}}, nil
+			return Object{"mode": "snapshot", "base_revision": 0, "revision": 0, "receipt_seq": receiptSeq, "config_digest": hex.EncodeToString(digest(empty)), "upserts": empty, "removed_watch_keys": []string{}}, nil
 		}
 		// The stored full snapshot is also the authority for receipt and event validation.
 		var raw []byte
@@ -305,6 +305,7 @@ func (s *Service) Listeners(ctx context.Context, p Session, since int64) (Object
 		if err = json.Unmarshal(raw, &config); err != nil {
 			return nil, err
 		}
+		config["receipt_seq"] = receiptSeq
 		if since == 0 || since >= revision {
 			return config, nil
 		}
@@ -343,7 +344,7 @@ func (s *Service) Listeners(ctx context.Context, p Session, since int64) (Object
 			removed = append(removed, key)
 		}
 		sort.Strings(removed)
-		return Object{"mode": "delta", "base_revision": since, "revision": revision, "config_digest": config["config_digest"],
+		return Object{"mode": "delta", "base_revision": since, "revision": revision, "receipt_seq": receiptSeq, "config_digest": config["config_digest"],
 			"upserts": updated, "removed_watch_keys": removed}, nil
 	})
 }

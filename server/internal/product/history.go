@@ -41,6 +41,7 @@ func (s *Service) ClearHistory(ctx context.Context, p Session, cid string, in De
 		for _, q := range []string{
 			`UPDATE messages SET body=NULL WHERE user_id=$1 AND conversation_id=$2 AND seq <= $3`,
 			`DELETE FROM conversation_events WHERE user_id=$1 AND conversation_id=$2 AND seq <= $3`,
+			`DELETE FROM calendar_drafts WHERE user_id=$1 AND conversation_id=$2 AND $3>=0`,
 			`UPDATE conversations SET history_floor=GREATEST(history_floor,$3),context_version=context_version+1 WHERE user_id=$1 AND id=$2`,
 		} {
 			if _, err = tx.Exec(ctx, q, p.UserID, cid, in.Through); err != nil {
@@ -123,6 +124,7 @@ func (s *Service) Erase(ctx context.Context, owner string) error {
 		for _, q := range []string{
 			`DELETE FROM goal_review_windows WHERE user_id=$1`,
 			`DELETE FROM goals WHERE user_id=$1`,
+			`DELETE FROM calendar_drafts WHERE user_id=$1`,
 			`UPDATE tasks SET review_ready_at=NULL,review_ready_message_id=NULL WHERE user_id=$1`,
 			`DELETE FROM task_timeline_events WHERE user_id=$1`,
 			`UPDATE tasks SET timeline_seq=0 WHERE user_id=$1`,

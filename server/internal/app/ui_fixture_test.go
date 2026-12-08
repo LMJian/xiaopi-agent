@@ -58,7 +58,10 @@ func TestUISimulatorFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	model := httptest.NewTLSServer(http.HandlerFunc(uiModelResponse))
+	var interruptReply atomic.Bool
+	model := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uiModelResponse(w, r, interruptReply.Load())
+	}))
 	defer model.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(model.Certificate())
@@ -80,10 +83,18 @@ func TestUISimulatorFixture(t *testing.T) {
 	go func() { done <- Serve(ctx, address, pool, key, testutil.Apple().Provider()) }()
 	var offline atomic.Bool
 	var cancelApple atomic.Bool
+	var eventRetryProbe atomic.Bool
+	var eventProbeAttempts atomic.Int64
+	var eventProbeFirstID atomic.Value
+	var eventProbeWatch atomic.Value
+	var listenerProbeFloor atomic.Int64
+	var eventProbeIDReused atomic.Bool
 	upstream, _ := url.Parse(serviceURL)
 	reverse := httputil.NewSingleHostReverseProxy(upstream)
 	var holdExport atomic.Bool
 	var heldExports atomic.Int64
+	var calendarResultsMode atomic.Value
+	var lastHeldCalendarResult atomic.Value
 	releaseExport := make(chan struct{})
 	var releaseOnce sync.Once
 	reverse.ModifyResponse = func(response *http.Response) error {
@@ -102,6 +113,41 @@ func TestUISimulatorFixture(t *testing.T) {
 		if offline.Load() {
 			http.Error(w, "synthetic network unavailable", http.StatusServiceUnavailable)
 			return
+		}
+		if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/devices/") && strings.HasSuffix(r.URL.Path, "/result") {
+			switch calendarResultsMode.Load() {
+			case "hold":
+				lastHeldCalendarResult.Store(r.URL.Path)
+				http.Error(w, "synthetic calendar result unavailable", http.StatusServiceUnavailable)
+				return
+			case "reject-latest":
+				if r.URL.Path == lastHeldCalendarResult.Load() {
+					http.Error(w, "synthetic calendar result conflict", http.StatusConflict)
+					return
+				}
+			}
+		}
+		if eventRetryProbe.Load() && r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/devices/") && strings.HasSuffix(r.URL.Path, "/events") {
+			body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+			var events []product.DeviceEvent
+			if err != nil || json.Unmarshal(body, &events) != nil || len(events) == 0 || len(events) > 32 {
+				http.Error(w, "unexpected synthetic event batch", http.StatusBadRequest)
+				return
+			}
+			watch, _ := eventProbeWatch.Load().(string)
+			for _, event := range events {
+				if !strings.EqualFold(event.Watch, watch) {
+					continue
+				}
+				if eventProbeAttempts.Add(1) == 1 {
+					eventProbeFirstID.Store(event.ID)
+					http.Error(w, "synthetic temporary event failure", http.StatusServiceUnavailable)
+					return
+				}
+				eventProbeIDReused.Store(eventProbeFirstID.Load() == event.ID)
+				break
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		reverse.ServeHTTP(w, r)
 	}))
@@ -173,11 +219,28 @@ func TestUISimulatorFixture(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]bool{"released": true})
 		case "/status":
 			counts := map[string]int{}
+			counts["device_event_attempts"] = int(eventProbeAttempts.Load())
+			counts["device_receipt_rebased"] = 0
+			if floor := listenerProbeFloor.Load(); floor > 0 {
+				var count int
+				err := pool.QueryRow(ctx, `SELECT count(*) FROM devices WHERE user_id=$1 AND active AND listener_receipt_seq>$2`, owner, floor).Scan(&count)
+				if err != nil {
+					fail(err)
+					return
+				}
+				counts["device_receipt_rebased"] = count
+			}
+			if eventProbeIDReused.Load() {
+				counts["device_event_same_id"] = 1
+			} else {
+				counts["device_event_same_id"] = 0
+			}
 			for key, query := range map[string]string{
 				"active_apple_identities":     `SELECT count(*) FROM apple_identities WHERE user_id=$1 AND state='active'`,
 				"retried_reminders":           `SELECT count(*) FROM tasks t JOIN task_occurrences o ON o.task_id=t.id JOIN prepared_outputs p ON p.run_id=o.run_id WHERE t.user_id=$1 AND t.kind='event' AND o.state='succeeded' AND p.state='committed' AND EXISTS(SELECT 1 FROM runs r WHERE r.user_id=t.user_id AND r.aggregate_key='task:'||t.id::text AND r.state='failed')`,
 				"independent_event_completed": `SELECT count(*) FROM tasks t WHERE t.user_id=$1 AND t.kind='event' AND t.lifecycle_state='completed' AND t.review_ready_at>=(SELECT min(armed_at) FROM ui_event_failure_target) AND t.id NOT IN (SELECT task_id FROM ui_event_failure_target)`,
 				"failed_reminders":            `SELECT count(*) FROM task_occurrences o JOIN tasks t ON t.id=o.task_id WHERE t.user_id=$1 AND t.kind='event' AND o.state='failed' AND t.active_run_id IS NULL AND o.deadline>now()`,
+				"displayed_event_messages":    `SELECT count(DISTINCT m.id) FROM message_receipts mr JOIN messages m ON m.id=mr.message_id JOIN runs r ON r.id=m.source_run_id WHERE mr.user_id=$1 AND mr.stage='displayed' AND r.profile='event-v1'`,
 				"review_ready_tasks":          `SELECT count(*) FROM tasks WHERE user_id=$1 AND review_ready_at IS NOT NULL`,
 				"assistant_messages":          `SELECT count(*) FROM messages WHERE user_id=$1 AND role='assistant' AND body IS NOT NULL`,
 				"precise_limits_preserved":    `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='event' AND version>1 AND max_delay_ms=119999 AND mod(extract(milliseconds FROM expires_at)::integer,1000)=123`,
@@ -194,7 +257,7 @@ func TestUISimulatorFixture(t *testing.T) {
 				"calendar_unknown":            `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='unknown'`,
 				"calendar_tasks":              `SELECT count(*) FROM tasks WHERE user_id=$1 AND goal_kind='action'`,
 				"continued_tasks":             `SELECT count(*) FROM tasks t WHERE t.user_id=$1 AND (SELECT count(*) FROM task_occurrences oc WHERE oc.task_id=t.id)>1`,
-				"extended_calendar_deadlines": `SELECT count(*) FROM tasks t JOIN tool_operations o ON o.id=t.creation_operation_id JOIN runs r ON r.id=o.run_id WHERE t.user_id=$1 AND t.expires_at>r.deadline`,
+				"extended_calendar_deadlines": `SELECT count(*) FROM tasks t JOIN tool_operations o ON o.id=t.creation_operation_id JOIN runs r ON r.id=o.run_id WHERE t.user_id=$1 AND t.goal_kind='action' AND o.action='calendar.create' AND t.expires_at>r.deadline`,
 				"calendar_success":            `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='succeeded'`,
 			} {
 				var n int
@@ -286,6 +349,35 @@ func TestUISimulatorFixture(t *testing.T) {
 		case "/network":
 			offline.Store(body["state"] == "offline")
 			_ = json.NewEncoder(w).Encode(map[string]bool{"offline": offline.Load()})
+		case "/reply-mode":
+			interruptReply.Store(body["state"] == "interrupted")
+			_ = json.NewEncoder(w).Encode(map[string]bool{"updated": true})
+		case "/device-event-retry":
+			eventRetryProbe.Store(false)
+			eventProbeAttempts.Store(0)
+			eventProbeIDReused.Store(false)
+			listenerProbeFloor.Store(0)
+			if body["state"] == "enabled" {
+				var watch string
+				err := pool.QueryRow(ctx, `SELECT sub.watch_id::text FROM subscriptions sub JOIN tasks t ON t.id=sub.task_id
+ WHERE t.user_id=$1 AND t.kind='event' AND t.intent_state='active' AND t.lifecycle_state='open'
+ ORDER BY t.created_at DESC,t.id DESC LIMIT 1`, owner).Scan(&watch)
+				if err != nil {
+					fail(err)
+					return
+				}
+				eventProbeWatch.Store(watch)
+				var floor int64
+				err = pool.QueryRow(ctx, `UPDATE devices d SET listener_receipt_seq=d.listener_receipt_seq+5,listener_receipt_digest=NULL
+ FROM watches w WHERE d.id=w.device_id AND d.user_id=$1 AND d.active AND w.id=$2 RETURNING d.listener_receipt_seq`, owner, watch).Scan(&floor)
+				if err != nil {
+					fail(err)
+					return
+				}
+				listenerProbeFloor.Store(floor)
+				eventRetryProbe.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"updated": true})
 		case "/calendar-unknown":
 			tag, err := pool.Exec(ctx, `UPDATE tool_operations SET state='executing',expires_at=now()-interval '1 second' WHERE user_id=$1 AND action='calendar.create' AND state='ready'`, owner)
 			if err != nil {
@@ -297,6 +389,15 @@ func TestUISimulatorFixture(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"injected": true})
+		case "/calendar-result-mode":
+			switch mode := body["state"]; mode {
+			case "hold", "reject-latest", "pass":
+				calendarResultsMode.Store(mode)
+			default:
+				http.Error(w, "unknown calendar result mode", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"updated": true})
 		case "/calendar-resolution-version-bump":
 			tag, err := pool.Exec(ctx, `UPDATE tool_operations SET version=version+1
                 WHERE user_id=$1 AND action='calendar.create' AND state='unknown'`, owner)
@@ -396,7 +497,7 @@ func seedLongConversation(ctx context.Context, pool *pgxpool.Pool, key []byte, o
 	return pool.SendBatch(ctx, batch).Close()
 }
 
-func uiModelResponse(w http.ResponseWriter, r *http.Request) {
+func uiModelResponse(w http.ResponseWriter, r *http.Request, interruptReply bool) {
 	var request struct {
 		Stream   bool `json:"stream"`
 		Messages []struct {
@@ -431,13 +532,18 @@ func uiModelResponse(w http.ResponseWriter, r *http.Request) {
 		arguments, _ := json.Marshal(map[string]string{"content": "先说要点，再展开细节。"})
 		call = map[string]any{"id": "ui_" + uuid.NewString(), "type": "function", "function": map[string]string{"name": "suggest_preference", "arguments": string(arguments)}}
 	case strings.Contains(user, "创建日程") || strings.Contains(strings.ToLower(user), "create calendar"):
-		arguments, _ := json.Marshal(map[string]any{"title": "合成日历安排", "start_at_ms": time.Now().Add(48 * time.Hour).UnixMilli(), "end_at_ms": time.Now().Add(49 * time.Hour).UnixMilli()})
+		arguments, _ := json.Marshal(map[string]any{"mode": "new", "title": "合成日历安排"})
 		call = map[string]any{"id": "ui_" + uuid.NewString(), "type": "function", "function": map[string]string{"name": "calendar_create", "arguments": string(arguments)}}
+	case strings.Contains(user, "补充时区"):
+		call = map[string]any{"id": "ui_" + uuid.NewString(), "type": "function", "function": map[string]string{"name": "calendar_create", "arguments": `{"mode":"continue","time_zone":"Asia/Shanghai"}`}}
 	case strings.Contains(user, "创建聊天提醒"):
 		arguments, _ := json.Marshal(map[string]any{"instruction": "合成聊天提醒", "daily_steps": 8000, "time_zone": "Asia/Shanghai", "expires_at_ms": time.Now().Add(24 * time.Hour).UnixMilli()})
 		call = map[string]any{"id": "ui_" + uuid.NewString(), "type": "function", "function": map[string]string{"name": "condition_reminder", "arguments": string(arguments)}}
 	}
 	finish := "stop"
+	if interruptReply && strings.Contains(user, "恢复回复的合成请求") {
+		finish = "length"
+	}
 	message := map[string]any{"content": content}
 	delta := map[string]any{"content": content}
 	if call != nil {

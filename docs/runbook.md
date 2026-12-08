@@ -8,7 +8,7 @@
 2. 用迁移角色执行 `personal-agent migrate`。运行角色需要读取 `schema_migrations`，以及对业务表的 DML、对业务序列的 USAGE。测试夹具额外使用的 TRUNCATE 权限只授予测试角色。
 3. 由进程管理器注入 `APPLE_TEAM_ID`、`APPLE_CLIENT_ID`、`APPLE_KEY_ID`、`APPLE_PRIVATE_KEY_FILE`、`DATABASE_URL`、`APP_DATA_KEY`、`DEEPSEEK_API_KEY`、`MODEL_NAME`、`MODEL_INPUT_MICRO_USD_PER_MTOK`、`MODEL_OUTPUT_MICRO_USD_PER_MTOK` 和 `MODEL_RUN_BUDGET_MICRO_USD`，再启动 `personal-agent serve`。价格以每百万 token 的微美元计，运行预算以微美元计。Go 继续监听受保护的地址。iOS 的 HTTPS 入口使用设备信任的证书。
 4. 在 Apple Developer 为小皮 App ID 开启 Sign in with Apple，将专用私钥保存在服务器受限目录。iOS 用户通过原生 Apple 授权自动注册。签名安装使用对应团队和 Bundle ID。部署当前版本后，在 Apple Developer 为该 App ID 配置服务器通知 URL `https://你的服务地址/v1/auth/apple/notifications`，验证签名通知能抵达 Go 服务。
-5. 检查 `/healthz` 和 `/readyz`，验证进程和数据库迁移。登录后发送一条合成对话并检查最终回复，因为就绪检查范围只涵盖数据库和迁移。启用通知时，再核对投递和展示回执。
+5. 检查 `/healthz` 和 `/readyz`，验证进程、数据库迁移名称和摘要。登录后发送一条合成对话并检查最终回复，因为就绪检查范围只涵盖数据库和迁移。启用通知时，再核对投递和展示回执。
 
 ## 备份和恢复
 
@@ -43,4 +43,4 @@ Apple 生产端点固定为 appleid.apple.com。授权码单次兑换，失败�
 
 服务端校验签名、受众及事件时间，处理授权撤销和 Apple 账号删除。普通小皮退出撤销当前小皮会话及设备，账号删除则立即阻断执行，并通过现有控制任务撤销 Apple 令牌及擦除数据。Apple 外部调用失败时保留必要密文，检查控制任务状态及配置后恢复处理。
 
-首发模式使用 001 至 011 初始化。初次部署使用空数据库。验证备份恢复时使用同一版本及原加密密钥。
+初次部署时对空数据库运行当前程序的全部嵌入迁移。验证备份恢复时使用同一版本及原加密密钥。

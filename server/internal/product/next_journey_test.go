@@ -23,6 +23,11 @@ func TestNextIntegratedContinuationTimelineSourcesGoalExportAndErase(t *testing.
 	if len(current) != 1 {
 		t.Fatal("continuation retained obsolete approval")
 	}
+	updated, err := s.Task(ctx, user, task.ID)
+	check(t, err)
+	if updated.Instruction != "完整链路合成任务" || updated.Detail.Stage != "awaiting_approval" {
+		t.Fatalf("the original task did not reflect its latest proposed date and approval: %#v", updated)
+	}
 	command := acceptanceCommand(t, ctx, s, user, device, current[0])
 	permit, err := s.StartCommand(ctx, device, command.ID, CommandStart{Operation: command.Operation, Digest: command.Digest})
 	check(t, err)

@@ -118,7 +118,8 @@ func (s *Service) MessageReceipts(ctx context.Context, p Session, items []Messag
 			if err != nil {
 				return nil, err
 			}
-			entries = append(entries, timelineEntry{Task: task, Event: taskEvent{Key: "receipt:" + receipt.Message + ":" + strconv.FormatInt(receipt.Version, 10) + ":" + receipt.Stage, Kind: "client_" + receipt.Stage, Occurrence: occurrence, Run: run, Message: receipt.Message}})
+			message := strings.ToLower(receipt.Message)
+			entries = append(entries, timelineEntry{Task: task, Event: taskEvent{Key: "receipt:" + message + ":" + strconv.FormatInt(receipt.Version, 10) + ":" + receipt.Stage, Kind: "client_" + receipt.Stage, Occurrence: occurrence, Run: run, Message: message}})
 		}
 		if err := appendTaskEvents(ctx, tx, p.UserID, entries); err != nil {
 			return nil, err

@@ -71,8 +71,8 @@ func TestNextMemoryExportHTTP(t *testing.T) {
 			decodeError := json.NewDecoder(response.Body).Decode(&ready)
 			response.Body.Close()
 			if response.StatusCode == 200 && decodeError == nil {
-				if ready.Version != 11 {
-					t.Fatalf("readyz schema version = %d, want 11", ready.Version)
+				if ready.Version != 12 {
+					t.Fatalf("readyz schema version = %d, want 12", ready.Version)
 				}
 				break
 			}
