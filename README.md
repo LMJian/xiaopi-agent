@@ -1,8 +1,8 @@
 # 小皮
 
-小皮是一款可自托管的 iOS 个人助理。聚合仓包含 iOS SwiftUI 客户端、一个 Hertz + Eino Go 服务和共享契约。服务内的账号、Agent、队列、权限、规则和消息投递使用 PostgreSQL。
+小皮是一款可自托管的 iPhone 个人助理。你可以在对话里安排日程、设置条件提醒，并在任务页查看执行结果。这个仓库包含 SwiftUI 客户端、一个使用 Hertz 和 Eino 的 Go 服务，以及客户端与服务端的共享契约。服务使用 PostgreSQL 保存账号、任务和消息等业务数据。
 
-MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批、条件提醒、主动建议和消息补读。当前验收与剩余范围见 [MVP 进度](docs/mvp-progress.md)。
+使用 Apple 登录后，小皮会注册当前 iPhone。日历操作经你确认后，可在原 iPhone 上写入系统日历，回传结果可以在小皮里查看。条件提醒由 iPhone 判断步数或位置是否符合规则，服务端根据设备上报生成提醒。验收范围见 [MVP 进度](docs/mvp-progress.md)。
 
 - [技术方案](docs/design/harness-v0.3.md)与 [MVP 开发计划](docs/design/mvp-plan.md)
 - [D01](contracts/D01.md)、[D02](contracts/D02.md)、[JSON Schema](contracts/mvp-v1.schema.json)与 [OpenAPI](contracts/openapi.json)
@@ -12,22 +12,28 @@ MVP 已接入账号和设备身份、流式聊天、长期记忆、日历审批�
 
 客户端提供四个业务入口。
 
-- **对话**支持历史会话、流式回复、取消、离线待发与重连补读。
-- **任务**展示条件、有效期、原设备和最近执行结果，提供创建、受限编辑、暂停、恢复、取消、审批、日历续办和结果核对。任务详情可查时间线，长期目标提供四周只读回顾。
-- **建议**展示已发布的任务回顾，支持反馈、相关对话和主动授权设置。
-- **我的**集中管理记忆确认、来源与 Markdown 导出、隐私授权、健康与定位、日历通知、账号及诊断。
+- **对话**支持流式回复、取消、离线待发和重连补读。回复失败可从原消息重试或同步。日程信息不全时，可以在原对话补充，再编辑、确认并写入日历。
+- **任务**按进行中、已暂停和已结束筛选。可以创建步数和位置提醒、暂停或恢复任务，查看最近触发、执行设备、时间线及原始结果，也可以续办日程或核对写入结果。长期目标支持四周只读回顾。
+- **建议**展示基于授权任务和已确认偏好的任务回顾。可以查看相关对话、反馈，并设置授权范围、频率与静默时段。
+- **我的**支持确认、编辑和删除记忆，查看来源并导出已确认记忆为 Markdown。这里也可以管理账号、隐私授权及健康、定位、日历和通知相关能力。
 
 ## 界面预览
 
-截图来自 iPhone 18 Pro / iOS 27.2 模拟器端到端验收，使用合成账号与数据。模型 HTTP 响应由确定性测试替身提供。
+截图来自提交 `0f72051` 的 App，在 iPhone 18 Pro（iOS 27.0）模拟器上使用合成账号和示例数据采集。模型回复由确定性测试替身提供。
 
-| 对话与回复 | 任务详情 | 主动建议 | 记忆管理 |
-| --- | --- | --- | --- |
-| <img src="docs/screenshots/conversation.png" width="200" alt="对话页展示散步计划回复与消息输入框"> | <img src="docs/screenshots/task-detail.png" width="200" alt="任务详情展示步数条件、有效期与管理操作"> | <img src="docs/screenshots/suggestions.png" width="200" alt="建议页展示已发布的任务回顾与反馈入口"> | <img src="docs/screenshots/memory.png" width="200" alt="我的记忆页展示已确认偏好、来源与编辑删除入口"> |
+| 日历写入与回传 | 步数提醒 |
+| --- | --- |
+| <a href="docs/screenshots/calendar-result.png"><img src="docs/screenshots/calendar-result.png" width="240" alt="审批与设备页面展示已写入并回传的日历操作"></a> | <a href="docs/screenshots/task-detail.png"><img src="docs/screenshots/task-detail.png" width="240" alt="任务详情展示步数提醒的触发和展示状态"></a> |
+
+步数任务的「提醒条件」展示这台 iPhone 最近一次检查和上报的状态，「最近触发」展示提醒的执行与设备展示结果。
+
+| 任务回顾 | 记忆管理 |
+| --- | --- |
+| <a href="docs/screenshots/suggestions.png"><img src="docs/screenshots/suggestions.png" width="240" alt="建议页展示已发布的任务回顾、设置与反馈入口"></a> | <a href="docs/screenshots/memory.png"><img src="docs/screenshots/memory.png" width="240" alt="记忆页展示已确认偏好、查看来源与导出入口"></a> |
 
 ## 在本地启动
 
-需要 Go 1.26.2 和 PostgreSQL 17。可以复用本机 PostgreSQL，也可以用 Docker Compose 启动数据库。iOS 构建另需 macOS 和 Xcode。
+需要 Go 1.26。本地示例使用 PostgreSQL 17，可以用 Docker Compose 启动，也可以复用现有 PostgreSQL。iOS 构建另需 macOS 和 Xcode。
 
 ```sh
 git clone https://github.com/LMJian/xiaopi-agent.git
@@ -43,6 +49,8 @@ openssl rand -base64 32
 
 把第一个值填入 `.env.local` 的 `POSTGRES_PASSWORD`，并替换 `DATABASE_URL` 里的 `replace-me`。把第二个值填入 `APP_DATA_KEY`。两项都应保留供重启使用。使用已有 PostgreSQL 时，填写对应的 `DATABASE_URL`，跳过 Compose 两条命令。
 
+启动前，在 Apple Developer 为小皮 App ID 开启 Sign in with Apple 并创建专用私钥，把 `APPLE_TEAM_ID`、`APPLE_CLIENT_ID`、`APPLE_KEY_ID` 和 `APPLE_PRIVATE_KEY_FILE` 填入 `.env.local`。私钥文件使用受限权限保存。
+
 ```sh
 docker compose --env-file .env.local up -d postgres
 docker compose --env-file .env.local exec -T postgres pg_isready -U personal_agent -d personal_agent
@@ -52,8 +60,6 @@ server/bin/personal-agent migrate
 server/bin/personal-agent serve
 ```
 
-在 Apple Developer 为小皮 App ID 开启 Sign in with Apple，并创建专用私钥。将 APPLE_TEAM_ID、APPLE_CLIENT_ID、APPLE_KEY_ID 和 APPLE_PRIVATE_KEY_FILE 填入 `.env.local`。私钥文件使用受限权限保存。用户通过 iOS 的 Apple 登录自动创建账号。
-
 等 `pg_isready` 显示数据库接受连接后再执行迁移。上述命令使用 Bash 或 Zsh。在另一个终端查看服务状态。
 
 ```sh
@@ -61,7 +67,9 @@ curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-`/readyz` 检查数据库可用性，并核对迁移账本中的名称和摘要是否匹配当前程序。要使用对话和主动建议，另在 `.env.local` 配置 `DEEPSEEK_API_KEY`、模型名、输入价格、输出价格及单 Run 预算，并在重启前重新载入。具体单位和服务端部署账号见 [运行手册](docs/runbook.md)。在 iOS 模拟器的 Debug 包中填入 `http://127.0.0.1:8080`，使用 Apple 登录。Release 与真机的运行要求见 [iOS 构建](ios/README.md)。
+`/readyz` 检查数据库可用性，并核对迁移账本中的名称和摘要是否匹配当前程序。要使用对话和主动建议，另在 `.env.local` 配置 `DEEPSEEK_API_KEY`、模型名、输入价格、输出价格及单 Run 预算，并在重启前重新载入。参数单位和部署账号见 [运行手册](docs/runbook.md)。
+
+iOS 模拟器的 Debug 包可以连接 `http://127.0.0.1:8080`。真机使用设备信任的 HTTPS 服务地址和 Apple 登录，首次登录会自动创建账号。签名与连接要求见 [iOS 构建](ios/README.md)。
 
 ## 本地验证
 
@@ -74,9 +82,9 @@ python3 scripts/check-m0-ios.py
 python3 scripts/check-ui.py
 ```
 
-`check-ui.py` 使用隔离 PostgreSQL、真实 App、Hertz 和 Worker，从已安装的 iOS 运行时中选择受支持的 iPhone，默认创建临时模拟器并在测试结束后清理。UI 用例覆盖完整业务流程、长会话读写、冷启动补读、模拟器 EventKit 写入回传和合成账号删除。结果和截图附件写入 `.artifacts/current/ui/` 下的 `.xcresult`。
+`check-ui.py` 启动隔离 PostgreSQL、Go 服务与真实 App，默认创建临时 iPhone 模拟器并在测试结束后清理。用例覆盖消息恢复、原对话补全和编辑日程、EventKit 写入回传、步数事件重试、记忆来源和导出、深色模式与 VoiceOver 等场景。模型、步数样本和指定网络故障由测试控制。结果和截图附件保存在 `.artifacts/current/ui/` 下的 `.xcresult` 中。
 
-端到端检查中的模型 HTTP 传输、事件匹配及网络故障采用显式测试替身或注入。实际健康传感器、地理围栏后台唤醒和 APNs 真机投递仍需在物理设备验证。
+开发机上的 iPhone 17 Pro 真机验收已确认系统日历写入结果回传，以及步数达标后提醒在 App 内展示。HealthKit 后台唤醒、实地围栏和 APNs 网络投递仍待单独验证。 [真机验收记录](docs/mvp-iphone17pro-acceptance.md)
 
 `scripts/go-public` 使用公共 Go 依赖源。Go MVP 检查以确定性模型覆盖业务与恢复。真实模型试验可运行 `python3 scripts/check-live.py`，使用本机配置发送一条合成测试消息。
 
