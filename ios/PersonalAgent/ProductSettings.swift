@@ -366,8 +366,52 @@ struct TopicPanel: View {
     }
 }
 
-struct EventTaskForm: View {
+struct ScheduleFields: View {
+    @Binding var first: Date
+    @Binding var zone: String
+    @Binding var recurrence: ReminderRecurrence
+
+    var body: some View {
+        DatePicker("首次提醒", selection: $first, in: Date()...)
+            .environment(\.timeZone, TimeZone(identifier: zone) ?? .current)
+            .accessibilityIdentifier("task.schedule.first")
+        Picker("重复", selection: $recurrence) {
+            ForEach(ReminderRecurrence.allCases) { Text($0.title).tag($0) }
+        }.accessibilityIdentifier("task.schedule.recurrence")
+        TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
+            .accessibilityIdentifier("task.schedule.timeZone")
+    }
+
+    static func valid(first: Date, zone: String, recurrence: ReminderRecurrence) -> Bool {
+        guard let timeZone = TimeZone(identifier: zone), first > .now else { return false }
+        guard recurrence == .weekdays else { return true }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return (2...6).contains(calendar.component(.weekday, from: first))
+    }
+}
+
+struct ReminderForm: View {
     private enum Field: Hashable { case instruction, steps, timeZone }
+    private enum Trigger: String, CaseIterable, Identifiable {
+        case conditions, scheduled, workout, sleep
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .conditions: "步数或到家"
+            case .scheduled: "按时间"
+            case .workout: "训练结束"
+            case .sleep: "主睡眠结束"
+            }
+        }
+        var healthKind: String? {
+            switch self {
+            case .workout: "health.workout.completed"
+            case .sleep: "health.sleep.completed"
+            default: nil
+            }
+        }
+    }
 
     private let identity: IdentityStore?
     private let chat: ConversationStore?
@@ -379,6 +423,10 @@ struct EventTaskForm: View {
     @State private var conversation: UUID?
     @State private var newConversationID = UUID()
     @State private var name = ""
+    @State private var trigger = Trigger.conditions
+    @State private var workout = "any"
+    @State private var first = Date.now.addingTimeInterval(3600)
+    @State private var recurrence = ReminderRecurrence.once
     @State private var useSteps = true
     @State private var steps = 8000
     @State private var useHome = false
@@ -404,40 +452,83 @@ struct EventTaskForm: View {
         chat = nil
         didSave = {}
         self.approve = approve
-        let threshold = approval.rule.conditions.first { $0.kind == "health.daily_steps" }?.value
+        let conditions = approval.rule?.conditions ?? []
+        let threshold = conditions.first { $0.kind == "health.daily_steps" }?.value
         _name = State(initialValue: approval.instruction)
         _useSteps = State(initialValue: threshold != nil)
         _steps = State(initialValue: Int(threshold ?? 8000))
-        _useHome = State(initialValue: approval.rule.conditions.contains { $0.kind == "location.entered" })
-        _expiry = State(initialValue: max(approval.expires, Date()))
-        _zone = State(initialValue: approval.rule.window.timeZone)
+        _useHome = State(initialValue: conditions.contains { $0.kind == "location.entered" })
+        _expiry = State(initialValue: max(approval.expires, .now))
+        _zone = State(initialValue: approval.timeZone)
+        if let schedule = approval.schedule {
+            _trigger = State(initialValue: .scheduled)
+            _first = State(initialValue: schedule.first)
+            _recurrence = State(initialValue: schedule.recurrence)
+        } else if let leaf = conditions.first(where: { $0.kind == "health.workout.completed" }) {
+            _trigger = State(initialValue: .workout)
+            _workout = State(initialValue: leaf.activity ?? "any")
+        } else if conditions.contains(where: { $0.kind == "health.sleep.completed" }) {
+            _trigger = State(initialValue: .sleep)
+        }
     }
 
     private var valid: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.utf8.count <= 8192
-            && (useSteps || useHome) && (!useSteps || (1...100000).contains(steps))
-            && TimeZone(identifier: zone) != nil && expiry > Date()
-            && (!useHome || deviceRules.homeReady)
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name.utf8.count <= 8192,
+              TimeZone(identifier: zone) != nil, expiry > .now else { return false }
+        switch trigger {
+        case .scheduled: return first < expiry && ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence)
+        case .workout, .sleep: return true
+        case .conditions:
+            return (useSteps || useHome) && (!useSteps || (1...100000).contains(steps)) && (!useHome || deviceRules.homeReady)
+        }
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("什么时候提醒") {
-                    Toggle("当天步数", isOn: $useSteps)
-                    if useSteps {
-                        TextField("步数阈值", value: $steps, format: .number).keyboardType(.numberPad)
-                            .focused($focus, equals: .steps)
+                    if approve == nil {
+                        Picker("触发方式", selection: $trigger) {
+                            ForEach(Trigger.allCases) { Text($0.title).tag($0) }
+                        }.accessibilityIdentifier("task.trigger")
                     }
-                    Toggle("进入家附近", isOn: $useHome)
-                    if useSteps && useHome { Text("两项条件在当天都满足时提醒。").font(.footnote) }
+                    switch trigger {
+                    case .scheduled:
+                        ScheduleFields(first: $first, zone: $zone, recurrence: $recurrence)
+                        if recurrence == .weekdays && !ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence) {
+                            Text("首次提醒请选择未来的工作日。").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    case .workout:
+                        Picker("训练类型", selection: $workout) {
+                            Text("所有训练").tag("any")
+                            Text("跑步").tag("running")
+                            Text("步行训练").tag("walking")
+                            Text("骑行").tag("cycling")
+                        }.accessibilityIdentifier("task.workout")
+                    case .sleep:
+                        Text("读取到已结束的主睡眠后提醒，每天最多一次。").foregroundStyle(.secondary)
+                    case .conditions:
+                        Toggle("当天步数", isOn: $useSteps)
+                        if useSteps {
+                            TextField("步数阈值", value: $steps, format: .number).keyboardType(.numberPad)
+                                .focused($focus, equals: .steps)
+                        }
+                        Toggle("进入家附近", isOn: $useHome)
+                        if useSteps && useHome { Text("两项条件在当天都满足时提醒。").font(.footnote) }
+                    }
                 }
                 Section("想提醒你什么") {
                     TextField("提醒内容", text: $name, axis: .vertical).lineLimit(2...5)
                         .focused($focus, equals: .instruction)
                         .accessibilityIdentifier("task.instruction")
                 }
-                if useSteps || useHome {
+                if let kind = trigger.healthKind {
+                    Section("在这台 iPhone 上检查") {
+                        Text("小皮在本机判断是否完成。").font(.footnote).foregroundStyle(.secondary)
+                        Button("设置健康读取权限") { Task { await deviceRules.authorizeHealth(kind: kind) } }
+                    }
+                }
+                if trigger == .conditions && (useSteps || useHome) {
                     Section("在这台 iPhone 上检查") {
                         if useSteps {
                             Text(stepPreview ?? "这条提醒需要读取当天累计步数。")
@@ -460,13 +551,15 @@ struct EventTaskForm: View {
                         }
                     }
                 }
-                Section("提醒一次") {
+                Section("有效期") {
                     DatePicker("截止时间", selection: $expiry,
                                in: Date()...(Calendar.current.date(byAdding: .year, value: 1, to: Date()) ?? expiry))
-                    DisclosureGroup("时间设置") {
-                        TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .focused($focus, equals: .timeZone)
-                        if approve == nil { Stepper("最多延迟 \(delay) 分钟", value: $delay, in: 1...1440) }
+                    if trigger != .scheduled {
+                        DisclosureGroup("时间设置") {
+                            TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .focused($focus, equals: .timeZone)
+                            if approve == nil && trigger == .conditions { Stepper("最多延迟 \(delay) 分钟", value: $delay, in: 1...1440) }
+                        }
                     }
                 }
                 if let chat {
@@ -490,7 +583,7 @@ struct EventTaskForm: View {
             }
             .disabled(saving)
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle(approve == nil ? "创建条件提醒" : "确认条件提醒")
+            .navigationTitle(approve == nil ? "创建提醒" : "确认提醒")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -502,6 +595,16 @@ struct EventTaskForm: View {
                     Button("完成") { focus = nil }
                 }
             }
+            .onChange(of: first) {
+                if trigger == .scheduled && first >= expiry {
+                    adjustExpiry(after: first, days: recurrence == .once ? 1 : 30)
+                }
+            }
+            .onChange(of: recurrence) {
+                if trigger == .scheduled && recurrence != .once && expiry.timeIntervalSince(first) < 86_400 {
+                    adjustExpiry(after: first, days: 30)
+                }
+            }
             .task {
                 if let chat { await chat.refreshList() }
             }
@@ -509,19 +612,34 @@ struct EventTaskForm: View {
         .interactiveDismissDisabled(saving)
     }
 
+    private func adjustExpiry(after date: Date, days: Int) {
+        guard let oneYear = Calendar.current.date(byAdding: .year, value: 1, to: .now),
+              let newExpiry = Calendar.current.date(byAdding: .day, value: days, to: date) else { return }
+        expiry = min(oneYear, newExpiry)
+    }
+
     private func save() async {
         guard !saving, valid else { return }
         saving = true
         defer { saving = false }
-        var conditions: [[String: Any]] = []
-        if useSteps { conditions.append(["id":"steps","kind":"health.daily_steps","operator":"gte","value":steps]) }
-        if useHome { conditions.append(["id":"home","kind":"location.entered","place_ref":"home"]) }
-        var payload: [String: Any] = [
-            "instruction":name,
-            "expires_at_ms":Int64(expiry.timeIntervalSince1970 * 1000),
-            "rule":["op":"all","window":["kind":"local_day","time_zone":zone],"conditions":conditions,
-                    "emit":["kind":"once_per_window","on_new_subscription":"recheck"]]
-        ]
+        var payload: [String: Any] = ["instruction": name, "expires_at_ms": expiry.timeIntervalSince1970.milliseconds]
+        if trigger == .scheduled {
+            payload["schedule"] = ReminderSchedule.arguments(first: first, zone: zone, recurrence: recurrence)
+        } else {
+            var conditions: [[String: Any]] = []
+            switch trigger {
+            case .workout:
+                conditions = [["id": "workout", "kind": "health.workout.completed", "activity": workout]]
+            case .sleep:
+                conditions = [["id": "sleep", "kind": "health.sleep.completed"]]
+            case .conditions:
+                if useSteps { conditions.append(["id":"steps","kind":"health.daily_steps","operator":"gte","value":steps]) }
+                if useHome { conditions.append(["id":"home","kind":"location.entered","place_ref":"home"]) }
+            case .scheduled: break
+            }
+            payload["rule"] = ["op":"all","window":["kind":trigger == .workout ? "completion" : "local_day","time_zone":zone],
+                               "conditions":conditions,"emit":["kind":"once_per_window","on_new_subscription":trigger == .conditions ? "recheck" : "future_only"]]
+        }
         if let approve {
             if await approve(payload) { dismiss() }
             else { error = "暂未确认提醒，请检查状态后重试。" }
@@ -535,16 +653,17 @@ struct EventTaskForm: View {
                 target = try await chat.createReminderConversation(newConversationID)
                 conversation = target
             }
-            payload["kind"] = "event"
+            payload["kind"] = trigger == .scheduled ? "scheduled" : "event"
             payload["goal_kind"] = "notify"
             payload["conversation_id"] = target.uuidString.lowercased()
             payload["origin_device_id"] = device.uuidString.lowercased()
-            payload["max_delay_ms"] = delay * 60000
+            if trigger == .conditions { payload["max_delay_ms"] = delay * 60_000 }
             let body = try JSONSerialization.data(withJSONObject: payload, options: .sortedKeys)
             let key = attempt.flatMap { $0.body == body ? $0.key : nil } ?? UUID()
             attempt = (body, key)
             payload["idempotency_key"] = key.uuidString.lowercased()
             _ = try await identity.productRequest("POST", "v1/tasks", payload: productBody(payload), requestID: key)
+            if trigger != .scheduled { Task { await deviceRules.activate() } }
             didSave()
             dismiss()
         } catch { self.error = productErrorText(error) }

@@ -22,6 +22,7 @@ type Condition struct {
 	Operator string `json:"operator,omitempty"`
 	Value    int64  `json:"value,omitempty"`
 	Place    string `json:"place_ref,omitempty"`
+	Activity string `json:"activity,omitempty"`
 }
 type Rule struct {
 	Op     string `json:"op"`
@@ -37,19 +38,42 @@ type Rule struct {
 }
 
 func (r Rule) validate() error {
-	if r.Op != "all" || r.Window.Kind != "local_day" || r.Emit.Kind != "once_per_window" || r.Emit.New != "recheck" ||
+	if r.Op != "all" || r.Emit.Kind != "once_per_window" ||
 		len(r.Conditions) < 1 || len(r.Conditions) > 8 {
 		return fault.Invalid
 	}
-	if r.Window.Zone == "" || r.Window.Zone == "Local" {
+	if r.Window.Zone == "" || r.Window.Zone == "Local" || len(r.Window.Zone) > 128 {
 		return fault.Invalid
 	}
 	if _, err := time.LoadLocation(r.Window.Zone); err != nil {
 		return fault.Invalid
 	}
+	if r.Emit.New == "future_only" {
+		if len(r.Conditions) != 1 {
+			return fault.Invalid
+		}
+		c := r.Conditions[0]
+		if c.ID == "" || len(c.ID) > 40 || c.Operator != "" || c.Value != 0 || c.Place != "" {
+			return fault.Invalid
+		}
+		switch c.Kind {
+		case "health.workout.completed":
+			if r.Window.Kind == "completion" && slices.Contains([]string{"any", "running", "walking", "cycling"}, c.Activity) {
+				return nil
+			}
+		case "health.sleep.completed":
+			if r.Window.Kind == "local_day" && c.Activity == "" {
+				return nil
+			}
+		}
+		return fault.Invalid
+	}
+	if r.Window.Kind != "local_day" || r.Emit.New != "recheck" {
+		return fault.Invalid
+	}
 	names := map[string]bool{}
 	for _, c := range r.Conditions {
-		if c.ID == "" || len(c.ID) > 40 || names[c.ID] {
+		if c.ID == "" || len(c.ID) > 40 || names[c.ID] || c.Activity != "" {
 			return fault.Invalid
 		}
 		names[c.ID] = true
@@ -70,33 +94,42 @@ func (r Rule) validate() error {
 }
 
 type CreateTask struct {
-	Kind         string `json:"kind"`
-	Goal         string `json:"goal_kind"`
-	Instruction  string `json:"instruction"`
-	Conversation string `json:"conversation_id"`
-	Device       string `json:"origin_device_id,omitempty"`
-	Expires      int64  `json:"expires_at_ms"`
-	Delay        int64  `json:"max_delay_ms,omitempty"`
-	Rule         *Rule  `json:"rule,omitempty"`
-	Key          string `json:"idempotency_key"`
+	Kind         string         `json:"kind"`
+	Goal         string         `json:"goal_kind"`
+	Instruction  string         `json:"instruction"`
+	Conversation string         `json:"conversation_id"`
+	Device       string         `json:"origin_device_id,omitempty"`
+	Expires      int64          `json:"expires_at_ms"`
+	Delay        int64          `json:"max_delay_ms,omitempty"`
+	Rule         *Rule          `json:"rule,omitempty"`
+	Schedule     *ScheduleInput `json:"schedule,omitempty"`
+	Key          string         `json:"idempotency_key"`
 }
 
 func (in CreateTask) validate() error {
 	instruction := strings.TrimSpace(in.Instruction)
 	expires := time.UnixMilli(in.Expires)
-	if instruction == "" || len(instruction) > 8192 || !expires.After(time.Now()) || expires.After(time.Now().AddDate(1, 0, 0)) ||
-		in.Goal != "notify" || in.Kind != "event" || in.Rule == nil || in.Delay < 0 || in.Delay > 86400000 {
+	now := time.Now()
+	if instruction == "" || len(instruction) > 8192 || !expires.After(now) || expires.After(now.AddDate(1, 0, 0)) ||
+		in.Goal != "notify" || in.Delay < 0 || in.Delay > 86400000 {
 		return fault.Invalid
 	}
-	return in.Rule.validate()
+	switch in.Kind {
+	case "event":
+		if in.Rule != nil && in.Schedule == nil {
+			return in.Rule.validate()
+		}
+	case "scheduled":
+		if in.Rule == nil && in.Schedule != nil && in.Delay <= scheduleMaxDelay {
+			return in.Schedule.validate(now, in.Expires)
+		}
+	}
+	return fault.Invalid
 }
 
 func (s *Service) CreateTask(ctx context.Context, p Session, in CreateTask) (Object, error) {
 	if !isID(in.Key) || !isID(in.Conversation) || !isID(in.Device) {
 		return nil, fault.Invalid
-	}
-	if err := in.validate(); err != nil {
-		return nil, err
 	}
 	return withTx(ctx, s.pool, func(tx pgx.Tx) (Object, error) {
 		epoch, err := s.auth.CheckUserTx(ctx, tx, p)
@@ -105,6 +138,9 @@ func (s *Service) CreateTask(ctx context.Context, p Session, in CreateTask) (Obj
 		}
 		if out, ok, err := commandReplay(ctx, tx, p.UserID, "task-create", in.Key, in); err != nil || ok {
 			return out, err
+		}
+		if err = in.validate(); err != nil {
+			return nil, err
 		}
 		operation := id()
 		hash := hex.EncodeToString(digest(in))
@@ -136,11 +172,6 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	if !ok {
 		return nil, fault.NotFound
 	}
-	var revision int64
-	err = tx.QueryRow(ctx, `UPDATE devices SET listener_revision=listener_revision+1 WHERE id=$1 AND user_id=$2 RETURNING listener_revision`, in.Device, owner).Scan(&revision)
-	if err != nil {
-		return nil, notFound(err)
-	}
 
 	body, err := s.seal(owner, task, "instruction", []byte(instruction))
 	if err != nil {
@@ -149,41 +180,28 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	delay := in.Delay
 	if delay == 0 {
 		delay = 900000
+		if in.Rule != nil && in.Rule.Emit.New == "future_only" {
+			delay = 6 * 60 * 60 * 1000
+		}
 	}
 	t, err := scanTask(tx.QueryRow(ctx, `INSERT INTO tasks(id,user_id,conversation_id,origin_device_id,creation_operation_id,kind,goal_kind,instruction,expires_at,max_delay_ms)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING `+taskColumns, task, owner, in.Conversation, in.Device, op, in.Kind, in.Goal, body, expires, delay))
 	if err != nil {
 		return nil, err
 	}
-	watchKey := hex.EncodeToString(digest(in.Rule))
-	var watch string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM watches WHERE user_id=$1 AND device_id=$2 AND watch_key=$3 AND active`, owner, in.Device, watchKey).Scan(&watch)
-	if errors.Is(err, pgx.ErrNoRows) {
-		var n int
-		if err = tx.QueryRow(ctx, `SELECT count(*) FROM watches WHERE user_id=$1 AND device_id=$2 AND active`, owner, in.Device).Scan(&n); err != nil {
+	if in.Kind == "scheduled" {
+		var open int
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='scheduled'
+		    AND lifecycle_state='open' AND intent_state<>'canceled' AND expires_at>now()`, owner).Scan(&open); err != nil {
 			return nil, err
 		}
-		if n >= 16 {
+		if open > scheduleBatchSize {
 			return nil, fault.Limited
 		}
-		watch = id()
-		_, err = tx.Exec(ctx, `INSERT INTO watches(id,user_id,device_id,watch_key,rule,evaluation_revision) VALUES($1,$2,$3,$4,$5,$6)`, watch, owner, in.Device, watchKey, in.Rule, revision)
-	} else if err == nil {
-		// An additional subscription needs a fresh device evaluation, even when its OS listener is shared.
-		_, err = tx.Exec(ctx, `UPDATE watches SET evaluation_revision=$2,state='blocked' WHERE id=$1`, watch, revision)
-		if err == nil {
-			_, err = tx.Exec(ctx, `UPDATE subscriptions SET state='pending_config' WHERE watch_id=$1 AND state='active'`, watch)
+		if err = putSchedule(ctx, tx, owner, task, "active", *in.Schedule, in.Expires); err != nil {
+			return nil, err
 		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO subscriptions(id,user_id,task_id,watch_id,active_from_revision,state)
-            VALUES($1,$2,$3,$4,$5,'pending_config')`, id(), owner, task, watch, revision)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = s.writeConfig(ctx, tx, owner, in.Device, revision); err != nil {
+	} else if err = s.installEventWatch(ctx, tx, owner, task, in); err != nil {
 		return nil, err
 	}
 	if err = appendTaskEvent(ctx, tx, owner, t.ID, taskEvent{Key: "created:" + t.ID, Kind: "task_created"}); err != nil {
@@ -206,6 +224,51 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	return out, nil
 }
 
+func (s *Service) installEventWatch(ctx context.Context, tx pgx.Tx, owner, task string, in CreateTask) error {
+	var revision int64
+	err := tx.QueryRow(ctx, `UPDATE devices SET listener_revision=listener_revision+1 WHERE id=$1 AND user_id=$2 RETURNING listener_revision`, in.Device, owner).Scan(&revision)
+	if err != nil {
+		return notFound(err)
+	}
+
+	watchKey := hex.EncodeToString(digest(in.Rule))
+	if in.Rule.Emit.New == "future_only" {
+		// Per-task cutoffs stay stable when another health reminder is added.
+		watchKey = hex.EncodeToString(digest([]string{watchKey, task}))
+	}
+	var watch string
+	err = tx.QueryRow(ctx, `SELECT id::text FROM watches WHERE user_id=$1 AND device_id=$2 AND watch_key=$3 AND active`, owner, in.Device, watchKey).Scan(&watch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var n int
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM watches WHERE user_id=$1 AND device_id=$2 AND active`, owner, in.Device).Scan(&n); err != nil {
+			return err
+		}
+		if n >= 16 {
+			return fault.Limited
+		}
+		watch = id()
+		_, err = tx.Exec(ctx, `INSERT INTO watches(id,user_id,device_id,watch_key,rule,evaluation_revision) VALUES($1,$2,$3,$4,$5,$6)`, watch, owner, in.Device, watchKey, in.Rule, revision)
+	} else if err == nil {
+		// An additional subscription needs a fresh device evaluation, even when its OS listener is shared.
+		_, err = tx.Exec(ctx, `UPDATE watches SET evaluation_revision=$2,state='blocked' WHERE id=$1`, watch, revision)
+		if err == nil {
+			_, err = tx.Exec(ctx, `UPDATE subscriptions SET state='pending_config' WHERE watch_id=$1 AND state='active'`, watch)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO subscriptions(id,user_id,task_id,watch_id,active_from_revision,state)
+            VALUES($1,$2,$3,$4,$5,'pending_config')`, id(), owner, task, watch, revision)
+	if err != nil {
+		return err
+	}
+	if _, err = s.writeConfig(ctx, tx, owner, in.Device, revision); err != nil {
+		return err
+	}
+	return nil
+}
+
 type WatchSpec struct {
 	Key        string `json:"watch_key"`
 	ID         string `json:"watch_instance_id"`
@@ -215,11 +278,13 @@ type WatchSpec struct {
 	Evaluation int64  `json:"evaluation_revision"`
 	Rule       Rule   `json:"rule"`
 	Expiry     int64  `json:"expires_at_ms"`
+	Effective  *int64 `json:"effective_from_ms,omitempty"`
 }
 
 func (s *Service) writeConfig(ctx context.Context, tx pgx.Tx, owner, device string, revision int64) (Object, error) {
 	rows, err := tx.Query(ctx, `SELECT w.watch_key,w.id::text,w.evaluation_revision,w.rule,
-        (extract(epoch FROM max(t.expires_at))*1000)::bigint
+        (extract(epoch FROM max(t.expires_at))*1000)::bigint,
+        CASE WHEN w.rule->'emit'->>'on_new_subscription'='future_only' THEN (extract(epoch FROM w.effective_from)*1000)::bigint END
         FROM watches w JOIN subscriptions sub ON sub.watch_id=w.id JOIN tasks t ON t.id=sub.task_id
         WHERE w.user_id=$1 AND w.device_id=$2 AND w.active AND sub.state<>'retired' AND t.intent_state='active' AND t.lifecycle_state='open' AND t.expires_at>now()
         GROUP BY w.id ORDER BY w.watch_key LIMIT 16`, owner, device)
@@ -230,7 +295,7 @@ func (s *Service) writeConfig(ctx context.Context, tx pgx.Tx, owner, device stri
 	for rows.Next() {
 		var w WatchSpec
 		var raw []byte
-		if err = rows.Scan(&w.Key, &w.ID, &w.Evaluation, &raw, &w.Expiry); err != nil {
+		if err = rows.Scan(&w.Key, &w.ID, &w.Evaluation, &raw, &w.Expiry, &w.Effective); err != nil {
 			rows.Close()
 			return nil, err
 		}

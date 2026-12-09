@@ -2,6 +2,20 @@ import Foundation
 import Identity
 import SwiftUI
 
+private struct GoalProgress: Decodable {
+    let title: String
+    let weeklyTarget: Int
+    let linkedTaskIds: [UUID]
+}
+
+private struct ProgressSource: Decodable, Identifiable {
+    let entryId: UUID
+    let source: String
+    let occurredAtMs: Int64
+    let taskId: UUID?
+    var id: UUID { entryId }
+}
+
 private struct WeeklyGoalWindow: Decodable, Identifiable {
     let weekNo: Int
     let startsAtMs: Int64
@@ -11,9 +25,11 @@ private struct WeeklyGoalWindow: Decodable, Identifiable {
     let state: String
     let reason: String?
     let resultMessageId: UUID?
+    let progressCount: Int?
+    let progressEntries: [ProgressSource]?
     var id: Int { weekNo }
     var status: String {
-        ["scheduled": "等待本期检查", "running": "正在检查", "prepared": "总结待发布", "reported": "总结已发布",
+        ["scheduled": startsAtMs > Date.now.timeIntervalSince1970.milliseconds ? "尚未开始" : "等待本期检查", "running": "正在检查", "prepared": "总结待发布", "reported": "总结已发布",
          "silent": "本期无更新", "failed": "本期检查失败", "skipped": "本期已跳过"][state] ?? "状态待确认"
     }
 }
@@ -27,6 +43,7 @@ private struct WeeklyGoal: Decodable, Identifiable {
     let closedWeeks: Int
     let reportedWeeks: Int
     let windows: [WeeklyGoalWindow]?
+    let progress: GoalProgress?
     var id: UUID { goalId }
     var status: String { ["active": "跟进中", "paused": "已暂停", "completed": "四周已结束", "canceled": "已取消授权"][state] ?? "状态待确认" }
 }
@@ -46,7 +63,7 @@ struct GoalsHome: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                PageHeading(title: "长期目标", subtitle: "连续四周，回顾已有明确结果的任务。")
+                PageHeading(title: "长期目标", subtitle: "用四周记录进展，回顾有明确结果的任务。")
                 Button("创建四周回顾") { creating = true }
                     .disabled(listState.isLoading || items.contains { $0.state == "active" || $0.state == "paused" })
                 ForEach(items) { goal in
@@ -107,6 +124,9 @@ private struct GoalCreation: View {
     let account: UUID
     @State private var zone = TimeZone.current.identifier
     @State private var authorized = false
+    @State private var trackProgress = false
+    @State private var title = ""
+    @State private var weeklyTarget = 3
     @State private var saving = false
     @State private var error: String?
     @State private var key = UUID()
@@ -123,6 +143,10 @@ private struct GoalCreation: View {
               let due = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: end) else { return nil }
         return (start, due)
     }
+    private var validProgress: Bool {
+        !trackProgress || (1...120).contains(title.trimmingCharacters(in: .whitespacesAndNewlines).count)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -139,24 +163,36 @@ private struct GoalCreation: View {
                     Text("以上为当前时区预览，受理后的四个固定周期以目标详情为准。").font(.caption).foregroundStyle(.secondary)
                     Toggle("授权读取这些已完成任务并生成回顾", isOn: $authorized).accessibilityIdentifier("goal.authorize")
                 }
+                Section("目标进展") {
+                    Toggle("记录每周进展", isOn: $trackProgress).accessibilityIdentifier("goal.trackProgress")
+                    if trackProgress {
+                        TextField("目标名称", text: $title).accessibilityIdentifier("goal.progressTitle")
+                        Stepper("每周 \(weeklyTarget) 次", value: $weeklyTarget, in: 1...30)
+                        Text("可手动记一次，也可关联任务的成功结果。记录从第一期开始。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section {
                     Button("确认创建四周回顾") { Task { await create() } }
-                        .disabled(!authorized || dates == nil || saving)
+                        .disabled(!authorized || dates == nil || saving || !validProgress)
                     if let error { Text(error).foregroundStyle(.red) }
                 }
             }
             .navigationTitle("创建四周回顾")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
             .onChange(of: zone) { _, _ in key = UUID() }
+            .onChange(of: trackProgress) { key = UUID() }
+            .onChange(of: title) { key = UUID() }
+            .onChange(of: weeklyTarget) { key = UUID() }
         }
     }
     private func create() async {
         saving = true
         defer { saving = false }
         do {
-            _ = try await identity.productRequest("POST", "v1/goals", payload: productBody([
-                "kind": "weekly_review", "time_zone": zone, "idempotency_key": key.uuidString.lowercased()
-            ]))
+            var fields: [String: Any] = ["kind": "weekly_review", "time_zone": zone, "idempotency_key": key.uuidString.lowercased()]
+            if trackProgress { fields["progress"] = ["title": title, "weekly_target": weeklyTarget] }
+            _ = try await identity.productRequest("POST", "v1/goals", payload: productBody(fields), requestID: key)
             guard identity.snapshot?.userID == account else { return }
             dismiss()
         } catch {
@@ -174,15 +210,52 @@ private struct GoalDetail: View {
     @State private var error: String?
     @State private var command: String?
     @State private var saving = false
+    @State private var editLinks = false
+    @State private var sourceTask: ProductTask?
+    @State private var recordAttempt: (key: UUID, at: Int64)?
+    @State private var linkAttempt: (key: UUID, tasks: Set<UUID>)?
     @State private var generation = UUID()
     @Environment(\.scenePhase) private var scene
     private func date(_ value: Int64) -> String {
         Date(timeIntervalSince1970: Double(value) / 1000).formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: TimeZone(identifier: goal.timeZone) ?? .gmt))
     }
+    private var currentWeek: WeeklyGoalWindow? {
+        let now = Date.now.timeIntervalSince1970.milliseconds
+        return goal.windows?.first { $0.startsAtMs <= now && now < $0.endsAtMs && $0.state == "scheduled" }
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                PageHeading(title: "连续四周做周回顾", subtitle: goal.status)
+                PageHeading(title: goal.progress?.title ?? "连续四周做周回顾", subtitle: goal.status)
+                if let progress = goal.progress {
+                    AppCard {
+                        if let week = currentWeek {
+                            Text("本周 \(week.progressCount ?? 0) / \(progress.weeklyTarget) 次").font(.headline)
+                            if goal.state == "active" {
+                                Button(recordAttempt == nil ? "记一次进展" : "重试记录") {
+                                    let attempt = recordAttempt ?? (UUID(), Date.now.timeIntervalSince1970.milliseconds)
+                                    recordAttempt = attempt
+                                    Task {
+                                        if await update("record_progress", fields: ["occurred_at_ms": attempt.at], key: attempt.key) {
+                                            recordAttempt = nil
+                                        }
+                                    }
+                                }.disabled(saving || (week.progressEntries ?? []).filter { $0.source == "manual" }.count >= 30)
+                                    .accessibilityIdentifier("goal.recordProgress")
+                            }
+                        } else {
+                            Text("每周目标 \(progress.weeklyTarget) 次").font(.headline)
+                            if goal.state == "active", let next = goal.windows?.first(where: { $0.startsAtMs > Date.now.timeIntervalSince1970.milliseconds }) {
+                                Text("下一期于 \(date(next.startsAtMs)) 开始").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        if goal.state == "active" || goal.state == "paused" {
+                            Button("关联任务（已选 \(progress.linkedTaskIds.count)）") { editLinks = true }
+                                .disabled(saving).accessibilityIdentifier("goal.linkTasks")
+                        }
+                    }
+                }
                 Text("已结束 \(goal.closedWeeks)/4 期 · 已发布 \(goal.reportedWeeks) 份总结")
                 Text("时区 \(goal.timeZone)").font(.subheadline).foregroundStyle(.secondary)
                 ForEach(goal.windows ?? []) { window in
@@ -190,6 +263,19 @@ private struct GoalDetail: View {
                         Text("第 \(window.weekNo) 期 · \(window.status)").font(.headline)
                         Text("\(date(window.startsAtMs)) 至 \(date(window.endsAtMs))").font(.subheadline)
                         Text("检查 \(date(window.dueAtMs))\n补做截止 \(date(window.deadlineMs))").font(.caption).foregroundStyle(.secondary)
+                        if let entries = window.progressEntries, !entries.isEmpty {
+                            DisclosureGroup("进展来源 · \(entries.count) 条") {
+                                ForEach(entries) { entry in
+                                    if let id = entry.taskId {
+                                        Button("任务完成 · " + date(entry.occurredAtMs)) {
+                                            Task { await openSource(id) }
+                                        }
+                                    } else {
+                                        Text("手动记录 · " + date(entry.occurredAtMs)).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }.accessibilityIdentifier("goal.progressSources.\(window.weekNo)")
+                        }
                         if let reason = window.reason { Text(reasonText(reason)).font(.caption).foregroundStyle(.secondary) }
                         if let message = window.resultMessageId {
                             NavigationLink("查看本期总结") {
@@ -211,6 +297,20 @@ private struct GoalDetail: View {
         .task(id: scene) { if scene == .active { await load() } }
         .onChange(of: scene) { _, phase in if phase != .active { generation = UUID() } }
         .refreshable { await load() }
+        .sheet(isPresented: $editLinks) {
+            if let progress = goal.progress {
+                GoalTaskPicker(identity: identity, initial: Set(progress.linkedTaskIds)) { tasks in
+                    let id = linkAttempt.flatMap { $0.tasks == tasks ? $0.key : nil } ?? UUID()
+                    linkAttempt = (id, tasks)
+                    let result = await update("set_tasks", fields: ["task_ids": tasks.map { $0.uuidString.lowercased() }.sorted()], key: id)
+                    if result { linkAttempt = nil }
+                    return result
+                }
+            }
+        }
+        .sheet(item: $sourceTask) { task in
+            NavigationStack { TaskDetail(task: task, identity: identity, chat: chat, account: account, didChange: {}) }
+        }
         .confirmationDialog("确认更改目标？", isPresented: Binding(get: { command != nil }, set: { if !$0 { command = nil } })) {
             if let command { Button(command == "cancel" ? "确认撤销授权" : "确认更改", role: command == "cancel" ? .destructive : nil) { Task { await update(command) } } }
         } message: { Text("暂停会终止在途检查并跳过已到期周期。恢复从之后符合条件的周期继续。取消会结束全部剩余周期。") }
@@ -232,25 +332,114 @@ private struct GoalDetail: View {
             self.error = productErrorText(error)
         }
     }
-    private func update(_ action: String) async {
+    private func openSource(_ id: UUID) async {
+        do {
+            let body = try await identity.productRequest("GET", "v1/tasks/" + id.uuidString.lowercased())
+            guard identity.snapshot?.userID == account else { return }
+            sourceTask = try productDecode(ProductTask.self, from: body)
+        } catch {
+            self.error = productErrorText(error)
+        }
+    }
+
+    @discardableResult
+    private func update(_ action: String, fields: [String: Any] = [:], key: UUID = UUID()) async -> Bool {
+        guard !saving else { return false }
         command = nil
         generation = UUID()
         saving = true
         defer { saving = false }
         do {
-            let data = try await identity.productRequest("PATCH", "v1/goals/" + goal.id.uuidString.lowercased(), payload: productBody([
-                "expected_version": goal.version, "command": action, "idempotency_key": UUID().uuidString.lowercased()
-            ]))
+            var body = fields
+            body["expected_version"] = goal.version
+            body["command"] = action
+            body["idempotency_key"] = key.uuidString.lowercased()
+            let data = try await identity.productRequest("PATCH", "v1/goals/" + goal.id.uuidString.lowercased(),
+                                                         payload: productBody(body), requestID: key)
             let fresh = try productDecode(WeeklyGoal.self, from: data)
-            guard identity.snapshot?.userID == account else { return }
+            guard identity.snapshot?.userID == account else { return false }
             goal = fresh
             error = nil
+            return true
         } catch {
-            guard identity.snapshot?.userID == account else { return }
+            guard identity.snapshot?.userID == account else { return false }
             if (error as? IdentityError)?.status == 409 {
+                recordAttempt = nil
+                linkAttempt = nil
                 await load()
                 self.error = "目标状态已变化，已刷新。请核对后重新选择操作。"
             } else { self.error = productErrorText(error) }
+            return false
+        }
+    }
+}
+
+private struct GoalTaskPicker: View {
+    let identity: IdentityStore
+    let save: (Set<UUID>) async -> Bool
+    @State private var selected: Set<UUID>
+    @State private var tasks: [ProductTask] = []
+    @State private var cursor: String?
+    @State private var state: ListLoadState = .idle
+    @State private var saving = false
+    @State private var saveFailed = false
+    @Environment(\.dismiss) private var dismiss
+
+    init(identity: IdentityStore, initial: Set<UUID>, save: @escaping (Set<UUID>) async -> Bool) {
+        self.identity = identity
+        self.save = save
+        _selected = State(initialValue: initial)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(tasks) { task in
+                        Toggle(task.title, isOn: Binding(get: { selected.contains(task.id) }, set: { checked in
+                            if checked { selected.insert(task.id) } else { selected.remove(task.id) }
+                        }))
+                        .disabled(selected.count >= 8 && !selected.contains(task.id))
+                    }
+                    if cursor != nil {
+                        Button("加载更多任务") { Task { await load(more: true) } }.disabled(state.isLoading)
+                    }
+                    ListLoadFeedback(state: state, isEmpty: tasks.isEmpty, retry: { more in Task { await load(more: more) } }) {
+                        Text("没有可关联的任务。").foregroundStyle(.secondary)
+                    }
+                } header: { Text("已选 \(selected.count) / 8") }
+                if saveFailed { InlineNotice(text: "暂未保存，请返回检查目标状态或重试。") }
+            }
+            .navigationTitle("关联任务")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            if await save(selected) { dismiss() } else { saveFailed = true }
+                        }
+                    }.disabled(saving)
+                }
+            }
+            .task { await load() }
+        }
+    }
+
+    private func load(more: Bool = false) async {
+        guard !state.isLoading else { return }
+        state = .loading
+        do {
+            let suffix = more ? cursor.map { "?cursor=" + $0 } ?? "" : ""
+            let body = try await identity.productRequest("GET", "v1/tasks" + suffix)
+            let page = try productDecode(TaskPage.self, from: body)
+            let matches = page.items.filter { $0.goalKind == "action" || $0.goalKind == "notify" }
+            tasks = more ? tasks + matches : matches
+            cursor = page.nextCursor
+            state = .loaded
+        } catch {
+            state = .failed(productErrorText(error), more: more)
         }
     }
 }

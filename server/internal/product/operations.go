@@ -38,9 +38,10 @@ type Decision struct {
 }
 
 type ReminderApprovalArguments struct {
-	Instruction string `json:"instruction"`
-	Expires     int64  `json:"expires_at_ms"`
-	Rule        *Rule  `json:"rule"`
+	Instruction string         `json:"instruction"`
+	Expires     int64          `json:"expires_at_ms"`
+	Rule        *Rule          `json:"rule,omitempty"`
+	Schedule    *ScheduleInput `json:"schedule,omitempty"`
 }
 type Operation struct {
 	ID         string `json:"operation_id"`
@@ -355,7 +356,8 @@ func (s *Service) Decide(ctx context.Context, p Session, approval string, in Dec
 			if err := json.Unmarshal(info.Arguments, &proposal); err != nil {
 				return nil, err
 			}
-			proposal.Instruction, proposal.Expires, proposal.Rule = strings.TrimSpace(edited.Instruction), edited.Expires, edited.Rule
+			proposal.Instruction, proposal.Expires = strings.TrimSpace(edited.Instruction), edited.Expires
+			proposal.Rule, proposal.Schedule = edited.Rule, edited.Schedule
 			if err := proposal.validate(); err != nil {
 				return nil, err
 			}
@@ -584,6 +586,10 @@ func (s *Service) Result(ctx context.Context, p Session, command string, in Comm
 				if err != nil {
 					return Operation{}, err
 				}
+				if _, err = tx.Exec(ctx, `DELETE FROM goal_progress_entries e USING task_occurrences o
+				    WHERE e.user_id=$1 AND o.user_id=$1 AND o.operation_id=$2 AND e.occurrence_id=o.id`, p.UserID, in.Operation); err != nil {
+					return Operation{}, err
+				}
 			}
 		} else {
 			raw, err := json.Marshal(in.Result)
@@ -763,7 +769,10 @@ func (s *Service) completeCalendarTask(ctx context.Context, tx pgx.Tx, owner, op
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE tasks t SET lifecycle_state='completed' WHERE user_id=$1 AND EXISTS(SELECT 1 FROM task_occurrences oc WHERE oc.task_id=t.id AND oc.operation_id=$2 AND oc.id=(SELECT latest.id FROM task_occurrences latest WHERE latest.task_id=t.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1))`, owner, operation)
-	return err
+	if err != nil {
+		return err
+	}
+	return stampTaskProgress(ctx, tx, owner, operation, "")
 }
 
 func (s *Service) advanceCalendarWait(ctx context.Context, tx pgx.Tx, wait, kind string) error {

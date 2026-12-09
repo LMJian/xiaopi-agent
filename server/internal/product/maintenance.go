@@ -34,6 +34,7 @@ func (s *Service) StartMaintenance(ctx context.Context) func() {
 }
 
 func (s *Service) maintain(ctx context.Context) error {
+	scheduleError := s.maintainSchedules(ctx)
 	goalError := s.maintainGoals(ctx)
 	rows, err := s.pool.Query(ctx, `SELECT t.user_id::text,t.id::text FROM topic_settings s JOIN tasks t ON t.id=s.task_id
    JOIN users u ON u.id=t.user_id WHERE u.active AND t.intent_state='active' AND t.active_run_id IS NULL AND s.next_due<=now()
@@ -50,7 +51,7 @@ func (s *Service) maintain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	failures := []error{goalError, s.maintainDispatches(ctx)}
+	failures := []error{scheduleError, goalError, s.maintainDispatches(ctx)}
 	for _, t := range topics {
 		failures = append(failures, s.scheduleTopic(ctx, t.owner, t.task))
 	}
@@ -86,6 +87,7 @@ func (s *Service) maintain(ctx context.Context) error {
 				return false, err
 			}
 			for _, q := range []string{
+				`UPDATE task_schedules q SET next_fire_at=NULL FROM tasks t WHERE t.id=q.task_id AND q.user_id=$1 AND q.next_fire_at IS NOT NULL AND t.expires_at<=now()`,
 				`UPDATE notifications SET state='failed' WHERE user_id=$1 AND state='pending' AND deadline<=now()`,
 				`DELETE FROM run_drafts d USING runs r LEFT JOIN prepared_outputs p ON p.run_id=r.id
                    WHERE d.user_id=$1 AND d.run_id=r.id AND (r.state IN ('failed','canceled') OR p.state IN ('committed','failed','suppressed'))`,
@@ -134,10 +136,11 @@ func (s *Service) maintainDispatches(ctx context.Context) error {
 	}
 	rows, err := s.pool.Query(ctx, `SELECT d.user_id::text,d.device_id::text,min(d.created_at)
 	  FROM event_dispatches d JOIN subscriptions sub ON sub.id=d.subscription_id
-	  JOIN tasks t ON t.id=sub.task_id JOIN users u ON u.id=d.user_id
+	  JOIN tasks t ON t.id=sub.task_id JOIN users u ON u.id=d.user_id JOIN watches w ON w.id=sub.watch_id
 	  JOIN events e ON e.id=d.event_id AND e.device_id=d.device_id
 	  WHERE d.state='pending' AND sub.state='active' AND u.active AND t.intent_state='active'
-	    AND t.lifecycle_state='open' AND LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')>now()
+	    AND t.lifecycle_state='open' AND (t.active_run_id IS NULL OR w.rule->'emit'->>'on_new_subscription'<>'future_only')
+	    AND LEAST(t.expires_at,e.occurred_at+t.max_delay_ms*interval '1 millisecond')>now()
 	    AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=d.user_id AND j.dedupe_key='dispatch:'||d.id::text)
 	  GROUP BY d.user_id,d.device_id ORDER BY min(d.created_at),d.user_id,d.device_id LIMIT 12`)
 	if err != nil {

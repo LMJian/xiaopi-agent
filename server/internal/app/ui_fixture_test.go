@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"personal-agent/server/internal/testutil"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,11 +95,18 @@ func TestUISimulatorFixture(t *testing.T) {
 	reverse := httputil.NewSingleHostReverseProxy(upstream)
 	var holdExport atomic.Bool
 	var heldExports atomic.Int64
+	var taskDetailReads atomic.Int64
 	var calendarResultsMode atomic.Value
 	var lastHeldCalendarResult atomic.Value
 	releaseExport := make(chan struct{})
 	var releaseOnce sync.Once
 	reverse.ModifyResponse = func(response *http.Response) error {
+		if response.Request.Method == http.MethodGet && response.StatusCode == http.StatusOK {
+			taskID, ok := strings.CutPrefix(response.Request.URL.Path, "/v1/tasks/")
+			if ok && !strings.Contains(taskID, "/") {
+				taskDetailReads.Add(1)
+			}
+		}
 		if response.Request.URL.Path == "/v1/memories/export" && holdExport.Load() {
 			heldExports.Add(1)
 			select {
@@ -219,6 +228,7 @@ func TestUISimulatorFixture(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]bool{"released": true})
 		case "/status":
 			counts := map[string]int{}
+			counts["task_detail_reads"] = int(taskDetailReads.Load())
 			counts["device_event_attempts"] = int(eventProbeAttempts.Load())
 			counts["device_receipt_rebased"] = 0
 			if floor := listenerProbeFloor.Load(); floor > 0 {
@@ -258,7 +268,15 @@ func TestUISimulatorFixture(t *testing.T) {
 				"calendar_tasks":              `SELECT count(*) FROM tasks WHERE user_id=$1 AND goal_kind='action'`,
 				"continued_tasks":             `SELECT count(*) FROM tasks t WHERE t.user_id=$1 AND (SELECT count(*) FROM task_occurrences oc WHERE oc.task_id=t.id)>1`,
 				"extended_calendar_deadlines": `SELECT count(*) FROM tasks t JOIN tool_operations o ON o.id=t.creation_operation_id JOIN runs r ON r.id=o.run_id WHERE t.user_id=$1 AND t.goal_kind='action' AND o.action='calendar.create' AND t.expires_at>r.deadline`,
-				"calendar_success":            `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='succeeded'`,
+				"timed_reminders":             `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='scheduled'`,
+				"timed_reminder_results": `SELECT count(*) FROM task_occurrences o JOIN tasks t ON t.id=o.task_id
+				  JOIN prepared_outputs p ON p.run_id=o.run_id WHERE t.user_id=$1 AND t.kind='scheduled' AND p.state='committed'`,
+				"health_reminder_results": `SELECT count(*) FROM task_occurrences o JOIN subscriptions s ON s.task_id=o.task_id
+				  JOIN watches w ON w.id=s.watch_id JOIN prepared_outputs p ON p.run_id=o.run_id
+				  WHERE o.user_id=$1 AND w.rule->'emit'->>'on_new_subscription'='future_only' AND p.state='committed'`,
+				"goal_manual_marks": `SELECT count(*) FROM goal_progress_entries WHERE user_id=$1 AND source='manual'`,
+				"goal_linked_tasks": `SELECT count(*) FROM goal_progress_tasks WHERE user_id=$1`,
+				"calendar_success":  `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='succeeded'`,
 			} {
 				var n int
 				if err := pool.QueryRow(ctx, query, owner).Scan(&n); err != nil {
@@ -336,6 +354,36 @@ func TestUISimulatorFixture(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"loaded_precise_values": true})
+		case "/scheduled-reminder-due":
+			delaySeconds := 125
+			if body["subsequent"] == "true" {
+				delaySeconds = 2
+			}
+			tag, err := pool.Exec(ctx, `UPDATE task_schedules q SET
+			  first_fire_at=now()-make_interval(secs=>$2),next_fire_at=now()-make_interval(secs=>$2)
+			  WHERE q.task_id=(SELECT id FROM tasks WHERE user_id=$1 AND kind='scheduled' AND lifecycle_state='open'
+			  AND intent_state='active' ORDER BY created_at DESC,id DESC LIMIT 1)`, owner, float64(delaySeconds))
+			if err != nil {
+				fail(err)
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				fail(fmt.Errorf("expected one active timed reminder"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"scheduled": true})
+		case "/goal-current-week":
+			tag, err := pool.Exec(ctx, `UPDATE goal_review_windows w SET starts_at=now()-interval '1 hour' FROM goals g
+			  WHERE g.user_id=$1 AND g.state='active' AND g.id=w.goal_id AND w.week_no=1 AND w.ends_at>now()`, owner)
+			if err != nil {
+				fail(err)
+				return
+			}
+			if tag.RowsAffected() != 1 {
+				fail(fmt.Errorf("expected one active goal"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]bool{"started": true})
 		case "/topic-due":
 			_, err := pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE user_id=$1`, owner)
 			if err != nil {
@@ -426,7 +474,8 @@ func TestUISimulatorFixture(t *testing.T) {
 				fail(err)
 				return
 			}
-			selected, err := pool.Exec(ctx, `INSERT INTO ui_event_failure_target(task_id) SELECT id FROM tasks WHERE user_id=$1 AND kind='event' AND lifecycle_state='open' ORDER BY created_at DESC,id DESC LIMIT 1`, owner)
+			selected, err := pool.Exec(ctx, `INSERT INTO ui_event_failure_target(task_id) SELECT id FROM tasks
+				WHERE user_id=$1 AND id=$2 AND kind='event' AND lifecycle_state='open'`, owner, body["task_id"])
 			if err != nil {
 				fail(err)
 				return
@@ -437,7 +486,7 @@ func TestUISimulatorFixture(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"armed": true})
 		case "/matched-event":
-			if err := uiMatchedEvent(ctx, pool, owner, serviceURL); err != nil {
+			if err := uiMatchedEvent(ctx, pool, owner, serviceURL, body["task_id"]); err != nil {
 				fail(err)
 				return
 			}
@@ -570,14 +619,33 @@ func uiModelResponse(w http.ResponseWriter, r *http.Request, interruptReply bool
 	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
 }
 
-func uiMatchedEvent(ctx context.Context, pool *pgxpool.Pool, owner, address string) error {
-	var device string
-	var seq int64
-	err := pool.QueryRow(ctx, `SELECT d.id::text,d.listener_receipt_seq FROM devices d WHERE d.user_id=$1 AND d.active AND EXISTS
-        (SELECT 1 FROM tasks t WHERE t.origin_device_id=d.id AND t.kind='event' AND t.intent_state='active' AND t.lifecycle_state='open')
-        ORDER BY d.id DESC LIMIT 1`, owner).Scan(&device, &seq)
-	if err != nil {
-		return err
+func uiMatchedEvent(ctx context.Context, pool *pgxpool.Pool, owner, address, taskID string) error {
+	var device, watchID string
+	// Let the simulator install the rule with its normal receipt before injecting a sample.
+	// A second receipt writer on behalf of the same device would race its outbox sequence.
+	readyCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(120 * time.Millisecond)
+	defer ticker.Stop()
+	var err error
+	for {
+		err = pool.QueryRow(readyCtx, `SELECT d.id::text, w.id::text FROM tasks t
+		  JOIN subscriptions sub ON sub.task_id=t.id JOIN watches w ON w.id=sub.watch_id
+		  JOIN devices d ON d.id=w.device_id AND d.id=t.origin_device_id
+		  WHERE t.user_id=$1 AND t.id=$2 AND t.kind='event' AND t.intent_state='active'
+		    AND t.lifecycle_state='open' AND t.expires_at>now()
+		    AND d.active AND sub.state='active' AND w.active AND w.state='running'`, owner, taskID).Scan(&device, &watchID)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		select {
+		case <-readyCtx.Done():
+			return fmt.Errorf("fixture waits for the simulator to confirm the active listener: %w", readyCtx.Err())
+		case <-ticker.C:
+		}
 	}
 	token := "dev_ui_fixture_" + uuid.NewString()
 	_, err = pool.Exec(ctx, `INSERT INTO device_tokens(token_hash,device_id,expires_at) VALUES($1,$2,now()+interval '15 minutes')`, auth.Digest(token), device)
@@ -620,23 +688,37 @@ func uiMatchedEvent(ctx context.Context, pool *pgxpool.Pool, owner, address stri
 	if err = json.Unmarshal(raw, &config); err != nil {
 		return err
 	}
-	if len(config.Upserts) == 0 {
-		return fmt.Errorf("no active synthetic watches")
+	index := slices.IndexFunc(config.Upserts, func(watch product.WatchSpec) bool { return watch.ID == watchID })
+	if index < 0 {
+		return fmt.Errorf("listener for fixture task %s is missing from the device snapshot", taskID)
 	}
-	results := make([]product.WatchResult, 0, len(config.Upserts))
-	events := make([]product.DeviceEvent, 0, len(config.Upserts))
-	now := time.Now()
-	for _, watch := range config.Upserts {
-		location, err := time.LoadLocation(watch.Rule.Window.Zone)
-		if err != nil {
-			return err
-		}
-		results = append(results, product.WatchResult{ID: watch.ID, State: "running"})
-		events = append(events, product.DeviceEvent{ID: uuid.NewString(), Watch: watch.ID, Revision: config.Revision, At: now.UnixMilli(), Window: now.In(location).Format("2006-01-02"), Data: product.Object{"matched": true}})
-	}
-	if _, err = send("POST", "/v1/devices/"+device+"/listeners/receipts", product.ListenerReceipt{Seq: seq + 1, Revision: config.Revision, Results: results}); err != nil {
+	rule := config.Upserts[index].Rule
+	location, err := time.LoadLocation(rule.Window.Zone)
+	if err != nil {
 		return err
 	}
-	_, err = send("POST", "/v1/devices/"+device+"/events", events)
-	return err
+	now := time.Now()
+	window := now.In(location).Format("2006-01-02")
+	if rule.Window.Kind == "completion" {
+		window = uuid.NewString()
+	}
+	event := product.DeviceEvent{ID: uuid.NewString(), Watch: watchID, Revision: config.Revision, At: now.UnixMilli(), Window: window, Data: product.Object{"matched": true}}
+	raw, err = send("POST", "/v1/devices/"+device+"/events", []product.DeviceEvent{event})
+	if err != nil {
+		return err
+	}
+	var receipts []struct {
+		Status  string `json:"status"`
+		Matched int    `json:"matched_subscriptions"`
+	}
+	if err = json.Unmarshal(raw, &receipts); err != nil {
+		return err
+	}
+	if len(receipts) != 1 {
+		return fmt.Errorf("fixture expected one event receipt, got %d", len(receipts))
+	}
+	if receipt := receipts[0]; receipt.Status != "accepted" || receipt.Matched < 1 {
+		return fmt.Errorf("fixture event for task %s did not match an active subscription: %+v", taskID, receipt)
+	}
+	return nil
 }

@@ -37,15 +37,14 @@ struct CalendarPayload: Codable {
 struct ProposedReminder: Decodable {
     let instruction: String
     let expiresAtMs: Int64
-    let rule: WatchRule
+    let rule: WatchRule?
+    let schedule: ReminderSchedule?
     var expires: Date { Date(timeIntervalSince1970: Double(expiresAtMs) / 1000) }
     var conditions: String {
-        rule.conditions.map { leaf in
-            if leaf.kind == "health.daily_steps", let count = leaf.value { return "当天达到 \(count) 步" }
-            if leaf.kind == "location.entered", leaf.placeRef == "home" { return "进入家附近" }
-            return "未知条件"
-        }.joined(separator: "，且")
+        if let schedule { return schedule.firstDescription + " · " + schedule.recurrence.title }
+        return rule?.descriptionText ?? "等待确认时间"
     }
+    var timeZone: String { schedule?.timeZone ?? rule?.window.timeZone ?? TimeZone.current.identifier }
 }
 
 struct PendingApproval: Decodable, Identifiable {
@@ -203,9 +202,12 @@ final class CalendarInbox: ObservableObject {
             }
             let history = try decode(PermissionPage.self, await identity.productRequest("GET", "v1/approvals"))
             var pending: [CalendarReconciliation] = []
-            let ids = Set(history.items.filter { $0.state == "allowed" }.map { $0.operationId }
-                          + records.map { $0.command.operationId })
-            let selected = operationFilter.map { [$0] } ?? Array(ids.sorted { $0.uuidString < $1.uuidString }.prefix(32))
+            let localUncertain = records.filter { !$0.uploaded || $0.state == "unknown" }
+            let candidates = localUncertain.map { $0.command.operationId }
+                + history.items.filter { $0.state == "allowed" && $0.action == "calendar.create" }.map { $0.operationId }
+                + records.map { $0.command.operationId }
+            var seen: Set<UUID> = []
+            let selected = operationFilter.map { [$0] } ?? Array(candidates.filter { seen.insert($0).inserted }.prefix(32))
             for id in selected {
                 guard revision == refreshRevision, !Task.isCancelled else { return }
                 let fact = try decode(OperationFact.self, await identity.productRequest("GET", "v1/operations/" + id.uuidString.lowercased()))
@@ -316,7 +318,9 @@ final class CalendarInbox: ObservableObject {
         defer { busy = false }
         error = nil
         do {
-            guard try await calendar.requestWriteOnlyAccessToEvents(),
+            let fullAccess = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            let writeAccess = fullAccess ? true : try await calendar.requestWriteOnlyAccessToEvents()
+            guard writeAccess,
                   UIApplication.shared.applicationState == .active,
                   let target = calendar.defaultCalendarForNewEvents else {
                 error = "请在前台允许日历写入后重试。"
@@ -398,7 +402,7 @@ final class CalendarInbox: ObservableObject {
     }
 }
 
-private extension TimeInterval {
+extension TimeInterval {
     var milliseconds: Int64 { Int64(self * 1000) }
 }
 
@@ -461,7 +465,10 @@ struct ActionCenter: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Button("重试回传") { Task { await inbox.retryResults(operation: operationFilter) } }
+                if inbox.records.contains(where: { (operationFilter == nil || $0.command.operationId == operationFilter) &&
+                    !$0.uploaded && ["succeeded", "failed", "unknown"].contains($0.state) }) {
+                    Button("重试回传") { Task { await inbox.retryResults(operation: operationFilter) } }
+                }
             }
             let unresolved = inbox.unresolved.filter { operationFilter == nil || $0.id == operationFilter }
             if !unresolved.isEmpty {
@@ -501,7 +508,7 @@ struct ActionCenter: View {
                         await inbox.decide(item, allow: true, edited: edited)
                     }
                 } else if let reminder = item.reminder {
-                    EventTaskForm(approval: reminder) { edited in
+                    ReminderForm(approval: reminder) { edited in
                         let saved = await inbox.decide(item, allow: true, reminder: edited)
                         if saved { didChangeTasks() }
                         return saved
@@ -543,7 +550,7 @@ struct ActionCenter: View {
                 if let event = item.arguments {
                     Text(event.summary)
                 } else if let rule = item.reminder {
-                    Text("\(rule.instruction) · \(rule.conditions) · \(rule.rule.window.timeZone) · 截止 \(rule.expires.formatted())")
+                    Text("\(rule.instruction) · \(rule.conditions) · \(rule.timeZone) · 截止 \(rule.expires.formatted())")
                 }
             }
             .confirmationDialog("在这台设备写入日历？", isPresented: Binding(
@@ -837,7 +844,7 @@ struct ConversationActionCard: View {
             if let event = approval.arguments {
                 Text(event.dateSummary).font(.subheadline)
             } else if let reminder = approval.reminder {
-                Text(reminder.conditions + " · 提醒一次").font(.subheadline)
+                Text(reminder.conditions).font(.subheadline)
                 Text("截至 " + reminder.expires.formatted()).font(.caption).foregroundStyle(.secondary)
             }
             Text(status).font(.subheadline).accessibilityIdentifier("chat.action.status")
@@ -878,7 +885,7 @@ struct ConversationActionCard: View {
             if let event = approval.arguments {
                 CalendarApprovalEditor(event: event) { await decide(allow: true, edited: $0) }
             } else if let reminder = approval.reminder {
-                EventTaskForm(approval: reminder) { await decide(allow: true, reminder: $0) }
+                ReminderForm(approval: reminder) { await decide(allow: true, reminder: $0) }
             }
         }
         .sheet(isPresented: $resolving) {
@@ -894,5 +901,145 @@ struct ConversationActionCard: View {
         if saved, approval.reminder != nil { didChangeTasks() }
         await refresh()
         return saved
+    }
+}
+
+struct CalendarAvailabilitySheet: View {
+    private enum Reading {
+        case idle, loading, denied, failed, loaded([DateInterval])
+    }
+    private let calendar = Calendar.current
+    let use: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @State private var reading = Reading.idle
+    @State private var displayDay = Date.now
+    @State private var selected: DateInterval?
+    @State private var title = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("小皮只在本机读取明日的日程时间。选定空档并填写标题后，可把 30 分钟的草稿带入对话。")
+                        .foregroundStyle(.secondary)
+                }
+                if let selected {
+                    Section("准备日程") {
+                        let end = selected.start.addingTimeInterval(30 * 60)
+                        Text(selected.start.formatted(date: .omitted, time: .shortened) + "–" +
+                             end.formatted(date: .omitted, time: .shortened))
+                        TextField("日程标题", text: $title).accessibilityIdentifier("availability.title")
+                        Button("带入对话") {
+                            use(request(for: selected, title: title.trimmingCharacters(in: .whitespacesAndNewlines)))
+                            dismiss()
+                        }.disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.utf8.count > 240)
+                    }
+                }
+                switch reading {
+                case .idle:
+                    Button("读取明日日历") { Task { await load() } }.accessibilityIdentifier("availability.read")
+                case .loading:
+                    ProgressView("正在读取明日空档")
+                case .denied:
+                    InlineNotice(text: "小皮目前无法读取日历。你可以在系统设置中允许访问。")
+                        .accessibilityIdentifier("availability.denied")
+                    Button("打开系统设置") {
+                        if let address = URL(string: UIApplication.openSettingsURLString) { openURL(address) }
+                    }
+                    Button("重新检查") { Task { await load() } }
+                case .failed:
+                    InlineNotice(text: "这次未能读取日历。")
+                    Button("重试") { Task { await load() } }
+                case .loaded(let slots):
+                    Section(displayDay.formatted(date: .abbreviated, time: .omitted)) {
+                        if slots.isEmpty { Text("明天 08:00 至 22:00 没有至少 30 分钟的空档。") }
+                        ForEach(slots, id: \.start) { interval in
+                            Button {
+                                selected = interval
+                            } label: {
+                                let start = interval.start.formatted(date: .omitted, time: .shortened)
+                                let end = interval.end.formatted(date: .omitted, time: .shortened)
+                                Label(start + "–" + end, systemImage: "clock")
+                            }.accessibilityIdentifier("availability.slot")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("明日空档")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+    }
+
+    private func load() async {
+        reading = .loading
+        guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: .now)),
+              let from = calendar.date(bySettingHour: 8, minute: 0, second: 0, of: tomorrow),
+              let until = calendar.date(bySettingHour: 22, minute: 0, second: 0, of: tomorrow), from < until else {
+            reading = .failed
+            return
+        }
+        displayDay = tomorrow
+        let window = DateInterval(start: from, end: until)
+        #if UI_TESTING
+        let fixture = ProcessInfo.processInfo.environment["PERSONAL_AGENT_UI_AVAILABILITY"]
+        if fixture == "denied" {
+            reading = .denied
+            return
+        }
+        if fixture == "busy" {
+            reading = .loaded(freeIntervals(in: window, busy: [
+                DateInterval(start: from, duration: 3600),
+                DateInterval(start: from.addingTimeInterval(1800), duration: 5400)
+            ]))
+            return
+        }
+        #endif
+        do {
+            let store = EKEventStore()
+            let authorized = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            let access = authorized ? true : try await store.requestFullAccessToEvents()
+            guard access else {
+                reading = .denied
+                return
+            }
+            let predicate = store.predicateForEvents(withStart: window.start, end: window.end, calendars: nil)
+            let busy = store.events(matching: predicate).compactMap { event -> DateInterval? in
+                guard event.status != .canceled, event.availability != .free,
+                      let start = event.startDate, let end = event.endDate, start < end else { return nil }
+                return DateInterval(start: start, end: end)
+            }
+            reading = .loaded(freeIntervals(in: window, busy: busy))
+        } catch {
+            reading = EKEventStore.authorizationStatus(for: .event) == .denied ? .denied : .failed
+        }
+    }
+
+    private func freeIntervals(in window: DateInterval, busy: [DateInterval]) -> [DateInterval] {
+        let threshold: TimeInterval = 30 * 60
+        let blocks = busy.compactMap { $0.intersection(with: window) }.sorted { $0.start < $1.start }
+        var cursor = window.start
+        var slots: [DateInterval] = []
+        for block in blocks {
+            if block.start.timeIntervalSince(cursor) >= threshold {
+                slots.append(DateInterval(start: cursor, end: block.start))
+            }
+            cursor = max(cursor, block.end)
+        }
+        if window.end.timeIntervalSince(cursor) >= threshold { slots.append(DateInterval(start: cursor, end: window.end)) }
+        return slots
+    }
+
+    private func request(for interval: DateInterval, title: String) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        let date = formatter.string(from: interval.start)
+        formatter.dateFormat = "HH:mm"
+        let start = formatter.string(from: interval.start)
+        let end = formatter.string(from: interval.start.addingTimeInterval(30 * 60))
+        return "请帮我创建日程，日期：\(date)；开始：\(start)；结束：\(end)；时区：\(calendar.timeZone.identifier)；标题：「\(title)」"
     }
 }

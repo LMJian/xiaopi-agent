@@ -49,7 +49,9 @@ const deviceTriggerFact = `,'device_trigger',(SELECT jsonb_build_object('event_i
   FROM subscriptions sub
   JOIN LATERAL (SELECT x.* FROM event_dispatches x WHERE x.subscription_id=sub.id AND x.user_id=tasks.user_id
       ORDER BY x.created_at DESC,x.id DESC LIMIT 1) d ON true
-  LEFT JOIN runs r ON r.id=d.run_id
+  LEFT JOIN conversation_runs original ON original.run_id=d.run_id AND original.user_id=tasks.user_id
+  LEFT JOIN task_occurrences attempt ON attempt.id=original.occurrence_id AND attempt.user_id=tasks.user_id AND attempt.task_id=tasks.id
+  LEFT JOIN runs r ON r.id=attempt.run_id AND r.user_id=tasks.user_id
   LEFT JOIN prepared_outputs p ON p.run_id=r.id
   LEFT JOIN messages m ON m.source_run_id=r.id AND m.role='assistant' AND m.body IS NOT NULL
   LEFT JOIN task_timeline_events shown ON shown.user_id=tasks.user_id AND shown.task_id=tasks.id
@@ -141,17 +143,21 @@ func projectTaskDetail(t Task, raw []byte) (*TaskDetail, error) {
 			d.Stage = "needs_input"
 		case runState == "failed" || t.OccurrenceState != nil && *t.OccurrenceState == "failed" || operation == "canceled":
 			d.Stage = "failed"
-		case t.Kind == "event":
+		case t.Kind == "scheduled" && !facts.Active:
+			d.Stage = "waiting_schedule"
+		case t.Kind == "event" && !facts.Active:
 			d.Stage = "waiting_condition"
 			if !facts.DeviceValid || t.Listener != nil && (*t.Listener == "blocked" || *t.Listener == "device_inactive") {
 				d.Stage = "blocked"
 			}
 		}
 	}
-	if t.Kind == "event" && (t.Intent == "paused" || facts.DeviceValid) {
+	if t.Kind == "scheduled" || t.Kind == "event" && (t.Intent == "paused" || facts.DeviceValid) {
 		d.Actions = append(d.Actions, "edit_reminder")
 	}
-	if t.Intent == "active" && t.Kind == "event" && t.Goal == "notify" && t.OccurrenceState != nil && *t.OccurrenceState == "failed" && !facts.Active && facts.DeviceValid && t.OccurrenceDeadline != nil && *t.OccurrenceDeadline > time.Now().UnixMilli() {
+	if t.Intent == "active" && (t.Kind == "scheduled" || t.Kind == "event" && facts.DeviceValid) &&
+		t.Goal == "notify" && t.OccurrenceState != nil && *t.OccurrenceState == "failed" && !facts.Active &&
+		t.OccurrenceDeadline != nil && *t.OccurrenceDeadline > time.Now().UnixMilli() {
 		d.Actions = append(d.Actions, "retry_compute")
 	}
 	if facts.DeviceValid && t.Intent == "active" && t.Kind == "one_off" && t.Goal == "action" && t.Occurrence != nil && (operation == "awaiting_approval" || operation == "ready" || terminal && (operation == "canceled" || operation == "")) {

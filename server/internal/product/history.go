@@ -122,6 +122,10 @@ func (s *Service) Erase(ctx context.Context, owner string) error {
 			return false, fault.Conflict
 		}
 		for _, q := range []string{
+			`DELETE FROM goal_progress_entries WHERE user_id=$1`,
+			`DELETE FROM goal_progress_tasks WHERE user_id=$1`,
+			`DELETE FROM goal_progress_config WHERE user_id=$1`,
+			`DELETE FROM task_schedules WHERE user_id=$1`,
 			`DELETE FROM goal_review_windows WHERE user_id=$1`,
 			`DELETE FROM goals WHERE user_id=$1`,
 			`DELETE FROM calendar_drafts WHERE user_id=$1`,

@@ -1,7 +1,7 @@
 # 单服务模块边界
 
-已落地：config负责环境校验；app负责Hertz传输与关闭；store负责连接与显式迁移；checkpoint是Runtime存储适配器，按可信用户/Run绑定并加密，不能由模型指定任意租户。
+小皮服务由一个 Go 进程运行。 `config` 校验环境配置，`app` 提供 Hertz 路由和服务生命周期，`store` 管理 PostgreSQL 连接及显式迁移。
 
-后续按MVP增加agent、task、memory、permission、tool、device、jobs、delivery模块。App Commands组织跨模块PostgreSQL事务；依赖使用消费方小接口和共享契约，避免Go包互相导入。包边界不提供操作系统安全隔离。模型不直接访问Repository或数据库。
+`auth` 管理用户和设备身份，`product` 组织对话、任务、审批、记忆、目标和投递的业务事务，`jobs` 负责领取及执行作业。 `agent` 运行模型和已注册工具，`checkpoint` 按已验证的用户及运行绑定检查点并加密。模型访问业务数据须通过已注册工具和对应的服务端校验。
 
-experiments/recovery是本地无副作用实验CLI，不是第二个服务，不挂HTTP路由，也不是正式Main或主动Agent。
+`experiments/recovery` 是独立的本地命令行实验，用于验证检查点恢复。

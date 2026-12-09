@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['apple_provider']='signed_synthetic_upstream'
   env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate'])
-  assert sql('SELECT count(*) FROM schema_migrations')=='12'
+  assert sql('SELECT count(*) FROM schema_migrations')=='13'
   sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON ALL TABLES IN SCHEMA public TO agent_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO agent_runtime;')
   env['DATABASE_URL']=runtime;env['TEST_DATABASE_URL']=runtime
   if args.next_capacity:
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    command([pg/'pg_restore','--exit-on-error','--dbname',restored,snapshot])
    def restored_sql(statement):
     return command([pg/'psql',restored,'-X','-A','-t','-v','ON_ERROR_STOP=1','-c',statement])
-   assert restored_sql('SELECT count(*) FROM schema_migrations')=='12'
+   assert restored_sql('SELECT count(*) FROM schema_migrations')=='13'
    assert restored_sql("SELECT count(*) FROM users WHERE email='snapshot@example.invalid'")=='1'
    assert restored_sql('SELECT name||checksum FROM schema_migrations ORDER BY name')==sql('SELECT name||checksum FROM schema_migrations ORDER BY name')
    restored_sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO agent_runtime;')

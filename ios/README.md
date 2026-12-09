@@ -6,11 +6,11 @@ SwiftUI 客户端的最低部署版本为 iOS 17。Xcode 工程使用同目录�
 python3 scripts/check-m0-ios.py
 ```
 
-从仓库根目录运行。检查启动独立的临时 PostgreSQL 和真实 Hertz，创建合成账号，使用 Swift 客户端完成登录、Ed25519 签名注册、续发、恢复待撤销状态和退出。Swift 测试替换了凭证存储，iPhone Keychain 冷启动需要另行验证。检查还构建模拟器 Debug 和无签名的真机 Release。需要 Xcode 与本机 PostgreSQL 17 命令行工具，可用 `PG_BIN` 指定目录。
+从仓库根目录运行。检查启动独立的临时 PostgreSQL 和真实 Hertz，用合成 Apple 身份验证登录、Ed25519 签名注册、设备令牌续期、恢复待撤销状态和退出。Swift 测试使用测试凭证存储，模拟器的 Keychain 冷启动由端到端用例覆盖。检查还构建模拟器 Debug 和无签名的真机 Release。需要 Xcode 与本机 PostgreSQL 17 命令行工具，可用 `PG_BIN` 指定目录。
 
 ## 模拟器开发
 
-按 [本地启动说明](../README.md#在本地启动)运行 Go 服务并创建账号。在 Xcode 打开 `ios/PersonalAgent.xcodeproj`，选择 `PersonalAgent` scheme 和已安装的 iPhone 模拟器。运行 Debug 后，在 App 中填写 `http://127.0.0.1:8080` 和该账号。
+按 [本地启动说明](../README.md#在本地启动)运行 Go 服务。在 Xcode 打开 `ios/PersonalAgent.xcodeproj`，选择 `PersonalAgent` scheme 和已安装的 iPhone 模拟器。运行 Debug 后，在 App 中填写 `http://127.0.0.1:8080`，选择“通过 Apple 继续”。服务端首次登录时创建账号。
 
 ## 界面与端到端验证
 
@@ -20,9 +20,9 @@ python3 scripts/check-m0-ios.py
 python3 scripts/check-ui.py
 ```
 
-从仓库根目录运行。脚本创建隔离数据库与临时 iPhone 18 Pro / iOS 27.2 模拟器，运行 `PersonalAgentUITests`，结束时清理服务和模拟器。需要已安装对应 Xcode Simulator 运行时，也可用 `PG_BIN` 指向 PostgreSQL 17 工具目录。
+从仓库根目录运行。脚本启动隔离数据库，用本机可用的 iOS 运行时创建临时 iPhone 模拟器，优先使用 iPhone 18 Pro，然后运行 `PersonalAgentUITests`。结束时清理服务和临时模拟器。可用 `PG_BIN` 指向 PostgreSQL 17 工具目录。
 
-三条用例覆盖聊天、记忆、任务管理、建议反馈和撤权、日历审批与结果核对、离线恢复、模拟器 Keychain 冷启动、EventKit 写入回传和合成账号删除。新增回归会从任务详情打开相关对话，再新建会话、发送消息，并在冷启动后补读持久结果。测试使用真实 App、Hertz、Worker 和 PostgreSQL，模型 HTTP 响应为确定性替身。截图和测试结果保存在 `.artifacts/current/ui/` 的 `.xcresult` 中。
+全量用例覆盖登录与 Keychain 恢复、对话重试、任务管理、日历审批与 EventKit 写入回传、步数与健康完成提醒、定时提醒、四周目标、明日空档、记忆和账号删除。测试运行真实 App、Hertz、Worker 和 PostgreSQL，Apple 身份、模型回复及健康样本使用合成数据。截图和测试结果保存在 `.artifacts/current/ui/` 的 `.xcresult` 中。
 
 ## 真机签名和运行
 

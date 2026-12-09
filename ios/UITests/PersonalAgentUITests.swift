@@ -14,6 +14,7 @@ final class PersonalAgentUITests: XCTestCase {
         controlURL = control
         app.launchEnvironment["UI_APPLE_CONTROL_URL"] = control
         app.launchEnvironment["UI_APPLE_SUBJECT"] = subject
+        app.launchEnvironment["PERSONAL_AGENT_UI_HEALTH"] = "empty"
         app.launch()
         let login = app.textFields["login.address"]
         let home = app.tabBars.buttons["对话"]
@@ -327,16 +328,14 @@ final class PersonalAgentUITests: XCTestCase {
         back()
 
         tab("任务")
-        tap("创建条件提醒")
+        tap("创建提醒")
         let instruction = field("task.instruction")
         XCTAssertTrue(instruction.waitForExistence(timeout: 6))
         replace(instruction, with: "UI stretch reminder")
         tap("确认创建提醒")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'UI stretch reminder'")).firstMatch.waitForExistence(timeout: 8))
         try control("/precise-task-limits")
-        let task = app.buttons.containing(.staticText, identifier: "UI stretch reminder").firstMatch
-        if task.waitForExistence(timeout: 8), task.isHittable { task.tap() }
-        else { tap("UI stretch reminder") }
+        let taskID = try openFixtureTask("UI stretch reminder")
         XCTAssertTrue(app.staticTexts["任务详情"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["允许迟到, 1 分钟"].waitForExistence(timeout: 8))
         capture("任务详情与完整条件")
@@ -350,7 +349,9 @@ final class PersonalAgentUITests: XCTestCase {
         tap("暂停任务")
         XCTAssertTrue(app.staticTexts["已暂停"].waitForExistence(timeout: 7))
         tap("恢复任务")
-        try control("/matched-event")
+        XCTAssertTrue(app.buttons["暂停任务"].waitForExistence(timeout: 8))
+        tap("task.checkDeviceRule")
+        try control("/matched-event", body: ["task_id": taskID])
         try waitForCount("completed_tasks", minimum: 1)
         app.swipeDown()
         back()
@@ -503,7 +504,7 @@ final class PersonalAgentUITests: XCTestCase {
 
     func testNewConversationFromTaskDetailCanSend() throws {
         tab("任务")
-        tap("创建条件提醒")
+        tap("创建提醒")
         let instruction = field("task.instruction")
         XCTAssertTrue(instruction.waitForExistence(timeout: 8))
         replace(instruction, with: "Review navigation reminder")
@@ -713,13 +714,13 @@ final class PersonalAgentUITests: XCTestCase {
 
     func testNextReminderPausedEditAndRetryCompute() throws {
         tab("任务")
-        tap("创建条件提醒")
+        tap("创建提醒")
         replace(field("task.instruction"), with: "UI independent shared-rule reminder")
         tap("确认创建提醒")
-        tap("创建条件提醒")
+        tap("创建提醒")
         replace(field("task.instruction"), with: "UI retry reminder")
         tap("确认创建提醒")
-        tap("UI retry reminder")
+        let taskID = try openFixtureTask("UI retry reminder")
         tap("暂停任务")
         XCTAssertTrue(app.staticTexts["已暂停"].waitForExistence(timeout: 8))
         tap("编辑提醒")
@@ -729,8 +730,10 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["已暂停"].exists)
         capture("暂停中编辑保留暂停状态")
         tap("恢复任务")
-        try control("/fail-next-reminder")
-        try control("/matched-event")
+        XCTAssertTrue(app.buttons["暂停任务"].waitForExistence(timeout: 8))
+        tap("task.checkDeviceRule")
+        try control("/fail-next-reminder", body: ["task_id": taskID])
+        try control("/matched-event", body: ["task_id": taskID])
         try waitForCount("failed_reminders", minimum: 1)
         try waitForCount("independent_event_completed", minimum: 1)
         back()
@@ -740,9 +743,17 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("retried_reminders", minimum: 1)
         back()
         tap("已结束")
+        tap("UI independent shared-rule reminder")
+        let independentTrigger = app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'task.deviceTrigger' AND label == %@", "提醒消息已发布")).firstMatch
+        XCTAssertTrue(independentTrigger.waitForExistence(timeout: 8))
+        back()
         tap("UI retry reminder edited")
-        XCTAssertTrue(app.staticTexts["已完成"].waitForExistence(timeout: 8))
-        capture("真实计算故障后保留原期限重算并发布")
+        let trigger = app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'task.deviceTrigger' AND label == %@",
+            "提醒消息已发布")).firstMatch
+        XCTAssertTrue(trigger.waitForExistence(timeout: 8))
+        capture("真实计算故障后原事件显示重算成功并发布")
     }
 
     func testCalendarDraftCanBeCompletedAndEdited() throws {
@@ -809,6 +820,152 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
     }
 
+    func testDailyAssistantTimedReminderAndGoalProgress() throws {
+        let count = try fixtureCount("timed_reminder_results")
+        let manual = try fixtureCount("goal_manual_marks")
+        let linked = try fixtureCount("goal_linked_tasks")
+        let title = "Synthetic timed reminder"
+        tab("任务")
+        tap("创建提醒")
+        tap("task.trigger")
+        tap("按时间")
+        tap("task.schedule.recurrence")
+        tap("每天")
+        replace(field("task.instruction"), with: title)
+        dismissKeyboard()
+        tap("确认创建提醒")
+        try waitForCount("timed_reminders", minimum: 1)
+        tap(title)
+        XCTAssertTrue(app.staticTexts["等待提醒时间"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["task.nextReminder"].exists)
+        tap("暂停任务")
+        XCTAssertTrue(app.staticTexts["已暂停"].waitForExistence(timeout: 10))
+        tap("恢复任务")
+        XCTAssertTrue(app.staticTexts["等待提醒时间"].waitForExistence(timeout: 10))
+        back()
+
+        tap("长期目标")
+        tap("创建四周回顾")
+        switchOn("goal.authorize")
+        switchOn("goal.trackProgress")
+        replace(app.textFields["goal.progressTitle"], with: "Synthetic activity goal")
+        dismissKeyboard()
+        tap("确认创建四周回顾")
+        try control("/goal-current-week")
+        tap("连续四周做周回顾")
+        XCTAssertTrue(app.staticTexts["Synthetic activity goal"].waitForExistence(timeout: 10))
+        tap("goal.linkTasks")
+        switchOn(title)
+        tap("保存")
+        try waitForCount("goal_linked_tasks", minimum: linked + 1, maximum: linked + 1)
+        tap("goal.recordProgress")
+        try waitForCount("goal_manual_marks", minimum: manual + 1, maximum: manual + 1)
+
+        try control("/scheduled-reminder-due")
+        try waitForCount("timed_reminder_results", minimum: count + 1, maximum: count + 1)
+        back()
+        tap("连续四周做周回顾")
+        XCTAssertTrue(app.staticTexts["本周 2 / 3 次"].waitForExistence(timeout: 12))
+        tap("进展来源")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "手动记录")).firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "任务完成")).firstMatch.exists)
+        capture("定时提醒及两类目标进展来源")
+        tap("取消并撤销授权")
+        tap("确认撤销授权")
+        back()
+        back()
+
+        tap(title)
+        let next = app.descendants(matching: .any)["task.nextReminder"].firstMatch
+        XCTAssertTrue(next.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "查看原始结果")).firstMatch.waitForExistence(timeout: 8))
+        let firstLabel = next.label
+        let firstValue = next.value as? String
+        try control("/scheduled-reminder-due", body: ["subsequent": "true"])
+        try waitForCount("timed_reminder_results", minimum: count + 2, maximum: count + 2)
+        let reads = try fixtureCount("task_detail_reads")
+        tap("task.refresh")
+        try waitForCount("task_detail_reads", minimum: reads + 1)
+        let newer = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            next.exists && (next.label != firstLabel || (next.value as? String) != firstValue)
+        }, object: nil)
+        wait(for: [newer], timeout: 8)
+        capture("重复提醒在原详情页刷新到下一次执行")
+    }
+
+    func testDailyAssistantHealthCompletions() throws {
+        let count = try fixtureCount("health_reminder_results")
+        func install(_ kind: String, fixture: String, title: String, expected: Int) throws {
+            app.terminate()
+            app.launchEnvironment["PERSONAL_AGENT_UI_COMPLETION"] = fixture
+            app.launch()
+            tab("任务")
+            tap("创建提醒")
+            tap("task.trigger")
+            tap(kind)
+            replace(field("task.instruction"), with: title)
+            dismissKeyboard()
+            tap("确认创建提醒")
+            try waitForCount("health_reminder_results", minimum: expected, maximum: expected)
+            tap(title)
+            XCTAssertTrue(app.staticTexts["提醒消息已发布"].waitForExistence(timeout: 12))
+            tap("立即检查")
+            try waitForCount("health_reminder_results", minimum: expected, maximum: expected)
+            tap("取消任务")
+            tap("取消任务")
+        }
+        try install("训练结束", fixture: "workout", title: "Synthetic workout", expected: count + 1)
+        try install("主睡眠结束", fixture: "sleep", title: "Synthetic sleep", expected: count + 2)
+        app.terminate()
+        app.launchEnvironment.removeValue(forKey: "PERSONAL_AGENT_UI_COMPLETION")
+        app.launch()
+    }
+
+    func testDailyAssistantCalendarAvailability() throws {
+        let initial = try fixtureCount("calendar_tasks")
+        let written = try fixtureCount("calendar_success")
+        func open(_ mode: String) {
+            app.terminate()
+            app.launchEnvironment["PERSONAL_AGENT_UI_AVAILABILITY"] = mode
+            app.launch()
+            tab("对话")
+            if !app.buttons["对话选项"].exists {
+                send("准备选择一个运动时间")
+                dismissKeyboard()
+            }
+            tap("对话选项")
+            tap("查看明日空档")
+            tap("availability.read")
+        }
+        open("denied")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "无法读取日历")).firstMatch.waitForExistence(timeout: 8))
+        tap("关闭")
+        open("busy")
+        let slot = app.buttons["availability.slot"].firstMatch
+        XCTAssertTrue(slot.waitForExistence(timeout: 8))
+        slot.tap()
+        replace(app.textFields["availability.title"], with: "运动")
+        dismissKeyboard()
+        tap("带入对话")
+        let input = field("chat.input")
+        let prefilled = try XCTUnwrap(input.value as? String)
+        XCTAssertTrue(prefilled.contains("开始：10:00"))
+        XCTAssertTrue(prefilled.contains("结束：10:30"))
+        XCTAssertEqual(try fixtureCount("calendar_tasks"), initial)
+        XCTAssertTrue(prefilled.contains("标题：「运动」"))
+        tap("chat.send")
+        dismissKeyboard()
+        try waitForCount("pending_approvals", minimum: 1)
+        XCTAssertTrue(app.buttons["确认日程"].waitForExistence(timeout: 12))
+        XCTAssertEqual(try fixtureCount("ready_calendar"), 0)
+        tap("确认日程")
+        tap("写入日历")
+        allowCalendarWriteIfPrompted()
+        try waitForCount("calendar_success", minimum: written + 1, maximum: written + 1)
+        XCTAssertTrue(app.staticTexts["已写入日历"].waitForExistence(timeout: 12))
+        capture("空档选择后经确认写入并回传")
+    }
+
     func testDeviceRuleInspectionAndStableEventRetry() throws {
         func launchWithSteps(_ value: String) {
             app.terminate()
@@ -819,7 +976,7 @@ final class PersonalAgentUITests: XCTestCase {
         }
         let title = "合成步数规则检查与恢复"
         launchWithSteps("empty")
-        tap("创建条件提醒")
+        tap("创建提醒")
         let instruction = field("task.instruction")
         replace(instruction, with: title)
         dismissKeyboard()
@@ -837,6 +994,7 @@ final class PersonalAgentUITests: XCTestCase {
         tap("确认创建提醒")
         tap(title)
         tap("task.checkDeviceRule")
+        tap("设备诊断")
         XCTAssertTrue(app.staticTexts["暂无可读步数"].waitForExistence(timeout: 12))
         capture("没有可读样本时单独展示健康状态")
 
@@ -845,6 +1003,7 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 12))
         tap(title)
         tap("task.checkDeviceRule")
+        tap("设备诊断")
         XCTAssertTrue(app.staticTexts["尚未达到目标"].waitForExistence(timeout: 12))
 
         try control("/device-event-retry", body: ["state": "enabled"])
@@ -994,6 +1153,16 @@ final class PersonalAgentUITests: XCTestCase {
             XCTAssertEqual(element.value as? String, value)
         }
     }
+    private func openFixtureTask(_ title: String) throws -> String {
+        let prefix = "tasks.row."
+        let row = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH %@ AND label CONTAINS %@", prefix, title)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8), "Missing task \(title)")
+        let id = try XCTUnwrap(UUID(uuidString: String(row.identifier.dropFirst(prefix.count))))
+        tap(title)
+        return id.uuidString.lowercased()
+    }
+
     private func tap(_ label: String) {
         let exact = app.buttons[label].firstMatch
         let element = exact.exists ? exact : app.buttons.matching(NSPredicate(format: "label CONTAINS %@", label)).firstMatch
@@ -1028,10 +1197,12 @@ final class PersonalAgentUITests: XCTestCase {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let done = expectation(description: path)
         var failure: Error?
-        URLSession.shared.dataTask(with: request) { _, response, error in
+        URLSession.shared.dataTask(with: request) { data, response, error in
             failure = error
             if let response = response as? HTTPURLResponse, response.statusCode != 200 {
-                failure = NSError(domain: "fixture", code: response.statusCode)
+                let detail = data.flatMap { String(data: $0.prefix(400), encoding: .utf8) } ?? ""
+                failure = NSError(domain: "fixture", code: response.statusCode,
+                                  userInfo: [NSLocalizedDescriptionKey: path + " · " + detail])
             }
             done.fulfill()
         }.resume()

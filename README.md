@@ -1,8 +1,8 @@
 # 小皮
 
-小皮是一款可自托管的 iPhone 个人助理。你可以在对话里安排日程、设置条件提醒，并在任务页查看执行结果。这个仓库包含 SwiftUI 客户端、一个使用 Hertz 和 Eino 的 Go 服务，以及客户端与服务端的共享契约。服务使用 PostgreSQL 保存账号、任务和消息等业务数据。
+小皮是一款可自托管的 iPhone 个人助理。你可以在对话里安排日程、设置定时或设备条件提醒，并在任务页查看执行结果。这个仓库包含 SwiftUI 客户端、一个使用 Hertz 和 Eino 的 Go 服务，以及客户端与服务端的共享契约。服务使用 PostgreSQL 保存账号、任务和消息等业务数据。
 
-使用 Apple 登录后，小皮会注册当前 iPhone。日历操作经你确认后，可在原 iPhone 上写入系统日历，回传结果可以在小皮里查看。条件提醒由 iPhone 判断步数或位置是否符合规则，服务端根据设备上报生成提醒。验收范围见 [MVP 进度](docs/mvp-progress.md)。
+使用 Apple 登录后，小皮会注册当前 iPhone。日历操作经你确认后，可在原 iPhone 上写入系统日历，回传结果可以在小皮里查看。定时提醒由服务端调度。步数、到家、训练与主睡眠结束由 iPhone 判断，上报命中后由服务端生成提醒。验收范围见 [MVP 进度](docs/mvp-progress.md)。
 
 - [技术方案](docs/design/harness-v0.3.md)与 [MVP 开发计划](docs/design/mvp-plan.md)
 - [D01](contracts/D01.md)、[D02](contracts/D02.md)、[JSON Schema](contracts/mvp-v1.schema.json)与 [OpenAPI](contracts/openapi.json)
@@ -12,8 +12,8 @@
 
 客户端提供四个业务入口。
 
-- **对话**支持流式回复、取消、离线待发和重连补读。回复失败可从原消息重试或同步。日程信息不全时，可以在原对话补充，再编辑、确认并写入日历。
-- **任务**按进行中、已暂停和已结束筛选。可以创建步数和位置提醒、暂停或恢复任务，查看最近触发、执行设备、时间线及原始结果，也可以续办日程或核对写入结果。长期目标支持四周只读回顾。
+- **对话**支持流式回复、取消、离线待发和重连补读。回复失败可从原消息重试或同步。日程信息不全时，可以在原对话补充，再编辑、确认并写入日历。对话菜单可在本机查明日空档并选入草稿。
+- **任务**按进行中、已暂停和已结束筛选。可以创建单次、每天与工作日定时提醒，以及步数、到家、训练和主睡眠结束提醒。任务详情提供编辑、暂停、恢复和结果核对。四周目标可记录进展、关联任务并回看计数来源。
 - **建议**展示基于授权任务和已确认偏好的任务回顾。可以查看相关对话、反馈，并设置授权范围、频率与静默时段。
 - **我的**支持确认、编辑和删除记忆，查看来源并导出已确认记忆为 Markdown。这里也可以管理账号、隐私授权及健康、定位、日历和通知相关能力。
 
@@ -25,7 +25,7 @@
 | --- | --- |
 | <a href="docs/screenshots/calendar-result.png"><img src="docs/screenshots/calendar-result.png" width="240" alt="审批与设备页面展示已写入并回传的日历操作"></a> | <a href="docs/screenshots/task-detail.png"><img src="docs/screenshots/task-detail.png" width="240" alt="任务详情展示步数提醒的触发和展示状态"></a> |
 
-步数任务的「提醒条件」展示这台 iPhone 最近一次检查和上报的状态，「最近触发」展示提醒的执行与设备展示结果。
+步数提醒的主状态展示执行和设备展示结果。「提醒条件」中的设备诊断提供本机读取与上报明细。
 
 | 任务回顾 | 记忆管理 |
 | --- | --- |
@@ -82,7 +82,7 @@ python3 scripts/check-m0-ios.py
 python3 scripts/check-ui.py
 ```
 
-`check-ui.py` 启动隔离 PostgreSQL、Go 服务与真实 App，默认创建临时 iPhone 模拟器并在测试结束后清理。用例覆盖消息恢复、原对话补全和编辑日程、EventKit 写入回传、步数事件重试、记忆来源和导出、深色模式与 VoiceOver 等场景。模型、步数样本和指定网络故障由测试控制。结果和截图附件保存在 `.artifacts/current/ui/` 下的 `.xcresult` 中。
+`check-ui.py` 启动隔离 PostgreSQL、Go 服务与真实 App，默认创建临时 iPhone 模拟器并在测试结束后清理。用例覆盖消息恢复、原对话补全和编辑日程、EventKit 写入回传、步数事件重试、新增的定时和健康完成提醒、目标进展、明日空档、记忆来源和导出、深色模式与 VoiceOver 等场景。模型、步数样本和指定网络故障由测试控制。结果和截图附件保存在 `.artifacts/current/ui/` 下的 `.xcresult` 中。
 
 开发机上的 iPhone 17 Pro 真机验收已确认系统日历写入结果回传，以及步数达标后提醒在 App 内展示。HealthKit 后台唤醒、实地围栏和 APNs 网络投递仍待单独验证。 [真机验收记录](docs/mvp-iphone17pro-acceptance.md)
 

@@ -2,12 +2,50 @@ import Foundation
 import Identity
 import SwiftUI
 
+enum ReminderRecurrence: String, Codable, CaseIterable, Identifiable {
+    case once, daily, weekdays
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .once: "仅一次"
+        case .daily: "每天"
+        case .weekdays: "工作日"
+        }
+    }
+}
+
+struct ReminderSchedule: Codable {
+    let timeZone: String
+    let firstFireAtMs: Int64
+    let recurrence: ReminderRecurrence
+    let nextFireAtMs: Int64?
+
+    var first: Date { Date(timeIntervalSince1970: Double(firstFireAtMs) / 1000) }
+    var firstDescription: String { formatted(first) }
+    var nextDescription: String? {
+        nextFireAtMs.map { formatted(Date(timeIntervalSince1970: Double($0) / 1000)) }
+    }
+    private func formatted(_ value: Date) -> String {
+        value.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: TimeZone(identifier: timeZone) ?? .gmt))
+    }
+
+    static func arguments(first: Date, zone: String, recurrence: ReminderRecurrence) -> [String: Any] {
+        ["first_fire_at_ms": first.timeIntervalSince1970.milliseconds, "time_zone": zone, "recurrence": recurrence.rawValue]
+    }
+}
+
 extension ProductTask {
-    var title: String { instruction ?? (goalKind == "action" ? "日历安排" : kind == "proactive_topic" ? "任务回顾" : "条件提醒") }
+    var title: String { instruction ?? (goalKind == "action" ? "日历安排" : kind == "proactive_topic" ? "任务回顾" : kind == "scheduled" ? "定时提醒" : "条件提醒") }
     var ended: Bool { lifecycleState != "open" || intentState == "canceled" }
     var statusText: String {
         let stage = detail.stage
-        return ["awaiting_approval":"等你确认", "waiting_device":"等待原设备", "working":"正在处理", "needs_reconciliation":"结果待核对", "publication_failed":"结果待同步", "waiting_condition":"等待条件满足", "needs_input":"需要补充信息", "blocked":"需要检查权限或设备", "completed":"已完成", "paused":"已暂停", "canceled":"已取消", "expired":"已过期", "failed":"本次尝试未完成"][stage] ?? "状态待确认"
+        if kind == "event", ["working", "waiting_condition", "completed", "failed"].contains(stage),
+           let status = triggerText(detail.deviceTrigger?.state) { return status }
+        if kind == "scheduled", stage == "completed", publicationState == "committed" { return "提醒消息已发布" }
+        if kind == "scheduled", stage == "waiting_schedule", schedule?.nextFireAtMs == nil { return "没有后续提醒时间" }
+        if goalKind == "action", stage == "completed", operationState == "succeeded" { return "日历已写入并回传" }
+        return ["awaiting_approval":"等你确认", "waiting_device":"等待原设备", "working":"正在处理", "needs_reconciliation":"结果待核对", "publication_failed":"结果待同步", "waiting_condition":"等待条件满足", "waiting_schedule":"等待提醒时间", "needs_input":"需要补充信息", "blocked":"需要检查权限或设备", "completed":"已完成", "paused":"已暂停", "canceled":"已取消", "expired":"已过期", "failed":"本次尝试未完成"][stage] ?? "状态待确认"
     }
     func allows(_ action: String) -> Bool {
         detail.allowedActions.contains(action)
@@ -145,9 +183,9 @@ struct TasksHome: View {
         }
         .background(AppStyle.background)
         .navigationTitle("任务").navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button { create = true } label: { Image(systemName: "plus") }.accessibilityLabel("创建条件提醒") }
+        .toolbar { Button { create = true } label: { Image(systemName: "plus") }.accessibilityLabel("创建提醒") }
         .sheet(isPresented: $create) {
-            EventTaskForm(identity: identity, chat: chat, conversation: chat.selected) {
+            ReminderForm(identity: identity, chat: chat, conversation: chat.selected) {
                 Task { await store.load(); didChangeTasks() }
             }
         }
@@ -179,25 +217,15 @@ struct TasksHome: View {
                 if let rule = task.rule {
                     Text(rule.descriptionText).font(.subheadline).foregroundStyle(.secondary)
                 }
-                if let status = triggerText(task.detail.deviceTrigger?.state), !task.needsAttention {
-                    Label(status, systemImage: "bell").font(.subheadline)
-                } else {
-                    StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
-                    if let rule = task.rule, !task.ended, task.intentState == "active",
-                       task.originDeviceId == identity.snapshot?.deviceID,
-                       let watch = deviceRules.watches.first(where: { $0.rule == rule }),
-                       let diagnosis = deviceRules.diagnoses[watch.id] {
-                        if let status = diagnosis.eventStatus ?? diagnosis.healthStatus ?? diagnosis.locationStatus {
-                            Text(status).font(.subheadline)
-                        }
-                        if let count = diagnosis.steps,
-                           let goal = rule.conditions.first(where: { $0.kind == "health.daily_steps" })?.value {
-                            Text("今天 \(count.formatted(.number.precision(.fractionLength(0)))) / \(goal.formatted()) 步")
-                                .font(.subheadline)
-                        }
-                        Text("最近检查 " + diagnosis.checkedAt.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                if let schedule = task.schedule, let next = schedule.nextDescription {
+                    Text("\(next) · \(schedule.recurrence.title)").font(.subheadline).foregroundStyle(.secondary)
+                }
+                StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
+                if !task.ended, task.intentState == "active", task.originDeviceId == identity.snapshot?.deviceID,
+                   let rule = task.rule, let goal = rule.conditions.first(where: { $0.kind == "health.daily_steps" })?.value,
+                   let watch = deviceRules.watches.first(where: { $0.rule == rule }), let steps = deviceRules.diagnoses[watch.id]?.steps {
+                    Text("今天 \(steps.formatted(.number.precision(.fractionLength(0)))) / \(goal.formatted()) 步")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
         }.buttonStyle(.plain).accessibilityIdentifier("tasks.row." + task.id.uuidString.lowercased())
@@ -221,6 +249,10 @@ extension WatchRule {
         conditions.map { leaf in
             if leaf.kind == "health.daily_steps", let value = leaf.value { return "当天达到 \(value) 步" }
             if leaf.kind == "location.entered" && leaf.placeRef == "home" { return "进入家附近" }
+            if leaf.kind == "health.sleep.completed" { return "主睡眠结束" }
+            if leaf.kind == "health.workout.completed" {
+                return (["running":"跑步", "walking":"步行训练", "cycling":"骑行"][leaf.activity ?? ""] ?? "训练") + "结束"
+            }
             return "条件暂不可识别"
         }.joined(separator: "，且")
     }
@@ -255,11 +287,32 @@ struct TaskDetail: View {
     @Environment(\.scenePhase) private var scene
     @EnvironmentObject private var deviceRules: DeviceRules
 
+    private var taskStatus: String {
+        guard task.goalKind == "action", let operation = task.operationId, task.disputed != true,
+              task.operationState != "succeeded", task.operationState != "failed",
+              let record = chat.calendarInbox.records.first(where: { $0.command.operationId == operation }) else {
+            return task.statusText
+        }
+        switch record.state {
+        case "succeeded": return record.uploaded ? "日历已写入并回传" : "已写入日历，待回传"
+        case "claiming", "started", "unconfirmed", "unknown": return "日历写入结果待核对"
+        default: return task.statusText
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                PageHeading(title: task.title, subtitle: task.kind == "event" ? "有效期内满足约定条件后提醒一次。" : "查看这件事的实际进展。")
-                StatusPill(text: task.statusText)
+                PageHeading(title: task.title, subtitle: task.rule?.descriptionText ?? (task.kind == "scheduled" ? "到时间后，提醒会发到相关对话。" : "查看这件事的实际进展。"))
+                StatusPill(text: taskStatus)
+                    .accessibilityIdentifier(task.detail.deviceTrigger == nil ? "task.status" : "task.deviceTrigger")
+                if let schedule = task.schedule {
+                    AppCard {
+                        LabeledContent("提醒频率", value: schedule.recurrence.title)
+                        if let next = schedule.nextDescription { LabeledContent("下一次", value: next).accessibilityIdentifier("task.nextReminder") }
+                        LabeledContent("时区", value: schedule.timeZone)
+                    }.font(.subheadline)
+                }
                 if let updatedAt {
                     Text((showingCache ? "缓存 · " : "已同步 · ") + updatedAt.formatted(date: .abbreviated, time: .shortened))
                         .font(.caption).foregroundStyle(.secondary)
@@ -281,8 +334,13 @@ struct TaskDetail: View {
                         LabeledContent("时区", value: rule.window.timeZone).font(.subheadline)
                         if task.originDeviceId == identity.snapshot?.deviceID {
                             if let watch = deviceRules.watches.first(where: { $0.rule == rule }) {
-                                RuleDiagnosisRows(watch: watch, deviceRules: deviceRules)
-                                    .font(.subheadline)
+                                DisclosureGroup("设备诊断") {
+                                    RuleDiagnosisRows(watch: watch, deviceRules: deviceRules)
+                                        .font(.subheadline)
+                                }
+                                if let health = rule.conditions.first(where: { $0.kind == "health.workout.completed" || $0.kind == "health.sleep.completed" }) {
+                                    Button("设置健康读取权限") { Task { await deviceRules.authorizeHealth(kind: health.kind); await reload() } }
+                                }
                                 if deviceRules.diagnoses[watch.id]?.healthStatus == "暂无可读步数" {
                                     Text("可在健康 App 检查小皮的步数读取权限。").font(.caption)
                                     Button("设置步数权限") { Task { await deviceRules.authorizeHealth() } }
@@ -304,16 +362,6 @@ struct TaskDetail: View {
                             }
                             .accessibilityIdentifier("task.checkDeviceRule")
                         }
-                    }
-                }
-                if let trigger = task.detail.deviceTrigger {
-                    AppCard {
-                        let status = ["queued": "服务已接收，等待执行", "skipped": "本次事件未执行",
-                                      "running": "任务正在处理", "failed": "本次任务未完成",
-                                      "published": "提醒消息已发布", "displayed": "提醒已在设备展示"]
-                        LabeledContent("最近触发", value: status[trigger.state] ?? "状态待确认")
-                            .accessibilityIdentifier("task.deviceTrigger")
-                        Text(date(trigger.updatedAtMs)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 AppCard {
@@ -378,6 +426,13 @@ struct TaskDetail: View {
         }
         .background(AppStyle.background)
         .navigationTitle("任务详情").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("刷新任务状态", systemImage: "arrow.clockwise") { Task { await reload() } }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("task.refresh")
+            }
+        }
         .disabled(busy)
         .task(id: scene) { if scene == .active { loadCache(); await reload() } }
         .onDisappear { generation = UUID() }
@@ -401,8 +456,11 @@ struct TaskDetail: View {
     }
 
     private func accepts(_ incoming: ProductTask) -> Bool {
-        guard incoming.id == task.id, incoming.taskVersion >= task.taskVersion else { return false }
-        if incoming.taskVersion == task.taskVersion, let old = task.detail.latestOccurrence {
+        guard incoming.id == task.id, incoming.taskVersion >= task.taskVersion,
+              incoming.timelineSeq >= task.timelineSeq else { return false }
+        // A recurring reminder advances its timeline without changing its task version.
+        if incoming.taskVersion == task.taskVersion, incoming.timelineSeq == task.timelineSeq,
+           let old = task.detail.latestOccurrence {
             guard incoming.detail.latestOccurrence?.occurrenceId == old.occurrenceId else { return false }
             if let operation = old.operationId {
                 guard incoming.detail.latestOccurrence?.operationId == operation,
@@ -490,6 +548,10 @@ private struct TaskEditForm: View {
     @State private var instruction: String
     @State private var expiry: Date
     @State private var delay: Int
+    @State private var reschedule = false
+    @State private var first: Date
+    @State private var zone: String
+    @State private var recurrence: ReminderRecurrence
     @State private var key = UUID()
     @State private var saving = false
     @State private var error: String?
@@ -501,12 +563,24 @@ private struct TaskEditForm: View {
         _instruction = State(initialValue: task.instruction ?? "")
         _expiry = State(initialValue: Date(timeIntervalSince1970: Double(task.expiresAtMs) / 1000))
         _delay = State(initialValue: max(1, Int(task.maxDelayMs / 60000)))
+        let startingTime = task.schedule?.nextFireAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+        _first = State(initialValue: max(startingTime ?? .now, .now.addingTimeInterval(120)))
+        _zone = State(initialValue: task.schedule?.timeZone ?? TimeZone.current.identifier)
+        _recurrence = State(initialValue: task.schedule?.recurrence ?? .once)
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("提醒内容") { TextField("提醒内容", text: $instruction, axis: .vertical).lineLimit(3...8).accessibilityIdentifier("task.edit.instruction") }
+                if task.schedule != nil {
+                    Section("提醒时间") {
+                        Toggle("更改提醒时间或频率", isOn: $reschedule)
+                        if reschedule {
+                            ScheduleFields(first: $first, zone: $zone, recurrence: $recurrence)
+                        }
+                    }
+                }
                 Section("有效范围") {
                     DatePicker("截止时间", selection: $expiry, in: ...Date(timeIntervalSince1970: Double(task.expiresAtMs) / 1000))
                     Stepper("允许迟到 \(delay) 分钟", value: $delay, in: 1...max(1, Int(task.maxDelayMs / 60000)))
@@ -514,7 +588,9 @@ private struct TaskEditForm: View {
                     Text("可以修改提醒内容，或缩短有效期与迟到窗口。条件变更需要重新确认新的提醒。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Button("保存修改") { Task { await save() } }.disabled(saving || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("保存修改") { Task { await save() } }
+                    .disabled(saving || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              (reschedule && (first >= expiry || !ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence))))
                 if let error { Text(error).foregroundStyle(.secondary) }
             }
             .navigationTitle("编辑提醒").navigationBarTitleDisplayMode(.inline)
@@ -522,6 +598,10 @@ private struct TaskEditForm: View {
             .onChange(of: instruction) { key = UUID() }
             .onChange(of: expiry) { key = UUID() }
             .onChange(of: delay) { key = UUID() }
+            .onChange(of: reschedule) { key = UUID() }
+            .onChange(of: first) { key = UUID() }
+            .onChange(of: recurrence) { key = UUID() }
+            .onChange(of: zone) { key = UUID() }
         }
     }
 
@@ -531,7 +611,8 @@ private struct TaskEditForm: View {
         defer { saving = false }
         do {
             var changes: [String: Any] = ["instruction":instruction]
-            // Send only edited limits so older millisecond values retain their precision.
+            if reschedule { changes["schedule"] = ReminderSchedule.arguments(first: first, zone: zone, recurrence: recurrence) }
+            // Omitting untouched limits preserves sub-minute precision.
             let originalExpiry = Date(timeIntervalSince1970: Double(task.expiresAtMs) / 1000)
             if expiry != originalExpiry { changes["expires_at_ms"] = Int64(expiry.timeIntervalSince1970 * 1000) }
             if delay != max(1, Int(task.maxDelayMs / 60000)) { changes["max_delay_ms"] = delay * 60000 }

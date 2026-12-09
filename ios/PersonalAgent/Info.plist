@@ -20,6 +20,8 @@
  <string>$(APS_ENVIRONMENT)</string>
  <key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>在你查看明日空档时，小皮只在本机读取日历时间，日程内容不会上传。</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>在你确认后将约定的日程写入系统日历。</string>
 	<key>NSHealthShareUsageDescription</key>

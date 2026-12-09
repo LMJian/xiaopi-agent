@@ -10,35 +10,41 @@ import (
 )
 
 type GoalWindow struct {
-	Week     int     `json:"week_no"`
-	Starts   int64   `json:"starts_at_ms"`
-	Ends     int64   `json:"ends_at_ms"`
-	Due      int64   `json:"due_at_ms"`
-	Deadline int64   `json:"deadline_ms"`
-	State    string  `json:"state"`
-	Reason   *string `json:"reason"`
-	Message  *string `json:"result_message_id"`
+	Week            int                  `json:"week_no"`
+	Starts          int64                `json:"starts_at_ms"`
+	Ends            int64                `json:"ends_at_ms"`
+	Due             int64                `json:"due_at_ms"`
+	Deadline        int64                `json:"deadline_ms"`
+	State           string               `json:"state"`
+	Reason          *string              `json:"reason"`
+	Message         *string              `json:"result_message_id"`
+	ProgressCount   *int                 `json:"progress_count,omitempty"`
+	ProgressEntries *[]GoalProgressEntry `json:"progress_entries,omitempty"`
 }
 type Goal struct {
-	ID           string       `json:"goal_id"`
-	Kind         string       `json:"kind"`
-	State        string       `json:"state"`
-	Version      int64        `json:"version"`
-	Zone         string       `json:"time_zone"`
-	Conversation string       `json:"conversation_id"`
-	Closed       int          `json:"closed_weeks"`
-	Reported     int          `json:"reported_weeks"`
-	Windows      []GoalWindow `json:"windows,omitempty"`
+	ID           string        `json:"goal_id"`
+	Kind         string        `json:"kind"`
+	State        string        `json:"state"`
+	Version      int64         `json:"version"`
+	Zone         string        `json:"time_zone"`
+	Conversation string        `json:"conversation_id"`
+	Closed       int           `json:"closed_weeks"`
+	Reported     int           `json:"reported_weeks"`
+	Windows      []GoalWindow  `json:"windows,omitempty"`
+	Progress     *GoalProgress `json:"progress,omitempty"`
 }
 type CreateGoal struct {
-	Kind string `json:"kind"`
-	Zone string `json:"time_zone"`
-	Key  string `json:"idempotency_key"`
+	Kind     string             `json:"kind"`
+	Zone     string             `json:"time_zone"`
+	Key      string             `json:"idempotency_key"`
+	Progress *GoalProgressInput `json:"progress,omitempty"`
 }
 type UpdateGoal struct {
-	Version int64  `json:"expected_version"`
-	Command string `json:"command"`
-	Key     string `json:"idempotency_key"`
+	Version    int64     `json:"expected_version"`
+	Command    string    `json:"command"`
+	Key        string    `json:"idempotency_key"`
+	TaskIDs    *[]string `json:"task_ids,omitempty"`
+	OccurredAt *int64    `json:"occurred_at_ms,omitempty"`
 }
 
 // Calculate boundaries in the selected local calendar, then freeze UTC instants.
@@ -72,14 +78,11 @@ const goalColumns = `g.id::text,g.kind,g.state,g.version,g.time_zone,g.conversat
  (SELECT count(*) FROM goal_review_windows w WHERE w.goal_id=g.id AND w.state IN ('reported','silent','failed','skipped')),
  (SELECT count(*) FROM goal_review_windows w WHERE w.goal_id=g.id AND w.state='reported')`
 
-func readGoal(ctx context.Context, db goalReader, owner, goal string, windows bool) (Goal, error) {
+func (s *Service) readGoal(ctx context.Context, db goalReader, owner, goal string) (Goal, error) {
 	var out Goal
 	err := db.QueryRow(ctx, `SELECT `+goalColumns+` FROM goals g WHERE g.user_id=$1 AND g.id=$2`, owner, goal).Scan(&out.ID, &out.Kind, &out.State, &out.Version, &out.Zone, &out.Conversation, &out.Closed, &out.Reported)
 	if err != nil {
 		return out, notFound(err)
-	}
-	if !windows {
-		return out, nil
 	}
 	rows, err := db.Query(ctx, `SELECT week_no,(extract(epoch FROM starts_at)*1000)::bigint,(extract(epoch FROM ends_at)*1000)::bigint,(extract(epoch FROM due_at)*1000)::bigint,(extract(epoch FROM deadline)*1000)::bigint,state,reason,message_id::text FROM goal_review_windows WHERE user_id=$1 AND goal_id=$2 ORDER BY week_no`, owner, goal)
 	if err != nil {
@@ -94,7 +97,11 @@ func readGoal(ctx context.Context, db goalReader, owner, goal string, windows bo
 		}
 		out.Windows = append(out.Windows, w)
 	}
-	return out, rows.Err()
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return out, err
+	}
+	return out, s.readGoalProgress(ctx, db, owner, &out)
 }
 func (s *Service) CreateGoal(ctx context.Context, p Session, in CreateGoal) (Goal, error) {
 	if in.Kind != "weekly_review" || !isID(in.Key) {
@@ -112,7 +119,7 @@ func (s *Service) CreateGoal(ctx context.Context, p Session, in CreateGoal) (Goa
 			if err != nil {
 				return Goal{}, err
 			}
-			return readGoal(ctx, tx, p.UserID, previous["goal_id"].(string), true)
+			return s.readGoal(ctx, tx, p.UserID, previous["goal_id"].(string))
 		}
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM goals WHERE user_id=$1 AND state IN ('active','paused'))`, p.UserID).Scan(&exists); err != nil {
@@ -141,10 +148,15 @@ func (s *Service) CreateGoal(ctx context.Context, p Session, in CreateGoal) (Goa
 				return Goal{}, err
 			}
 		}
+		if in.Progress != nil {
+			if err := s.addGoalProgress(ctx, tx, p.UserID, goal, *in.Progress); err != nil {
+				return Goal{}, err
+			}
+		}
 		if err := saveCommand(ctx, tx, p.UserID, "goal-create", in.Key, in, Object{"goal_id": goal}); err != nil {
 			return Goal{}, err
 		}
-		return readGoal(ctx, tx, p.UserID, goal, true)
+		return s.readGoal(ctx, tx, p.UserID, goal)
 	})
 }
 func (s *Service) Goals(ctx context.Context, p Session, cursor string) (Object, error) {
@@ -195,7 +207,7 @@ func (s *Service) Goal(ctx context.Context, p Session, goal string) (Goal, error
 	if err = checkReadSession(ctx, tx, p); err != nil {
 		return Goal{}, err
 	}
-	out, err := readGoal(ctx, tx, p.UserID, goal, true)
+	out, err := s.readGoal(ctx, tx, p.UserID, goal)
 	if err != nil {
 		return Goal{}, err
 	}
@@ -206,7 +218,9 @@ func (s *Service) UpdateGoal(ctx context.Context, p Session, goal string, in Upd
 		return Goal{}, fault.Invalid
 	}
 	next := map[string]string{"pause": "paused", "resume": "active", "cancel": "canceled"}[in.Command]
-	if next == "" {
+	progressCommand := in.Command == "set_tasks" || in.Command == "record_progress"
+	if (next == "" && !progressCommand) || (in.Command == "set_tasks") != (in.TaskIDs != nil) ||
+		(in.Command == "record_progress") != (in.OccurredAt != nil) || (in.OccurredAt != nil && *in.OccurredAt < 1) {
 		return Goal{}, fault.Invalid
 	}
 	return withTx(ctx, s.pool, func(tx pgx.Tx) (Goal, error) {
@@ -218,7 +232,7 @@ func (s *Service) UpdateGoal(ctx context.Context, p Session, goal string, in Upd
 			if err != nil {
 				return Goal{}, err
 			}
-			return readGoal(ctx, tx, p.UserID, goal, true)
+			return s.readGoal(ctx, tx, p.UserID, goal)
 		}
 		var state string
 		var version int64
@@ -229,20 +243,37 @@ func (s *Service) UpdateGoal(ctx context.Context, p Session, goal string, in Upd
 		if version != in.Version || state == "completed" || state == "canceled" || in.Command == "pause" && state != "active" || in.Command == "resume" && state != "paused" {
 			return Goal{}, fault.Conflict
 		}
-		// Future scheduled windows survive pause/resume. Cancellation revokes them all.
-		if err = s.skipGoalWindows(ctx, tx, p.UserID, goal, in.Command); err != nil {
-			return Goal{}, err
-		}
-		if _, err = tx.Exec(ctx, `UPDATE goals SET state=$3,version=version+1 WHERE user_id=$1 AND id=$2`, p.UserID, goal, next); err != nil {
-			return Goal{}, err
-		}
-		if err = completeGoal(ctx, tx, p.UserID, goal); err != nil {
-			return Goal{}, err
+		if progressCommand {
+			if in.Command == "record_progress" && state != "active" {
+				return Goal{}, fault.Conflict
+			}
+			if err = updateGoalProgress(ctx, tx, p.UserID, goal, in); err != nil {
+				return Goal{}, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE goals SET version=version+1 WHERE user_id=$1 AND id=$2`, p.UserID, goal); err != nil {
+				return Goal{}, err
+			}
+			// Progress edits only affect the current week or future observations. A prior week's review retains its authorization.
+			if _, err = tx.Exec(ctx, `UPDATE goal_review_windows SET run_goal_version=$3 WHERE user_id=$1 AND goal_id=$2
+			    AND state IN ('running','prepared') AND run_goal_version=$3-1`, p.UserID, goal, version+1); err != nil {
+				return Goal{}, err
+			}
+		} else {
+			// Future scheduled windows survive pause/resume. Cancellation revokes them all.
+			if err = s.skipGoalWindows(ctx, tx, p.UserID, goal, in.Command); err != nil {
+				return Goal{}, err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE goals SET state=$3,version=version+1 WHERE user_id=$1 AND id=$2`, p.UserID, goal, next); err != nil {
+				return Goal{}, err
+			}
+			if err = completeGoal(ctx, tx, p.UserID, goal); err != nil {
+				return Goal{}, err
+			}
 		}
 		if err = saveCommand(ctx, tx, p.UserID, scope, in.Key, in, Object{"goal_id": goal}); err != nil {
 			return Goal{}, err
 		}
-		return readGoal(ctx, tx, p.UserID, goal, true)
+		return s.readGoal(ctx, tx, p.UserID, goal)
 	})
 }
 func completeGoal(ctx context.Context, tx pgx.Tx, owner, goal string) error {

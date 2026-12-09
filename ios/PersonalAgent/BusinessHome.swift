@@ -176,6 +176,7 @@ struct ProductTask: Codable, Identifiable {
     let conversationId: UUID
     let createdAtMs: Int64
     let rule: WatchRule?
+    let schedule: ReminderSchedule?
     let operationId: UUID?
     let latestRunId: UUID?
     let latestOccurrenceState: String?
@@ -828,6 +829,7 @@ struct ChatDetail: View {
     @State private var recoveryPreferences = false
     @State private var taskRequest = UUID()
     @State private var editingDraft = false
+    @State private var lookingUpCalendar = false
     @Environment(\.scenePhase) private var scene
 
     private var currentTaskContext: TaskChatContext? {
@@ -945,7 +947,10 @@ struct ChatDetail: View {
                             if let created = await store.create() { conversation = created }
                         }
                     }
-                    Button("创建条件提醒", systemImage: "checkmark.square") { newTask = true }
+                    Button("创建提醒", systemImage: "checkmark.square") { newTask = true }
+                    if taskContext == nil {
+                        Button("查看明日空档", systemImage: "calendar.badge.clock") { lookingUpCalendar = true }
+                    }
                     Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush(); await store.refresh() } }
                     Button("清除对话历史", systemImage: "trash", role: .destructive) { confirmDelete = true }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -974,7 +979,13 @@ struct ChatDetail: View {
                 Text("任务版本 \(context.continuation.expectedTaskVersion)，操作版本 \(context.continuation.expectedOperationVersion.map(String.init) ?? "无")。原截止 \(Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted())。发送内容保持原文。")
             }
         }
-        .sheet(isPresented: $newTask) { EventTaskForm(identity: identity, chat: store, conversation: conversation, didSave: didChangeTasks) }
+        .sheet(isPresented: $newTask) { ReminderForm(identity: identity, chat: store, conversation: conversation, didSave: didChangeTasks) }
+        .sheet(isPresented: $lookingUpCalendar) {
+            CalendarAvailabilitySheet { request in
+                if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft += "\n" }
+                draft += request
+            }
+        }
         .sheet(isPresented: $editingDraft) {
             if let calendar = store.calendarDraft {
                 CalendarDraftEditor(draft: calendar) { text in

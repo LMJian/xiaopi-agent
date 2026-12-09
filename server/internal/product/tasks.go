@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"personal-agent/server/internal/agent"
 	"personal-agent/server/internal/fault"
 )
 
@@ -35,6 +34,7 @@ type Task struct {
 	Conversation       string      `json:"conversation_id"`
 	Created            int64       `json:"created_at_ms"`
 	Rule               *Rule       `json:"rule,omitempty"`
+	Schedule           *Schedule   `json:"schedule,omitempty"`
 	OperationID        *string     `json:"operation_id,omitempty"`
 	LatestRun          *string     `json:"latest_run_id,omitempty"`
 	OccurrenceState    *string     `json:"latest_occurrence_state,omitempty"`
@@ -58,21 +58,29 @@ const taskReadBaseColumns = taskColumns + `,
     CASE WHEN tasks.goal_kind='action' THEN ` + latestTaskOperation + `::text END,
     (SELECT o.run_id::text FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
     (SELECT o.state FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
-    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1)` + taskFactsBase
+    (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
+    (SELECT jsonb_build_object('time_zone',q.time_zone,'first_fire_at_ms',(extract(epoch FROM q.first_fire_at)*1000)::bigint,
+        'recurrence',q.recurrence,'next_fire_at_ms',CASE WHEN tasks.expires_at>now() THEN (extract(epoch FROM q.next_fire_at)*1000)::bigint END)
+      FROM task_schedules q WHERE q.task_id=tasks.id AND q.user_id=tasks.user_id)` + taskFactsBase
 
 const taskReadColumns = taskReadBaseColumns + `),tasks.timeline_seq`
 const taskWithDeviceColumns = taskReadBaseColumns + deviceTriggerFact + `),tasks.timeline_seq`
 
 func (s *Service) scanTaskDetails(row pgx.Row, owner string) (Task, error) {
 	var t Task
-	var encrypted, rule, facts []byte
+	var encrypted, rule, schedule, facts []byte
 	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay,
-		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted, &t.Conversation, &t.Created, &rule, &t.OperationID, &t.LatestRun, &t.OccurrenceState, &t.OccurrenceDeadline, &facts, &t.TimelineSeq)
+		&t.Occurrence, &t.Operation, &t.Publication, &t.Disputed, &t.Listener, &encrypted, &t.Conversation, &t.Created, &rule, &t.OperationID, &t.LatestRun, &t.OccurrenceState, &t.OccurrenceDeadline, &schedule, &facts, &t.TimelineSeq)
 	if err != nil {
 		return t, notFound(err)
 	}
 	if len(rule) > 0 {
 		if err = json.Unmarshal(rule, &t.Rule); err != nil {
+			return t, err
+		}
+	}
+	if len(schedule) > 0 {
+		if err = json.Unmarshal(schedule, &t.Schedule); err != nil {
 			return t, err
 		}
 	}
@@ -192,7 +200,7 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 		}
 		if in.Command == "update" {
 			next = t.Intent
-			if err = s.editEventTask(ctx, tx, p.UserID, t, in.Changes); err != nil {
+			if err = s.editReminderTask(ctx, tx, p.UserID, t, in.Changes); err != nil {
 				return nil, err
 			}
 		}
@@ -207,6 +215,15 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 		}
 		if t.Device != nil && t.Kind == "event" {
 			if err = s.taskSubscription(ctx, tx, p.UserID, task, *t.Device, next); err != nil {
+				return nil, err
+			}
+		}
+		if t.Kind == "scheduled" && in.Command != "update" {
+			schedule, e := readSchedule(ctx, tx, p.UserID, task)
+			if e != nil {
+				return nil, e
+			}
+			if err = putSchedule(ctx, tx, p.UserID, task, next, schedule, t.ExpiresAt); err != nil {
 				return nil, err
 			}
 		}
@@ -232,18 +249,22 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 	})
 }
 
-func (s *Service) editEventTask(ctx context.Context, tx pgx.Tx, owner string, t Task, raw []byte) error {
-	if t.Kind != "event" {
+func (s *Service) editReminderTask(ctx context.Context, tx pgx.Tx, owner string, t Task, raw []byte) error {
+	if t.Kind != "event" && t.Kind != "scheduled" {
 		return fault.Conflict
 	}
 	var edits struct {
-		Instruction *string `json:"instruction"`
-		Expiry      *int64  `json:"expires_at_ms"`
-		Delay       *int64  `json:"max_delay_ms"`
+		Instruction *string        `json:"instruction"`
+		Expiry      *int64         `json:"expires_at_ms"`
+		Delay       *int64         `json:"max_delay_ms"`
+		Schedule    *ScheduleInput `json:"schedule"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&edits); err != nil || (edits.Instruction == nil && edits.Expiry == nil && edits.Delay == nil) {
+	if err := decoder.Decode(&edits); err != nil || (edits.Instruction == nil && edits.Expiry == nil && edits.Delay == nil && edits.Schedule == nil) {
+		return fault.Invalid
+	}
+	if t.Kind == "event" && edits.Schedule != nil {
 		return fault.Invalid
 	}
 	var instruction []byte
@@ -270,6 +291,24 @@ func (s *Service) editEventTask(ctx context.Context, tx pgx.Tx, owner string, t 
 		delay = *edits.Delay
 		if delay <= 0 || delay > t.MaxDelay {
 			return fault.Conflict
+		}
+	}
+	if t.Kind == "scheduled" {
+		schedule, err := readSchedule(ctx, tx, owner, t.ID)
+		if err != nil {
+			return err
+		}
+		if edits.Schedule != nil {
+			schedule = *edits.Schedule
+			if err = schedule.validate(time.Now(), expires); err != nil {
+				return err
+			}
+		}
+		if schedule.First >= expires {
+			return fault.Invalid
+		}
+		if err = putSchedule(ctx, tx, owner, t.ID, t.Intent, schedule, expires); err != nil {
+			return err
 		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE tasks SET instruction=COALESCE($3,instruction),expires_at=$4,max_delay_ms=$5 WHERE user_id=$1 AND id=$2`,
@@ -303,7 +342,7 @@ func (s *Service) taskSubscription(ctx context.Context, tx pgx.Tx, owner, task, 
 		}
 	}
 	if intent == "active" {
-		if _, err = tx.Exec(ctx, `UPDATE watches SET active=true,state='blocked',evaluation_revision=$2 WHERE id=$1`, watch, revision); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE watches SET active=true,state='blocked',evaluation_revision=$2,effective_from=now() WHERE id=$1`, watch, revision); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `UPDATE subscriptions s SET state='pending_config' FROM tasks t WHERE t.id=s.task_id AND s.watch_id=$1
@@ -404,27 +443,51 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
 					return nil, fault.Conflict
 				}
 			}
+			if goal == "notify" {
+				tag, err := tx.Exec(ctx, `UPDATE tasks t SET active_run_id=$2 FROM conversation_runs cr,task_occurrences o
+				    WHERE t.user_id=$1 AND t.id=$3 AND t.expires_at>now() AND t.lifecycle_state='open'
+				      AND (t.active_run_id IS NULL OR t.active_run_id=$2)
+				      AND cr.run_id=$2 AND cr.user_id=t.user_id AND cr.task_version=t.version
+				      AND o.id=$4 AND o.id=cr.occurrence_id AND o.task_id=t.id
+				      AND o.id=(SELECT latest.id FROM task_occurrences latest WHERE latest.task_id=t.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)`,
+					p.UserID, run, task, occurrence)
+				if err != nil {
+					return nil, err
+				}
+				if tag.RowsAffected() != 1 {
+					return nil, fault.Conflict
+				}
+				if _, err = tx.Exec(ctx, `UPDATE task_occurrences SET state='running' WHERE id=$1 AND state='failed'`, occurrence); err != nil {
+					return nil, err
+				}
+			}
 			if err = job(ctx, tx, p.UserID, "publish", "publish-retry:"+run+":"+in.Key, Object{"run_id": run, "retry": true}, until); err != nil {
 				return nil, err
 			}
 		} else {
-			if taskKind != "event" || goal != "notify" || occState != "failed" || device == nil || active != nil || !deadline.After(time.Now()) || !expires.After(time.Now()) {
+			if (taskKind != "event" && taskKind != "scheduled") || goal != "notify" || occState != "failed" ||
+				active != nil || !deadline.After(time.Now()) || !expires.After(time.Now()) {
 				return nil, fault.Conflict
 			}
-			run, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, agent.Spec{Aggregate: "task:" + task, Profile: eventProfile, OriginDevice: *device,
-				Deadline: deadline, MaxSteps: 1, MaxCost: 1})
+			var origin string
+			if taskKind == "event" {
+				if device == nil {
+					return nil, fault.Conflict
+				}
+				origin = *device
+			}
+			var current bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_runs cr
+			    WHERE cr.user_id=$1 AND cr.run_id=$2 AND cr.task_version=$3
+			      AND cr.occurrence_id=(SELECT id FROM task_occurrences WHERE task_id=$4 ORDER BY created_at DESC,id DESC LIMIT 1))`,
+				p.UserID, run, version, task).Scan(&current)
 			if err != nil {
 				return nil, err
 			}
-			if _, err = tx.Exec(ctx, `UPDATE task_occurrences SET state='running',run_id=$2 WHERE id=$1`, occurrence, run); err != nil {
-				return nil, err
+			if !current {
+				return nil, fault.Conflict
 			}
-			if _, err = tx.Exec(ctx, `UPDATE tasks SET active_run_id=$2 WHERE id=$1`, task, run); err != nil {
-				return nil, err
-			}
-			_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,context_version,occurrence_id,task_version,memory_epoch)
-     SELECT $1,c.user_id,c.id,c.context_version,$4,$5,u.memory_epoch FROM conversations c JOIN user_control u ON u.user_id=c.user_id
-     WHERE c.id=$2 AND c.user_id=$3`, run, conv, p.UserID, occurrence, version)
+			run, err = s.startReminderRun(ctx, tx, p.UserID, epoch, task, conv, origin, occurrence, version, deadline)
 			if err != nil {
 				return nil, err
 			}

@@ -199,20 +199,28 @@ func (s *Service) GoalReview(ctx context.Context, l jobs.Lease) ([]byte, error) 
 		if err != nil {
 			return err
 		}
-		if len(evidence) == 0 {
+		recap, err := goalProgressRecap(ctx, tx, l.UserID, goal, week)
+		if err != nil {
+			return err
+		}
+		if len(evidence) == 0 && recap == "" {
 			if _, err = tx.Exec(ctx, `UPDATE goal_review_windows SET state='silent',reason='no_updates' WHERE goal_id=$1 AND week_no=$2`, goal, week); err != nil {
 				return err
 			}
 			return completeGoal(ctx, tx, l.UserID, goal)
 		}
-		encrypted, err := s.seal(l.UserID, w.conversation, "prepared:"+l.RunID, []byte(goalReport(week, w.zone, evidence)))
+		report := goalReport(week, w.zone, evidence)
+		if recap != "" {
+			report += "\n" + recap
+		}
+		encrypted, err := s.seal(l.UserID, w.conversation, "prepared:"+l.RunID, []byte(report))
 		if err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO prepared_outputs(run_id,user_id,body,state,deadline) VALUES($1,$2,$3,'pending',$4)`, l.RunID, l.UserID, encrypted, l.Deadline); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `UPDATE goal_review_windows SET state='prepared',evidence_digest=$3 WHERE goal_id=$1 AND week_no=$2`, goal, week, digest(evidence)); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE goal_review_windows SET state='prepared',evidence_digest=$3 WHERE goal_id=$1 AND week_no=$2`, goal, week, digest(Object{"tasks": evidence, "progress": recap})); err != nil {
 			return err
 		}
 		return job(ctx, tx, l.UserID, "publish", "publish:"+l.RunID, Object{"run_id": l.RunID}, l.Deadline)
@@ -284,7 +292,11 @@ func (s *Service) goalPublication(ctx context.Context, tx pgx.Tx, owner, run str
 		if err != nil {
 			return false, err
 		}
-		if !bytes.Equal(digest(evidence), w.evidence) {
+		recap, err := goalProgressRecap(ctx, tx, owner, goal, week)
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(digest(Object{"tasks": evidence, "progress": recap}), w.evidence) {
 			reason = "source_changed"
 		}
 	}

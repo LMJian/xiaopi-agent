@@ -19,7 +19,7 @@ import (
 	"personal-agent/server/internal/jobs"
 )
 
-const mainSystemInstruction = "You are a personal assistant. Reply in the user's language. Call calendar_create for an explicit calendar request or to continue its pending draft. Pass only fields supplied in the current user message. Use the tool result to ask only for missing or invalid fields. Present the native approval as the step that confirms the final event. Use condition_reminder for an explicit request to be reminded based on daily steps or entering home, after clarifying its deadline and time zone. Do not claim that a tool, device action, delivery, or scheduled task happened without a trusted result."
+const mainSystemInstruction = "You are a personal assistant. Reply in the user's language. Call calendar_create for an explicit calendar request or to continue its pending draft. Pass only fields supplied in the current user message. Use the tool result to ask only for missing or invalid fields. Present the native approval as the step that confirms the final event. Use condition_reminder for explicit scheduled or condition reminders, including training or sleep completion. Clarify only the missing time, condition, time zone or recurrence; leave confirmation to the native approval. Do not claim that a tool, device action, delivery, or scheduled task happened without a trusted result."
 
 func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	ctx = jobs.WithObservation(ctx, l)
@@ -328,8 +328,15 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, err = tx.Exec(ctx, `UPDATE tasks SET lifecycle_state=CASE WHEN goal_kind='notify' THEN 'completed' ELSE lifecycle_state END,
-            active_run_id=NULL,version=version+1 WHERE active_run_id=$1 AND user_id=$2`, args.Run, l.UserID)
+		_, err = tx.Exec(ctx, `WITH target AS (
+            SELECT t.id, (t.goal_kind='notify' AND
+                NOT EXISTS(SELECT 1 FROM task_schedules q WHERE q.task_id=t.id AND q.recurrence<>'once') AND
+                NOT EXISTS(SELECT 1 FROM subscriptions sub JOIN watches w ON w.id=sub.watch_id WHERE sub.task_id=t.id
+                  AND w.rule->'emit'->>'on_new_subscription'='future_only')) AS finish
+              FROM tasks t WHERE t.active_run_id=$1 AND t.user_id=$2
+            ) UPDATE tasks t SET lifecycle_state=CASE WHEN target.finish THEN 'completed' ELSE t.lifecycle_state END,
+              active_run_id=NULL,version=t.version+CASE WHEN target.finish OR t.goal_kind<>'notify' THEN 1 ELSE 0 END
+              FROM target WHERE t.id=target.id`, args.Run, l.UserID)
 		if err != nil {
 			return nil, err
 		}
@@ -343,6 +350,9 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			}
 		} else if !errors.Is(e, pgx.ErrNoRows) {
 			return nil, e
+		}
+		if err = stampTaskProgress(ctx, tx, l.UserID, "", args.Run); err != nil {
+			return nil, err
 		}
 		if err = stampReviewFact(ctx, tx, l.UserID, mid); err != nil {
 			return nil, err

@@ -20,6 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / '.artifacts/current/ui'
 OUTPUT.mkdir(parents=True, exist_ok=True)
 UI_SUITE_TIMEOUT_SECONDS = 1350
+DAILY_ASSISTANT_TIMEOUT_SECONDS = 300
+DAILY_ASSISTANT_TESTS = frozenset({
+    'testDailyAssistantCalendarAvailability',
+    'testDailyAssistantHealthCompletions',
+    'testDailyAssistantTimedReminderAndGoalProgress',
+})
 parser = argparse.ArgumentParser()
 parser.add_argument('--read-models', action='store_true')
 parser.add_argument('--serve', action='store_true')
@@ -55,24 +61,31 @@ def test_results(bundle, requested):
     skipped = summary.get('skippedTests', 0)
     if not passed or summary.get('failedTests', 0) or passed + skipped != summary.get('totalTestCount'):
         raise RuntimeError(f'Expected tests did not execute successfully; see {bundle}')
-    if requested or skipped:
-        methods = {}
-        nodes = list(read('tests')['testNodes'])
-        while nodes:
-            node = nodes.pop()
-            if node.get('nodeType') == 'Test Case':
-                methods[node['nodeIdentifierURL'].rsplit('/', 1)[-1]] = node['result']
-            nodes.extend(node.get('children', []))
-        if requested:
-            if skipped or set(methods) != set(requested) or any(result != 'Passed' for result in methods.values()):
-                raise RuntimeError(f'Selected tests did not all pass; see {bundle}')
-        else:
-            devices = summary['devicesAndConfigurations']
-            older_runtime = devices and all(int(item['device']['osVersion'].split('.')[0]) < 27 for item in devices)
-            skipped_methods = {name for name, result in methods.items() if result == 'Skipped'}
-            if not older_runtime or skipped != 1 or skipped_methods != {'testConversationVoiceOverAnnouncesSpeakers'}:
-                raise RuntimeError(f'Unexpected skipped tests; see {bundle}')
-    return passed, skipped
+    nodes = list(read('tests')['testNodes'])
+    methods = {}
+    while nodes:
+        node = nodes.pop()
+        if node.get('nodeType') == 'Test Case':
+            methods[node['nodeIdentifierURL'].rsplit('/', 1)[-1]] = node
+        nodes.extend(node.get('children', []))
+    if requested:
+        if skipped or set(methods) != set(requested) or any(node['result'] != 'Passed' for node in methods.values()):
+            raise RuntimeError(f'Selected tests did not all pass; see {bundle}')
+        return passed, skipped, {}
+    if skipped:
+        devices = summary['devicesAndConfigurations']
+        older_runtime = devices and all(int(item['device']['osVersion'].split('.')[0]) < 27 for item in devices)
+        skipped_methods = {name for name, node in methods.items() if node['result'] == 'Skipped'}
+        if not older_runtime or skipped != 1 or skipped_methods != {'testConversationVoiceOverAnnouncesSpeakers'}:
+            raise RuntimeError(f'Unexpected skipped tests; see {bundle}')
+    if not DAILY_ASSISTANT_TESTS <= set(methods) or any(methods[name]['result'] != 'Passed' for name in DAILY_ASSISTANT_TESTS):
+        raise RuntimeError(f'Expected all added daily assistant journeys to pass; see {bundle}')
+    added_seconds = sum(methods[name]['durationInSeconds'] for name in DAILY_ASSISTANT_TESTS)
+    baseline_seconds = summary['finishTime'] - summary['startTime'] - added_seconds
+    if baseline_seconds > UI_SUITE_TIMEOUT_SECONDS or added_seconds > DAILY_ASSISTANT_TIMEOUT_SECONDS:
+        raise RuntimeError(f'UI time budget exceeded ({baseline_seconds:.1f}s existing, {added_seconds:.1f}s added); see {bundle}')
+    return passed, skipped, {'existing_and_overhead': round(baseline_seconds, 3), 'daily_assistant': round(added_seconds, 3)}
+
 
 def simulator_profile():
     listing = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', '-j', 'runtimes'], env=env, text=True))
@@ -200,8 +213,8 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         run(['xcodebuild','test-without-building','-xctestrun',xctestrun,'-destination','id='+args.simulator,
                              '-resultBundlePath',result,'-parallel-testing-enabled','NO'] +
                             ['-only-testing:PersonalAgentUITests/PersonalAgentUITests/' + test for test in args.only_test], 'ui-tests',
-                            timeout=UI_SUITE_TIMEOUT_SECONDS)
-                        passed, skipped = test_results(result, args.only_test)
+                            timeout=UI_SUITE_TIMEOUT_SECONDS + (0 if args.only_test else DAILY_ASSISTANT_TIMEOUT_SECONDS))
+                        passed, skipped, test_seconds = test_results(result, args.only_test)
                         with urllib.request.urlopen(ready['control_url'] + '/status', timeout=5) as response:
                             outcome = json.load(response)
                         container = Path(run(['xcrun','simctl','get_app_container',args.simulator,'app.personalagent.ios.bp5264ss8h','data'],'app-container').read_text().strip())
@@ -210,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix='xiaopi-ui-') as temp:
                         summary = {'apple_provider':'signed_synthetic_upstream', 'simulator_end_to_end':'passed','result_bundle':str(result),
                                    'model':'deterministic HTTP fixture','simulator_profile':simulator_profile_name,
                                    'export_temp_files':len(export_files),'selected_tests':args.only_test,
-                                   'passed_tests':passed,'skipped_tests':skipped,'final_fixture_counts':outcome}
+                                   'passed_tests':passed,'skipped_tests':skipped,'test_seconds':test_seconds,'final_fixture_counts':outcome}
         finally:
             stop(service)
             stop(postgres)

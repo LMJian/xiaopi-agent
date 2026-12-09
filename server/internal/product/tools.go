@@ -105,13 +105,17 @@ type reminderTool struct {
 }
 
 func (t *reminderTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: "condition_reminder", Desc: "Propose an on-device reminder for explicit user confirmation. Ask for the missing threshold, time zone or deadline first.",
+	return &schema.ToolInfo{Name: "condition_reminder", Desc: "Propose a timed or device-condition reminder for explicit confirmation. Specify exactly one of the timed, workout, sleep, or existing steps/home kinds.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"instruction":   {Type: schema.String, Required: true, Desc: "Exact reminder text that will be shown to the user"},
-			"daily_steps":   {Type: schema.Integer, Desc: "Minimum daily steps. Omit unless requested."},
-			"enter_home":    {Type: schema.Boolean, Desc: "Require entering the user-configured home area. Combine with steps only if requested."},
-			"time_zone":     {Type: schema.String, Required: true, Desc: "Explicit IANA time zone"},
-			"expires_at_ms": {Type: schema.Integer, Required: true, Desc: "User-approved deadline as Unix epoch milliseconds"},
+			"instruction":      {Type: schema.String, Required: true, Desc: "Exact reminder text that will be shown to the user"},
+			"daily_steps":      {Type: schema.Integer, Desc: "Minimum daily steps. Omit unless requested."},
+			"enter_home":       {Type: schema.Boolean, Desc: "Require entering the user-configured home area. Combine with steps only if requested."},
+			"first_fire_at_ms": {Type: schema.Integer, Desc: "First scheduled date and time in Unix epoch milliseconds. Set only for timed reminders."},
+			"recurrence":       {Type: schema.String, Desc: "For timed reminders, once, daily or weekdays."},
+			"workout_activity": {Type: schema.String, Desc: "For a workout completion reminder, set any, running, walking or cycling."},
+			"sleep_completed":  {Type: schema.Boolean, Desc: "Set true for a completed main sleep reminder."},
+			"time_zone":        {Type: schema.String, Required: true, Desc: "Explicit IANA time zone"},
+			"expires_at_ms":    {Type: schema.Integer, Required: true, Desc: "User-approved deadline as Unix epoch milliseconds"},
 		})}, nil
 }
 func (t *reminderTool) InvokableRun(ctx context.Context, raw string, _ ...tool.Option) (string, error) {
@@ -129,7 +133,7 @@ func (t *reminderTool) InvokableRun(ctx context.Context, raw string, _ ...tool.O
 		if result.State != "succeeded" {
 			return "The request was not approved. No reminder was created.", nil
 		}
-		return "The user confirmed the reminder and it is saved. Its phone listener is pending device installation and permission confirmation.", nil
+		return "The user confirmed the reminder and it is saved. The task screen shows the next time or the device condition status.", nil
 	}
 	var used bool
 	if err := t.s.pool.QueryRow(ctx, `SELECT state='consumed' FROM run_waits WHERE id=$1 AND run_id=$2`, t.wait, t.lease.RunID).Scan(&used); err != nil {
@@ -139,27 +143,50 @@ func (t *reminderTool) InvokableRun(ctx context.Context, raw string, _ ...tool.O
 		return "This turn already handled an action. Ask for a new request to create another reminder.", nil
 	}
 	var in struct {
-		Text  string `json:"instruction"`
-		Steps int64  `json:"daily_steps"`
-		Home  bool   `json:"enter_home"`
-		Zone  string `json:"time_zone"`
-		End   int64  `json:"expires_at_ms"`
+		Text       string `json:"instruction"`
+		Steps      int64  `json:"daily_steps"`
+		Home       bool   `json:"enter_home"`
+		Zone       string `json:"time_zone"`
+		End        int64  `json:"expires_at_ms"`
+		First      int64  `json:"first_fire_at_ms"`
+		Recurrence string `json:"recurrence"`
+		Workout    string `json:"workout_activity"`
+		Sleep      bool   `json:"sleep_completed"`
 	}
 	if json.Unmarshal([]byte(raw), &in) != nil {
 		return "Clarify the reminder and its expiry before proposing it.", nil
 	}
-	rule := &Rule{Op: "all"}
-	rule.Window.Kind, rule.Window.Zone = "local_day", in.Zone
-	rule.Emit.Kind, rule.Emit.New = "once_per_window", "recheck"
-	if in.Steps != 0 {
-		rule.Conditions = append(rule.Conditions, Condition{ID: "steps", Kind: "health.daily_steps", Operator: "gte", Value: in.Steps})
+	usesConditions := in.Steps != 0 || in.Home
+	if (in.First != 0 || in.Recurrence != "") && (usesConditions || in.Workout != "" || in.Sleep) ||
+		in.Workout != "" && (usesConditions || in.Sleep) || in.Sleep && usesConditions {
+		return "Ask which trigger the user wants for this reminder.", nil
 	}
-	if in.Home {
-		rule.Conditions = append(rule.Conditions, Condition{ID: "home", Kind: "location.entered", Place: "home"})
+	spec := CreateTask{Kind: "event", Goal: "notify", Instruction: in.Text, Expires: in.End}
+	if in.First != 0 || in.Recurrence != "" {
+		spec.Kind = "scheduled"
+		spec.Schedule = &ScheduleInput{Zone: in.Zone, First: in.First, Recurrence: in.Recurrence}
+	} else {
+		rule := &Rule{Op: "all"}
+		rule.Window.Kind, rule.Window.Zone = "local_day", in.Zone
+		rule.Emit.Kind, rule.Emit.New = "once_per_window", "recheck"
+		if in.Workout != "" {
+			rule.Window.Kind, rule.Emit.New = "completion", "future_only"
+			rule.Conditions = []Condition{{ID: "workout", Kind: "health.workout.completed", Activity: in.Workout}}
+		} else if in.Sleep {
+			rule.Emit.New = "future_only"
+			rule.Conditions = []Condition{{ID: "sleep", Kind: "health.sleep.completed"}}
+		} else {
+			if in.Steps != 0 {
+				rule.Conditions = append(rule.Conditions, Condition{ID: "steps", Kind: "health.daily_steps", Operator: "gte", Value: in.Steps})
+			}
+			if in.Home {
+				rule.Conditions = append(rule.Conditions, Condition{ID: "home", Kind: "location.entered", Place: "home"})
+			}
+		}
+		spec.Rule = rule
 	}
-	spec := CreateTask{Kind: "event", Goal: "notify", Instruction: in.Text, Expires: in.End, Rule: rule}
 	if spec.validate() != nil {
-		return "Clarify the reminder conditions, time zone and expiration date.", nil
+		return "Clarify the missing or invalid trigger, first occurrence, recurrence, time zone or end date.", nil
 	}
 	op, err := t.s.proposeAction(ctx, t.lease, t.wait, "task.create", spec)
 	if err != nil {

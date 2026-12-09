@@ -10,6 +10,7 @@ struct RuleLeaf: Codable, Equatable {
     let kind: String
     let value: Int64?
     let placeRef: String?
+    let activity: String?
 }
 struct WatchRule: Codable, Equatable {
     struct Window: Codable, Equatable { let kind: String; let timeZone: String }
@@ -22,9 +23,41 @@ struct WatchDefinition: Codable, Identifiable {
     let watchInstanceId: UUID
     let evaluationRevision: Int64
     let expiresAtMs: Int64
+    let effectiveFromMs: Int64?
     let rule: WatchRule
     var id: UUID { watchInstanceId }
 }
+private enum HealthSignal: String, CaseIterable {
+    case steps = "health.daily_steps"
+    case workout = "health.workout.completed"
+    case sleep = "health.sleep.completed"
+
+    var sampleType: HKSampleType? {
+        switch self {
+        case .steps: HKQuantityType.quantityType(forIdentifier: .stepCount)
+        case .workout: HKObjectType.workoutType()
+        case .sleep: HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)
+        }
+    }
+}
+
+private struct WorkoutCompletion: Sendable {
+    let sample: UUID
+    let activity: UInt
+    let end: Date
+}
+
+private struct SleepSample: Sendable {
+    let value: Int
+    let start: Date
+    let end: Date
+}
+
+private struct MatchedWindow {
+    let key: String
+    let end: Date
+}
+
 private struct ListenerSnapshot: Decodable {
     let mode: String
     let baseRevision: Int64
@@ -105,7 +138,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     private var file: URL?
     private var user: UUID?
     private var device: UUID?
-    private var observer: HKObserverQuery?
+    private var observers: [HealthSignal: HKObserverQuery] = [:]
     private var locatingHome = false
     private var configuring = false
     private var receiptInFlight = false
@@ -245,11 +278,15 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         try save(next)
     }
 
-    func authorizeHealth() async {
-        guard UIApplication.shared.applicationState == .active else { return }
+    func authorizeHealth(kind: String = "health.daily_steps") async {
+        guard UIApplication.shared.applicationState == .active, let signal = HealthSignal(rawValue: kind) else { return }
         do {
-            if HKHealthStore.isHealthDataAvailable(), let steps = HKQuantityType.quantityType(forIdentifier: .stepCount) {
-                try await health.requestAuthorization(toShare: [], read: [steps])
+            if !hasHealthFixture(signal) {
+                guard HKHealthStore.isHealthDataAvailable(), let type = signal.sampleType else {
+                    status = "此设备暂无法读取健康数据。"
+                    return
+                }
+                try await health.requestAuthorization(toShare: [], read: [type])
             }
             await activate()
         } catch {
@@ -312,8 +349,8 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         activation = nil
         pauseRetries()
         locatingHome = false
-        if let observer { health.stop(observer) }
-        observer = nil
+        for observer in observers.values { health.stop(observer) }
+        observers.removeAll()
         for region in location.monitoredRegions where region.identifier.hasPrefix(prefix) {
             location.stopMonitoring(for: region)
         }
@@ -345,26 +382,28 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
 
     private func install() async throws {
         let valid = watches.filter { $0.expiresAtMs > nowMs }
-        let needsSteps = valid.contains { $0.rule.conditions.contains { $0.kind == "health.daily_steps" } }
-        if needsSteps && fixtureSteps == nil && observer == nil, let steps = HKQuantityType.quantityType(forIdentifier: .stepCount),
-           HKHealthStore.isHealthDataAvailable() {
-            let query = HKObserverQuery(sampleType: steps, predicate: nil) { [weak self] _, completion, error in
-                Task { @MainActor in
-                    defer { completion() }
-                    await self?.evaluate(observerFailed: error != nil)
+        let signals = Set(valid.flatMap { $0.rule.conditions.compactMap { HealthSignal(rawValue: $0.kind) } })
+        for signal in HealthSignal.allCases {
+            guard let type = signal.sampleType else { continue }
+            guard signals.contains(signal), !hasHealthFixture(signal), HKHealthStore.isHealthDataAvailable() else {
+                if let observer = observers.removeValue(forKey: signal) {
+                    health.stop(observer)
+                    _ = try? await health.disableBackgroundDelivery(for: type)
                 }
+                continue
             }
-            observer = query
-            health.execute(query)
-            do {
-                try await health.enableBackgroundDelivery(for: steps, frequency: .hourly)
-            } catch {
-                health.stop(query)
-                observer = nil
+            if observers[signal] == nil {
+                let query = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, completion, failure in
+                    Task { @MainActor in
+                        defer { completion() }
+                        if failure == nil { await self?.evaluate() }
+                    }
+                }
+                observers[signal] = query
+                health.execute(query)
+                // Foreground reads and queries remain available if background registration fails.
+                _ = try? await health.enableBackgroundDelivery(for: type, frequency: signal == .steps ? .hourly : .immediate)
             }
-        } else if !needsSteps, let observer {
-            health.stop(observer)
-            self.observer = nil
         }
         let geofences = valid.filter { $0.rule.conditions.contains { $0.kind == "location.entered" } }
         let allowed = Set(geofences.map { prefix + $0.id.uuidString })
@@ -391,7 +430,8 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
 
     private func watchResults() -> [RuleReceipt.Item] {
         watches.map { watch in
-            let supportsHealth = !watch.rule.conditions.contains { $0.kind == "health.daily_steps" } || observer != nil || fixtureSteps != nil
+            let healthSignals = watch.rule.conditions.compactMap { HealthSignal(rawValue: $0.kind) }
+            let supportsHealth = healthSignals.allSatisfy { observers[$0] != nil || hasHealthFixture($0) }
             let supportsLocation = !watch.rule.conditions.contains { $0.kind == "location.entered" } ||
                 (location.authorizationStatus == .authorizedAlways && startedRegions.contains(prefix + watch.id.uuidString))
             let running = supportsHealth && supportsLocation && watch.expiresAtMs > nowMs
@@ -502,7 +542,122 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
     }
 
-    private func evaluate(observerFailed: Bool = false) async {
+    private func hasHealthFixture(_ signal: HealthSignal) -> Bool {
+        if signal == .steps { return fixtureSteps != nil }
+        #if UI_TESTING
+        return ProcessInfo.processInfo.environment["PERSONAL_AGENT_UI_COMPLETION"] != nil
+        #else
+        return false
+        #endif
+    }
+
+    private func completedWorkouts(now: Date) async -> [WorkoutCompletion]? {
+        #if UI_TESTING
+        if let fixture = ProcessInfo.processInfo.environment["PERSONAL_AGENT_UI_COMPLETION"] {
+            guard fixture == "workout" else { return [] }
+            return [WorkoutCompletion(sample: UUID(uuid: (156, 210, 50, 21, 91, 211, 77, 56, 178, 56, 70, 94, 214, 24, 73, 189)),
+                                      activity: HKWorkoutActivityType.running.rawValue, end: now)]
+        }
+        #endif
+        guard HKHealthStore.isHealthDataAvailable() else { return nil }
+        let predicate = HKQuery.predicateForSamples(withStart: now.addingTimeInterval(-86_400), end: now, options: .strictEndDate)
+        return await withCheckedContinuation { continuation in
+            let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: predicate, limit: 64,
+                                      sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)]) { _, samples, error in
+                guard error == nil else { continuation.resume(returning: nil); return }
+                let values = (samples as? [HKWorkout] ?? []).map {
+                    WorkoutCompletion(sample: $0.uuid, activity: $0.workoutActivityType.rawValue, end: $0.endDate)
+                }
+                continuation.resume(returning: values)
+            }
+            health.execute(query)
+        }
+    }
+
+    private func sleepSamples(now: Date) async -> [SleepSample]? {
+        #if UI_TESTING
+        if let fixture = ProcessInfo.processInfo.environment["PERSONAL_AGENT_UI_COMPLETION"] {
+            guard fixture == "sleep" else { return [] }
+            let start = now.addingTimeInterval(-7 * 3600)
+            return [SleepSample(value: HKCategoryValueSleepAnalysis.asleepCore.rawValue, start: start, end: now),
+                    SleepSample(value: HKCategoryValueSleepAnalysis.inBed.rawValue, start: start, end: now)]
+        }
+        #endif
+        guard HKHealthStore.isHealthDataAvailable(), let type = HealthSignal.sleep.sampleType else { return nil }
+        let predicate = HKQuery.predicateForSamples(withStart: now.addingTimeInterval(-36 * 3600), end: now, options: .strictEndDate)
+        return await withCheckedContinuation { continuation in
+            let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: 256,
+                                      sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)]) { _, samples, error in
+                guard error == nil else { continuation.resume(returning: nil); return }
+                let values = (samples as? [HKCategorySample] ?? []).map {
+                    SleepSample(value: $0.value, start: $0.startDate, end: $0.endDate)
+                }
+                continuation.resume(returning: values)
+            }
+            health.execute(query)
+        }
+    }
+
+    private func workoutMatches(_ activity: UInt, _ filter: String?) -> Bool {
+        switch filter {
+        case "any": true
+        case "running": activity == HKWorkoutActivityType.running.rawValue
+        case "walking": activity == HKWorkoutActivityType.walking.rawValue
+        case "cycling": activity == HKWorkoutActivityType.cycling.rawValue
+        default: false
+        }
+    }
+
+    private func completionKey(watch: UUID, sample: UUID) -> String {
+        var digest = Array(SHA256.hash(data: Data((watch.uuidString + ":" + sample.uuidString).utf8)).prefix(16))
+        digest[6] = (digest[6] & 0x0f) | 0x80
+        digest[8] = (digest[8] & 0x3f) | 0x80
+        return UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+                           digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
+            .uuidString.lowercased()
+    }
+
+    private func completedSleepEnds(_ samples: [SleepSample]) -> [Date] {
+        let stages = samples.filter {
+            guard let stage = HKCategoryValueSleepAnalysis(rawValue: $0.value) else { return false }
+            switch stage {
+            case .asleepUnspecified, .asleepCore, .asleepDeep, .asleepREM: return $0.end > $0.start
+            default: return false
+            }
+        }.sorted { $0.start < $1.start }
+        struct Session {
+            var start: Date
+            var end: Date
+            var duration: TimeInterval
+        }
+        var sessions: [Session] = []
+        for stage in stages {
+            if var last = sessions.last, stage.start.timeIntervalSince(last.end) <= 3600 {
+                if stage.end > last.end {
+                    last.duration += stage.end.timeIntervalSince(max(last.end, stage.start))
+                    last.end = stage.end
+                    sessions[sessions.count - 1] = last
+                }
+            } else {
+                sessions.append(Session(start: stage.start, end: stage.end, duration: stage.end.timeIntervalSince(stage.start)))
+            }
+        }
+        return sessions.compactMap { session in
+            guard session.duration >= 4 * 3600 else { return nil }
+            let maxEnd = session.end.addingTimeInterval(3600)
+            let bedEnd = samples.filter {
+                $0.value == HKCategoryValueSleepAnalysis.inBed.rawValue && $0.start <= session.start &&
+                    $0.end >= session.end && $0.end <= maxEnd
+            }.map(\.end).max()
+            let wake = samples.filter {
+                $0.value == HKCategoryValueSleepAnalysis.awake.rawValue && $0.start >= session.end &&
+                    $0.start <= maxEnd && $0.end.timeIntervalSince($0.start) >= 10 * 60
+            }.map(\.start).min()
+            return bedEnd ?? wake
+        }
+    }
+
+    private func evaluate() async {
         guard !checking, let owner = user, let currentDevice = device else { return }
         checking = true
         defer { checking = false }
@@ -510,7 +665,10 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         let observedAt = Int64(now.timeIntervalSince1970 * 1000)
         let revision = local.revision
         let active = watches.filter { $0.expiresAtMs > observedAt }
-        var ready: [(WatchDefinition, String)] = []
+        var ready: [(WatchDefinition, MatchedWindow)] = []
+        let signals = Set(active.flatMap { $0.rule.conditions.map(\.kind) })
+        let workout = signals.contains(HealthSignal.workout.rawValue) ? await completedWorkouts(now: now) : nil
+        let sleep = signals.contains(HealthSignal.sleep.rawValue) ? await sleepSamples(now: now) : nil
         var cachedCounts: [Date: StepReading] = [:]
         var checked: [UUID: RuleDiagnosis] = [:]
         for watch in active {
@@ -521,6 +679,27 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             var result = RuleDiagnosis(evaluationRevision: watch.evaluationRevision, checkedAt: now)
             result.lastEntry = last?.lastEntry
             var met = true
+            if let cutoff = watch.effectiveFromMs, let leaf = watch.rule.conditions.first {
+                let after = Date(timeIntervalSince1970: Double(cutoff) / 1000)
+                var matches: [MatchedWindow] = []
+                if leaf.kind == HealthSignal.workout.rawValue {
+                    if let workout {
+                        matches = workout.filter { $0.end >= after && workoutMatches($0.activity, leaf.activity) }
+                            .map { MatchedWindow(key: completionKey(watch: watch.id, sample: $0.sample), end: $0.end) }
+                    }
+                    result.healthStatus = workout == nil ? "训练读取失败" : (matches.isEmpty ? "等待可读的训练完成记录" : "已读取训练完成记录")
+                } else if leaf.kind == HealthSignal.sleep.rawValue {
+                    if let sleep {
+                        matches = completedSleepEnds(sleep).filter { $0 >= after && $0 <= now }
+                            .map { MatchedWindow(key: day($0, calendar: calendar), end: $0) }
+                    }
+                    result.healthStatus = sleep == nil ? "睡眠读取失败" : (matches.isEmpty ? "等待可读的主睡眠完成记录" : "已读取主睡眠完成记录")
+                }
+                checked[watch.id] = result
+                let fresh = matches.filter { now.timeIntervalSince($0.end) <= 86_400 }
+                ready.append(contentsOf: fresh.map { (watch, $0) })
+                continue
+            }
             for leaf in watch.rule.conditions {
                 if leaf.kind == "location.entered" {
                     let region = prefix + watch.id.uuidString
@@ -532,8 +711,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 } else if leaf.kind == "health.daily_steps" {
                     let start = calendar.startOfDay(for: now)
                     let reading: StepReading
-                    if observerFailed { reading = .failed }
-                    else if let cached = cachedCounts[start] { reading = cached }
+                    if let cached = cachedCounts[start] { reading = cached }
                     else {
                         reading = await countSteps(since: start, end: now)
                         cachedCounts[start] = reading
@@ -554,7 +732,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 } else { met = false }
             }
             checked[watch.id] = result
-            if met && local.emitted[key] != today { ready.append((watch, today)) }
+            if met && local.emitted[key] != today { ready.append((watch, MatchedWindow(key: today, end: now))) }
         }
         guard user == owner, device == currentDevice, local.revision == revision else { return }
         do {
@@ -566,14 +744,25 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 next.diagnoses[id] = remote
             }
             next.outbox.removeAll { nowMs - $0.occurredAtMs > 86_400_000 }
-            for (watch, today) in ready {
+            let currentKeys = Set(active.map { $0.id.uuidString + ":" + String($0.evaluationRevision) })
+            next.emitted = next.emitted.filter { key, value in
+                if let separator = key.firstIndex(of: "#"), let at = Int64(value) {
+                    return currentKeys.contains(String(key[..<separator])) && observedAt - at <= 86_400_000
+                }
+                return currentKeys.contains(key)
+            }
+            for (watch, match) in ready {
                 guard next.outbox.count < 128 else { break }
-                let key = watch.id.uuidString + ":" + String(watch.evaluationRevision)
-                if next.emitted[key] == today { continue }
-                next.emitted[key] = today
+                let scope = watch.id.uuidString + ":" + String(watch.evaluationRevision)
+                let at = match.end.timeIntervalSince1970.milliseconds
+                let completion = watch.effectiveFromMs != nil
+                let key = completion ? scope + "#" + match.key : scope
+                let value = completion ? String(at) : match.key
+                if completion ? next.emitted[key] != nil : next.emitted[key] == value { continue }
+                next.emitted[key] = value
                 let eventID = UUID()
                 next.outbox.append(RuleEvent(eventId: eventID, watchInstanceId: watch.id, configRevision: revision,
-                                            occurredAtMs: observedAt, windowKey: today, data: ["matched": true]))
+                                            occurredAtMs: at, windowKey: match.key, data: ["matched": true]))
                 next.diagnoses[watch.id]?.eventID = eventID
                 next.diagnoses[watch.id]?.eventStatus = "已命中，待上传"
             }
@@ -619,7 +808,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                     switch item.status {
                     case "accepted", "duplicate":
                         next.diagnoses[event.watchInstanceId]?.eventStatus =
-                            item.matchedSubscriptions == 0 ? "服务已接收，暂无有效任务" : "服务已接收，等待任务结果"
+                            item.matchedSubscriptions == 0 ? "上传收据 · 无匹配任务" : "上传收据 · 匹配 \(item.matchedSubscriptions ?? 0) 项"
                     case "rejected" where !item.retryable:
                         next.diagnoses[event.watchInstanceId]?.eventStatus = "事件已失效，请重新检查规则"
                     default:

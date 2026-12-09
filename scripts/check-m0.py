@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['empty_schema_ready_status']=503
   saved=env['DATABASE_URL'];env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate']);env['DATABASE_URL']=saved
-  assert sql('SELECT count(*) FROM schema_migrations')=='12','migration repeated'
+  assert sql('SELECT count(*) FROM schema_migrations')=='13','migration repeated'
   assert sql("SELECT string_agg(column_name,',' ORDER BY column_name) FROM information_schema.columns WHERE table_schema='public' AND table_name='users'") == 'active,created_at,email,id,version','unexpected clean-install user schema'
   assert sql("SELECT to_regclass('public.apple_identities')::text") == 'apple_identities','Apple identity table missing'
   checksum=sql("SELECT checksum FROM schema_migrations WHERE name='001_checkpoints.sql'")
