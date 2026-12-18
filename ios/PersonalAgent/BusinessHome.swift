@@ -5,7 +5,6 @@ import SwiftUI
 
 struct ConversationItem: Decodable, Identifiable {
     let conversationId: UUID
-    let lastEventSeq: Int64
     let title: String?
     let preview: String?
     let updatedAtMs: Int64?
@@ -38,7 +37,6 @@ struct RunStatus: Codable, Identifiable {
     let reason: String?
     let recovery: String
     var id: UUID { runId }
-    var displayID: String { "run." + runId.uuidString.lowercased() }
 }
 
 struct DraftStatus: Codable, Identifiable {
@@ -199,7 +197,7 @@ final class ConversationStore: ObservableObject {
     @Published private(set) var retryingRun: UUID?
     @Published private(set) var error: String?
     @Published private(set) var approvalListRevision = 0
-    @Published private(set) var hasMoreConversations = false
+    var hasMoreConversations: Bool { conversationCursor != nil }
     @Published private(set) var conversationListState: ListLoadState = .idle
     private var conversationCursor: String?
     private var conversationListRequest = UUID()
@@ -236,20 +234,10 @@ final class ConversationStore: ObservableObject {
         try data.write(to: url(uuid), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(type, from: data)
-    }
-
     private func query(_ name: String, _ value: String) -> String {
         var components = URLComponents()
         components.queryItems = [URLQueryItem(name: name, value: value)]
         return components.string ?? ""
-    }
-
-    private func body(_ value: [String: Any]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: value)
     }
 
     func refreshList() async { await loadConversations(more: false) }
@@ -265,7 +253,7 @@ final class ConversationStore: ObservableObject {
         do {
             let suffix = more ? conversationCursor.map { query("cursor", $0) } ?? "" : ""
             let data = try await identity.productRequest("GET", "v1/conversations" + suffix)
-            let page = try decode(ConversationList.self, data)
+            let page = try productDecode(ConversationList.self, from: data)
             try Task.checkCancellation()
             guard conversationListRequest == request else { return }
             if more {
@@ -273,7 +261,6 @@ final class ConversationStore: ObservableObject {
                 list.append(contentsOf: page.items.filter { !known.contains($0.id) })
             } else { list = page.items }
             conversationCursor = page.nextCursor
-            hasMoreConversations = page.nextCursor != nil
             conversationListState = .loaded
         } catch {
             guard conversationListRequest == request else { return }
@@ -283,8 +270,8 @@ final class ConversationStore: ObservableObject {
 
     private func createConversation(_ id: UUID) async throws -> ConversationItem {
         let data = try await identity.productRequest("POST", "v1/conversations",
-                                                     payload: body(["client_conversation_id": id.uuidString.lowercased()]))
-        return try decode(ConversationItem.self, data)
+                                                     payload: productBody(["client_conversation_id": id.uuidString.lowercased()]))
+        return try productDecode(ConversationItem.self, from: data)
     }
 
     func createReminderConversation(_ id: UUID) async throws -> UUID {
@@ -387,7 +374,7 @@ final class ConversationStore: ObservableObject {
                     payload["task_continuation"] = context.continuation.request
                 }
                 do {
-                    _ = try await identity.productRequest("POST", path, payload: body(payload), requestID: item.id)
+                    _ = try await identity.productRequest("POST", path, payload: productBody(payload), requestID: item.id)
                 } catch {
                     if (error as? IdentityError)?.status == 409, item.taskContext != nil,
                        selected == uuid, identity.snapshot?.userID == account,
@@ -438,7 +425,7 @@ final class ConversationStore: ObservableObject {
         repeat {
             try Task.checkCancellation()
             let data = try await identity.productRequest("GET", path + suffix)
-            let page = try decode(ConversationPage.self, data)
+            let page = try productDecode(ConversationPage.self, from: data)
             guard selected == uuid else { throw CancellationError() }
             if let saved = boundary, page.snapshotSeq != saved.snapshotSeq || page.contextVersion != saved.contextVersion {
                 throw IdentityError.response
@@ -545,8 +532,7 @@ final class ConversationStore: ObservableObject {
             do {
                 let path = "v1/tasks" + (cursor.map { "?cursor=" + $0 } ?? "")
                 let data = try await identity.productRequest("GET", path)
-                struct OperationPage: Decodable { let items: [ProductTask]; let nextCursor: String? }
-                let page = try productDecode(OperationPage.self, from: data)
+                let page = try productDecode(TaskPage.self, from: data)
                 if let task = page.items.first(where: { $0.conversationId == conversation && $0.latestRunId == run.id }) {
                     return task
                 }
@@ -566,7 +552,7 @@ final class ConversationStore: ObservableObject {
         do {
             let data = try await identity.productRequest("GET",
                 "v1/conversations/" + locator.conversation.uuidString.lowercased() + "/messages/" + locator.message.uuidString.lowercased())
-            let fromServer = try decode(ChatMessage.self, data)
+            let fromServer = try productDecode(ChatMessage.self, from: data)
             guard selected == locator.conversation, state.contextVersion == contextVersion else { return }
             var next = state
             next.messages.removeAll { $0.id == fromServer.id }
@@ -603,7 +589,7 @@ final class ConversationStore: ObservableObject {
         guard let candidate = message.candidateId else { return }
         do {
             let id = UUID()
-            _ = try await identity.productRequest("POST", "v1/proactive-topics/task-review/feedback", payload: body([
+            _ = try await identity.productRequest("POST", "v1/proactive-topics/task-review/feedback", payload: productBody([
               "message_id":message.id.uuidString.lowercased(),"candidate_id":candidate.uuidString.lowercased(),
               "feedback":kind,"idempotency_key":id.uuidString.lowercased()
             ]), requestID: id)
@@ -627,9 +613,9 @@ final class ConversationStore: ObservableObject {
         do {
             let key = UUID()
             let data = try await identity.productRequest("DELETE", "v1/conversations/" + uuid.uuidString.lowercased() + "/history",
-                payload: body(["expected_context_version": version, "up_to_seq": through,
+                payload: productBody(["expected_context_version": version, "up_to_seq": through,
                                "idempotency_key": key.uuidString.lowercased()]), requestID: key)
-            let cleared = try decode(HistoryClearResult.self, data)
+            let cleared = try productDecode(HistoryClearResult.self, from: data)
             guard cleared.version > version else { throw IdentityError.response }
             let isSelected = selected == uuid
             var next = isSelected ? state : try cached(uuid)
@@ -672,7 +658,6 @@ final class ConversationStore: ObservableObject {
 struct ChatHome: View {
     @ObservedObject var chat: ConversationStore
     let identity: IdentityStore
-    let account: UUID
     let didChangeTasks: () -> Void
     @State private var draft = {
         #if UI_TESTING
@@ -697,14 +682,12 @@ struct ChatHome: View {
                     VStack(alignment: .leading, spacing: 24) {
                         Image(systemName: "sparkles").font(.system(size: 38, weight: .light))
                             .foregroundStyle(.blue).accessibilityHidden(true)
-                        PageHeading(title: "今天想做点什么？", subtitle: "交代一件事，或者聊聊你的安排。")
+                        PageHeading(title: "今天想做点什么？", subtitle: "小皮用 AI 帮你梳理安排。创建提醒或写入日历前，会先请你确认。")
                         AppCard {
                             Text("从一句话开始").font(.headline)
-                            Button("帮我安排一个轻松的散步计划") { draft = "帮我安排一个轻松的散步计划" }
-                                .frame(minHeight: 44, alignment: .leading)
+                            suggestion("帮我安排一个轻松的散步计划")
                             Divider()
-                            Button("今天到家后，提醒我拉伸一下") { draft = "今天到家后，提醒我拉伸一下" }
-                                .frame(minHeight: 44, alignment: .leading)
+                            suggestion("今天到家后，提醒我拉伸一下")
                         }
                         .disabled(creating)
                     }
@@ -735,23 +718,30 @@ struct ChatHome: View {
         .background(AppStyle.background)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button { history = true } label: { Image(systemName: "text.bubble") }
-                    .accessibilityLabel("历史会话").disabled(creating)
+                Button("历史会话", systemImage: "text.bubble") { history = true }
+                    .labelStyle(.iconOnly).disabled(creating)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { actions = true } label: { Image(systemName: "checkmark.bubble") }
-                    .accessibilityLabel("待确认事项")
+                Button("待确认事项", systemImage: "checkmark.bubble") { actions = true }.labelStyle(.iconOnly)
             }
         }
-        .sheet(isPresented: $history) { NavigationStack { BusinessHome(chat: chat, identity: identity, didChangeTasks: didChangeTasks) } }
+        .sheet(isPresented: $history) { NavigationStack { BusinessHome(chat: chat) } }
         .sheet(isPresented: $actions) { ActionCenter(chat: chat, didChangeTasks: didChangeTasks) }
+    }
+
+    private func suggestion(_ text: String) -> some View {
+        Button { draft = text } label: {
+            Label(text, systemImage: "arrow.up.left")
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .accessibilityHint("填入输入框，发送前可以修改")
     }
 }
 
 struct BusinessHome: View {
     @ObservedObject var chat: ConversationStore
-    let identity: IdentityStore
-    let didChangeTasks: () -> Void
     @State private var creating = false
     @State private var creationError: String?
     @Environment(\.dismiss) private var dismiss
@@ -831,6 +821,7 @@ struct ChatDetail: View {
     @State private var editingDraft = false
     @State private var lookingUpCalendar = false
     @Environment(\.scenePhase) private var scene
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var currentTaskContext: TaskChatContext? {
         guard !contextEnded, let value = updatedTaskContext ?? taskContext, value.conversationId == conversation else { return nil }
@@ -892,6 +883,9 @@ struct ChatDetail: View {
                         responseStatus(run)
                     }
                     if let error = store.error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
+                    if typeSize.isAccessibilitySize, let context = currentTaskContext {
+                        taskControls(context)
+                    }
                     Color.clear.frame(height: 1).id("latest")
                         .onAppear { atBottom = true }.onDisappear { atBottom = false }
                 }
@@ -908,26 +902,14 @@ struct ChatDetail: View {
                     Button { atBottom = true; scroll.scrollTo("latest", anchor: .bottom) } label: {
                         Label("回到最新", systemImage: "arrow.down").font(.caption)
                     }
-                    .buttonStyle(.bordered).background(.regularMaterial, in: Capsule()).padding(12)
+                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large).padding(12)
                 }
             }
         }
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
-                if let context = currentTaskContext {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(context.continuation.mode == "review" ? "只读回看 · " + context.title : "继续处理 · " + context.title).font(.subheadline.bold())
-                        if context.continuation.mode == "revise" {
-                            Text("改时间请在一条消息中写明日期、起止时间和时区。只改标题可写「只改标题为“新标题”」。")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Text("原截止 " + Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted()).font(.caption)
-                        }
-                        HStack {
-                            Button("刷新任务状态") { Task { await refreshTaskContext(context) } }
-                            Button("审批与设备") { taskActions = true }
-                            Button("结束此任务对话") { contextEnded = true }
-                        }.font(.caption)
-                    }.padding(.horizontal, 16)
+                if !typeSize.isAccessibilitySize, let context = currentTaskContext {
+                    taskControls(context).padding(.horizontal, 16)
                 }
                 if let taskError { InlineNotice(text: taskError) }
                 MessageComposer(text: $draft) {
@@ -953,8 +935,8 @@ struct ChatDetail: View {
                     }
                     Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush(); await store.refresh() } }
                     Button("清除对话历史", systemImage: "trash", role: .destructive) { confirmDelete = true }
-                } label: { Image(systemName: "ellipsis.circle") }
-                .accessibilityLabel("对话选项")
+                } label: { Label("对话选项", systemImage: "ellipsis.circle") }
+                .labelStyle(.iconOnly)
             }
         }
         .sheet(isPresented: $taskActions) {
@@ -1009,7 +991,23 @@ struct ChatDetail: View {
             await store.follow(conversation)
         }
     }
-    @discardableResult
+    private func taskControls(_ context: TaskChatContext) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(context.continuation.mode == "review" ? "只读回看 · " + context.title : "继续处理 · " + context.title)
+                .font(.subheadline.bold())
+            if context.continuation.mode == "revise" {
+                Text("改时间请在一条消息中写明日期、起止时间和时区。只改标题可写「只改标题为“新标题”」。")
+                    .font(.caption).foregroundStyle(AppStyle.secondaryText)
+                Text("原截止 " + Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted()).font(.caption)
+            }
+            CardActions {
+                Button("刷新任务状态") { Task { await refreshTaskContext(context) } }
+                Button("审批与设备") { taskActions = true }
+                Button("结束此任务对话") { contextEnded = true }
+            }.font(.caption)
+        }
+    }
+
     @ViewBuilder
     private func responseStatus(_ run: RunStatus) -> some View {
         if run.state == "failed" || run.publicationState == "failed" || run.state == "canceled" {
@@ -1067,6 +1065,7 @@ struct ChatDetail: View {
         }
     }
 
+    @discardableResult
     private func refreshTaskContext(_ context: TaskChatContext) async -> TaskChatContext? {
         let request = UUID()
         taskRequest = request
@@ -1110,17 +1109,20 @@ private struct MessageComposer: View {
     var busy = false
     let send: () -> Void
     @FocusState private var editing: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 10) {
             TextField("和小皮说说你的安排…", text: $text, axis: .vertical)
-                .lineLimit(1...6).focused($editing).padding(.vertical, 10).padding(.leading, 8)
+                .lineLimit(1...(typeSize.isAccessibilitySize ? 2 : 6)).focused($editing).padding(.vertical, 10).padding(.leading, 8)
                 .accessibilityIdentifier("chat.input").disabled(busy)
             Button(action: send) {
                 Image(systemName: busy ? "hourglass" : "arrow.up")
-                    .font(.headline).foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .background(Color.blue, in: Circle())
+                    .font(.headline).foregroundStyle(Color(uiColor: .systemBackground))
+                    .padding(8)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .background(AppStyle.sendFill, in: Circle())
+                    .contentShape(Rectangle())
             }
             .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel("发送消息").accessibilityIdentifier("chat.send")
@@ -1131,7 +1133,7 @@ private struct MessageComposer: View {
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(AppStyle.background)
         .toolbar {
-            ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { editing = false } }
+            ToolbarItem(placement: .keyboard) { Button("完成") { editing = false } }
         }
     }
 }

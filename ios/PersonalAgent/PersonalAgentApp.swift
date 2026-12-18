@@ -11,6 +11,9 @@ struct PersonalAgentApp: App {
     var body: some Scene {
         WindowGroup {
             AccountView(probe: probe)
+                #if UI_TESTING
+                .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--ui-test-dark") ? .dark : .light)
+                #endif
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     probe.recordPhase(phase)
                 }
@@ -21,7 +24,7 @@ struct PersonalAgentApp: App {
 struct AccountView: View {
     @ObservedObject var probe: CapabilityProbe
     @Environment(\.scenePhase) private var scenePhase
-    @State private var identity = IdentityStore()
+    private var identity: IdentityStore { probe.identity }
     @State private var account: IdentitySnapshot?
     @State private var chatStore: ConversationStore?
     @State private var address = ""
@@ -71,7 +74,7 @@ struct AccountView: View {
             if account != nil { signOut() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active && !restoring && !identity.operationInProgress && (storedSession || logoutPending) {
+            if phase == .active && !restoring && !loading && (storedSession || logoutPending) {
                 run { try await restoreIdentity() }
             }
         }
@@ -176,12 +179,14 @@ struct AccountView: View {
                 chatStore = current.map { ConversationStore(identity: identity, account: $0.userID) }
             }
             account = current
-            probe.bindNotifications(identity)
-            if account != nil { await probe.deviceRules.activate() }
+            probe.bindNotifications()
             logoutPending = identity.revocationPending
             storedSession = identity.hasStoredSession
             loading = false
             restoring = false
+            // A slow listener sync must not prevent signing out of the account.
+            if storedSession { await probe.deviceRules.activate() }
+            else { probe.deviceRules.deactivate() }
         }
     }
 

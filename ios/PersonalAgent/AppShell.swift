@@ -13,7 +13,7 @@ struct MainAppTabs: View {
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                ChatHome(chat: chat, identity: identity, account: account.userID,
+                ChatHome(chat: chat, identity: identity,
                          didChangeTasks: { Task { await probe.deviceRules.activate() } })
             }
             .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right") }.tag(0)

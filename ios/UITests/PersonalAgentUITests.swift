@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 final class PersonalAgentUITests: XCTestCase {
     private var app = XCUIApplication()
@@ -64,6 +65,26 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts[corrected].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
         XCTAssertEqual(try fixtureCount("conversations"), conversationCount + 1)
+    }
+
+    func testLargestTextCanStartConversation() throws {
+        let example = "帮我安排一个轻松的散步计划"
+        let normalHeight = app.buttons[example].frame.height
+        app.terminate()
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        let button = app.buttons[example]
+        XCTAssertTrue(button.waitForExistence(timeout: 12))
+        XCTAssertGreaterThan(button.frame.height, normalHeight)
+        tap(example)
+        let send = app.buttons["chat.send"]
+        XCTAssertTrue(send.isHittable)
+        XCTAssertGreaterThanOrEqual(send.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(send.frame.height, 44)
+        XCTAssertEqual(field("chat.input").value as? String, example)
+        capture("最大辅助字号下编辑示例")
+        send.tap()
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
     }
 
     func testInitialListFailuresOfferRetry() throws {
@@ -159,8 +180,6 @@ final class PersonalAgentUITests: XCTestCase {
     }
 
     func testMemoryReadabilityAndActionsInDarkAppearance() throws {
-        let previous = XCUIDevice.shared.appearance
-        defer { XCUIDevice.shared.appearance = previous }
         send("Please remember this readable memory preference.")
         waitForAssistant()
         tab("我的")
@@ -168,10 +187,23 @@ final class PersonalAgentUITests: XCTestCase {
         tap("查看并确认")
         tap("确认并启用")
         XCTAssertTrue(app.staticTexts["已生效"].waitForExistence(timeout: 8))
-        XCUIDevice.shared.appearance = .light
-        capture("记忆浅色")
-        XCUIDevice.shared.appearance = .dark
-        capture("记忆深色")
+        try checkMemoryAppearance(dark: false)
+        app.terminate()
+        app.launchArguments.append("--ui-test-dark")
+        app.launch()
+        XCTAssertTrue(app.tabBars.buttons["我的"].waitForExistence(timeout: 12))
+        tab("我的")
+        tap("小皮记住的事")
+        XCTAssertTrue(app.staticTexts["已生效"].waitForExistence(timeout: 8))
+        try checkMemoryAppearance(dark: true)
+        for name in ["编辑", "查看来源", "删除"] {
+            let button = app.buttons[name].firstMatch
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44, name)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44, name)
+        }
+        switchOn("选入导出")
+        let selected = app.buttons["导出已选（1条）"]
+        XCTAssertTrue(selected.waitForExistence(timeout: 5))
         tap("查看来源")
         XCTAssertTrue(app.staticTexts["当前确认内容"].waitForExistence(timeout: 8))
         capture("记忆来源深色")
@@ -179,6 +211,23 @@ final class PersonalAgentUITests: XCTestCase {
         tap("删除")
         app.sheets.buttons["删除"].tap()
         XCTAssertTrue(app.staticTexts["已生效"].waitForNonExistence(timeout: 8))
+        XCTAssertTrue(selected.waitForNonExistence(timeout: 5))
+    }
+
+    private func checkMemoryAppearance(dark: Bool) throws {
+        // A successful appearance request alone can still yield two light screenshots.
+        let screen = app.screenshot()
+        let attachment = XCTAttachment(screenshot: screen)
+        attachment.name = dark ? "记忆深色" : "记忆浅色"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let image = try XCTUnwrap(screen.image.cgImage)
+        let gray = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+                                           space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        gray.interpolationQuality = .high
+        gray.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let brightness = try XCTUnwrap(gray.data).load(as: UInt8.self)
+        XCTAssertEqual(brightness < 128, dark, "Unexpected memory screen brightness: \(brightness)")
     }
 
     func testAppleAuthorizationCancellationAndRetry() throws {
@@ -792,7 +841,7 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["需要你处理"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["合成聊天提醒"].exists)
         tab("对话")
-        tap("编辑提醒")
+        tap("确认或编辑提醒")
         replace(field("task.instruction"), with: "用户编辑后的聊天提醒")
         dismissKeyboard()
         tap("task.create")
@@ -1165,8 +1214,13 @@ final class PersonalAgentUITests: XCTestCase {
 
     private func tap(_ label: String) {
         let exact = app.buttons[label].firstMatch
-        let element = exact.exists ? exact : app.buttons.matching(NSPredicate(format: "label CONTAINS %@", label)).firstMatch
-        XCTAssertTrue(element.waitForExistence(timeout: 8), "Missing button \(label)")
+        let element: XCUIElement
+        if exact.exists {
+            element = exact
+        } else {
+            element = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", label)).firstMatch
+            XCTAssertTrue(element.exists || element.waitForExistence(timeout: 8), "Missing button \(label)")
+        }
         for _ in 0..<5 {
             if element.isHittable { break }
             app.swipeUp()
@@ -1176,7 +1230,7 @@ final class PersonalAgentUITests: XCTestCase {
     private func tab(_ label: String) {
         dismissKeyboard()
         let item = app.tabBars.buttons[label]
-        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        XCTAssertTrue(item.exists || item.waitForExistence(timeout: 5))
         item.tap()
     }
     private func back() {

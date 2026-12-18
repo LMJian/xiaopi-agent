@@ -5,8 +5,18 @@ import XCTest
 private final class TestVault: Vault {
     var value: StoredIdentity?
     var clearError: Error?
-    func read() throws -> StoredIdentity? { value }
-    func write(_ value: StoredIdentity) throws { self.value = value }
+    var onNextRead: (() -> Void)?
+    var writes = 0
+    func read() throws -> StoredIdentity? {
+        let callback = onNextRead
+        onNextRead = nil
+        callback?()
+        return value
+    }
+    func write(_ value: StoredIdentity) throws {
+        writes += 1
+        self.value = value
+    }
     func clear() throws {
         if let clearError { throw clearError }
         value = nil
@@ -74,6 +84,35 @@ final class IdentityTests: XCTestCase {
         XCTAssertEqual(store.address, IdentityStore.defaultAddress)
         XCTAssertEqual(defaults.string(forKey: "installation-id"), installation.uuidString)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    @MainActor
+    func testOfflineLogoutFencesInFlightDeviceRefresh() async throws {
+        let vault = TestVault()
+        let userID = UUID()
+        let device = DeviceCredential(deviceId: UUID(), registrationVersion: 1,
+                                      deviceToken: "synthetic-device", expiresAtMs: 1)
+        vault.value = StoredIdentity(endpoint: try Endpoint("http://127.0.0.1:1"), installationID: UUID(),
+                                     session: Session(accessToken: "synthetic", userId: userID, expiresAtMs: Int64.max),
+                                     signingKey: Data(repeating: 1, count: 32), device: device)
+        let store = IdentityStore(vault: vault, defaults: .standard)
+        var signOut: Task<Void, Error>?
+        vault.onNextRead = { signOut = Task { try await store.logout() } }
+        do {
+            try await store.restore()
+            XCTFail("offline restore must fail")
+        } catch is URLError {} catch is CancellationError {}
+        let logout = try XCTUnwrap(signOut)
+        do {
+            try await logout.value
+            XCTFail("offline logout must stay pending")
+        } catch is URLError {}
+        XCTAssertFalse(store.operationInProgress)
+        XCTAssertNil(store.snapshot)
+        XCTAssertTrue(store.revocationPending)
+        XCTAssertNotNil(vault.value?.pendingLogout)
+        XCTAssertNil(vault.value?.device)
+        XCTAssertNil(try store.cachedDeviceForLocalRules())
     }
 
     @MainActor
@@ -149,7 +188,9 @@ final class IdentityTests: XCTestCase {
         XCTAssertFalse(profile.appleUserId.isEmpty)
 
         let reopened = IdentityStore(vault: vault, defaults: defaults)
+        let writesBeforeRestore = vault.writes
         try await reopened.restore()
+        XCTAssertEqual(vault.writes, writesBeforeRestore, "a valid device does not need a Keychain rewrite")
         XCTAssertEqual(first.snapshot?.userID, reopened.snapshot?.userID)
         XCTAssertEqual(reopened.snapshot?.deviceID, device.deviceId)
 
@@ -157,13 +198,17 @@ final class IdentityTests: XCTestCase {
         expired.device = DeviceCredential(deviceId: device.deviceId, registrationVersion: device.registrationVersion,
                                           deviceToken: device.deviceToken, expiresAtMs: 1)
         try vault.write(expired)
-        try await reopened.restore()
+        let devicePath = "v1/devices/" + device.deviceId.uuidString.lowercased()
+        let writesBeforeRenewal = vault.writes
+        async let status = reopened.productRequest("GET", devicePath, device: true)
+        async let listeners = reopened.productRequest("GET", devicePath + "/listeners", device: true)
+        _ = try await (status, listeners)
+        XCTAssertEqual(vault.writes, writesBeforeRenewal + 1, "concurrent device calls must share one rotation")
         let renewed = try XCTUnwrap(vault.value?.device)
         XCTAssertEqual(renewed.deviceId, device.deviceId)
         XCTAssertEqual(renewed.registrationVersion, device.registrationVersion)
         XCTAssertNotEqual(renewed.deviceToken, device.deviceToken)
         let api = API(endpoint: original.endpoint)
-        let devicePath = "v1/devices/" + device.deviceId.uuidString.lowercased()
 
         do {
             let _: DeviceStatus = try await api.request("GET", devicePath, token: device.deviceToken)

@@ -43,6 +43,7 @@ private struct MemoryItem: Decodable, Identifiable {
     let status: String
     let sourceRefs: [String]
     var id: UUID { memoryId }
+    var canExport: Bool { status == "active" && origin == "user_explicit" }
 }
 private struct MemoryPage: Decodable { let items: [MemoryItem]; let nextCursor: String? }
 
@@ -82,13 +83,13 @@ struct MemoryPanel: View {
                         StatusPill(text: item.status == "candidate" ? "待你确认" : "已生效",
                                    symbol: item.status == "candidate" ? "questionmark.circle" : "checkmark.circle",
                                    tint: item.status == "candidate" ? .secondary : .green)
-                        if item.status == "active" && item.origin == "user_explicit" {
+                        if item.canExport {
                             Toggle("选入导出", isOn: Binding(get: { exportSelection.contains(item.id) }, set: { selected in
                                 if selected { exportSelection.insert(item.id) } else { exportSelection.remove(item.id) }
                             })).font(.caption)
                         }
                         Divider()
-                        HStack {
+                        CardActions {
                             Button(item.status == "candidate" ? "查看并确认" : "编辑") {
                                 text = item.content
                                 key = UUID()
@@ -96,8 +97,9 @@ struct MemoryPanel: View {
                                 edit = item
                             }
                             if chat != nil { Button("查看来源") { source = item } }
-                            Spacer()
-                            Button("删除", role: .destructive) { key = UUID(); delete = item }
+                            Button(role: .destructive) { key = UUID(); delete = item } label: {
+                                Label("删除", systemImage: "trash").foregroundStyle(Color.primary)
+                            }.tint(.red)
                         }.font(.subheadline)
                     }
                 }
@@ -169,6 +171,9 @@ struct MemoryPanel: View {
                 items.append(contentsOf: page.items.filter { !known.contains($0.id) })
             } else { items = page.items }
             cursor = page.nextCursor
+            if cursor == nil {
+                exportSelection.formIntersection(items.lazy.filter(\.canExport).map(\.id))
+            }
             error = nil
         } catch { if generation == request { self.error = productErrorText(error) } }
     }
@@ -182,6 +187,7 @@ struct MemoryPanel: View {
             if let content { body["content"] = content }
             _ = try await identity.productRequest(content == nil ? "DELETE" : "PATCH", "v1/memories/" + item.id.uuidString.lowercased(),
                                                  payload: productBody(body), requestID: key)
+            if content == nil { exportSelection.remove(item.id) }
             generation = UUID()
             loading = false
             source = nil
@@ -221,7 +227,7 @@ private struct MemorySourcePanel: View {
                     AppCard {
                         Text(memory.origin == "user_explicit" && memory.status == "active" ? "当前确认内容" : "当前记忆内容").font(.headline)
                         Text(verbatim: memory.content)
-                        Text("版本 \(snapshot.memoryVersion)").font(.caption).foregroundStyle(.secondary)
+                        Text("版本 \(snapshot.memoryVersion)").font(.caption).foregroundStyle(AppStyle.secondaryText)
                     }
                     ForEach(Array(snapshot.items.enumerated()), id: \.offset) { _, source in
                         AppCard {
@@ -590,10 +596,7 @@ struct ReminderForm: View {
                     Button(approve == nil ? "确认创建提醒" : "确认提醒") { Task { await save() } }
                         .disabled(saving || !valid).accessibilityIdentifier("task.create")
                 }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { focus = nil }
-                }
+                ToolbarItem(placement: .keyboard) { Button("完成") { focus = nil } }
             }
             .onChange(of: first) {
                 if trigger == .scheduled && first >= expiry {

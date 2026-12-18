@@ -169,16 +169,6 @@ final class CalendarInbox: ObservableObject {
         try save(next)
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(type, from: data)
-    }
-
-    private func payload(_ body: [String: Any]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: body)
-    }
-
     private func deviceBase() throws -> String {
         guard let device = identity.snapshot?.deviceID else { throw IdentityError.server(status: 401, requestID: nil) }
         return "v1/devices/" + device.uuidString.lowercased() + "/commands"
@@ -191,16 +181,16 @@ final class CalendarInbox: ObservableObject {
         do {
             let data = try await identity.productRequest("GET", "v1/approvals?state=pending")
             guard revision == refreshRevision, !Task.isCancelled else { return }
-            let page = try decode(PermissionPage.self, data)
+            let page = try productDecode(PermissionPage.self, from: data)
             approvals = page.items
             approvalsCursor = page.nextCursor
             let device = try deviceBase()
             let commandData = try await identity.productRequest("GET", device, device: true)
             guard revision == refreshRevision, !Task.isCancelled else { return }
-            commands = try decode(CommandPage.self, commandData).items.filter { pending in
+            commands = try productDecode(CommandPage.self, from: commandData).items.filter { pending in
                 !records.contains { $0.id == pending.id }
             }
-            let history = try decode(PermissionPage.self, await identity.productRequest("GET", "v1/approvals"))
+            let history = try productDecode(PermissionPage.self, from: await identity.productRequest("GET", "v1/approvals"))
             var pending: [CalendarReconciliation] = []
             let localUncertain = records.filter { !$0.uploaded || $0.state == "unknown" }
             let candidates = localUncertain.map { $0.command.operationId }
@@ -210,7 +200,7 @@ final class CalendarInbox: ObservableObject {
             let selected = operationFilter.map { [$0] } ?? Array(candidates.filter { seen.insert($0).inserted }.prefix(32))
             for id in selected {
                 guard revision == refreshRevision, !Task.isCancelled else { return }
-                let fact = try decode(OperationFact.self, await identity.productRequest("GET", "v1/operations/" + id.uuidString.lowercased()))
+                let fact = try productDecode(OperationFact.self, from: await identity.productRequest("GET", "v1/operations/" + id.uuidString.lowercased()))
                 if fact.state == "unknown" || fact.disputed {
                     let event = history.items.first { $0.operationId == id }?.arguments
                         ?? records.first { $0.command.operationId == id }?.command.arguments
@@ -234,7 +224,7 @@ final class CalendarInbox: ObservableObject {
         do {
             let data = try await identity.productRequest("GET", "v1/approvals?state=pending&cursor=" + cursor)
             guard revision == refreshRevision, approvalsCursor == cursor, !Task.isCancelled else { return }
-            let page = try decode(PermissionPage.self, data)
+            let page = try productDecode(PermissionPage.self, from: data)
             let existing = Set(approvals.map(\.id))
             approvals.append(contentsOf: page.items.filter { !existing.contains($0.id) })
             approvalsCursor = page.nextCursor
@@ -260,7 +250,7 @@ final class CalendarInbox: ObservableObject {
                                                  "end_at_ms": edited.endAtMs, "time_zone": edited.timeZone]
             }
             if let reminder { request["reminder_arguments"] = reminder }
-            let data = try payload(request)
+            let data = try productBody(request)
             _ = try await identity.productRequest("POST", "v1/approvals/" + approval.id.uuidString.lowercased() + "/decision",
                                                   payload: data, requestID: id)
             error = nil
@@ -277,7 +267,7 @@ final class CalendarInbox: ObservableObject {
         error = nil
         do {
             let data = try await identity.productRequest("GET", deviceBase(), device: true)
-            guard let command = try decode(CommandPage.self, data).items.first(where: { $0.operationId == operation }) else {
+            guard let command = try productDecode(CommandPage.self, from: data).items.first(where: { $0.operationId == operation }) else {
                 error = "这项写入暂不可执行，请刷新日程状态。"
                 return
             }
@@ -289,14 +279,14 @@ final class CalendarInbox: ObservableObject {
 
     func resolve(_ item: CalendarReconciliation, decision: String, note: String, key: UUID) async throws {
         let data = try await identity.productRequest("POST", "v1/operations/" + item.id.uuidString.lowercased() + "/resolution",
-            payload: payload(["expected_version":item.fact.version, "decision":decision, "note":note,
+            payload: productBody(["expected_version":item.fact.version, "decision":decision, "note":note,
                               "idempotency_key":key.uuidString.lowercased()]), requestID: key)
-        updateUnresolved(try decode(OperationFact.self, data), for: item)
+        updateUnresolved(try productDecode(OperationFact.self, from: data), for: item)
     }
 
     func refreshResolution(_ item: CalendarReconciliation) async throws -> OperationFact {
         let data = try await identity.productRequest("GET", "v1/operations/" + item.id.uuidString.lowercased())
-        let updated = try decode(OperationFact.self, data)
+        let updated = try productDecode(OperationFact.self, from: data)
         updateUnresolved(updated, for: item)
         return updated
     }
@@ -335,10 +325,10 @@ final class CalendarInbox: ObservableObject {
             var record = CalendarRecord(command: command, request: UUID(), state: "claiming", uploaded: false)
             // Persist before asking for permission to start. A lost response must not be replayed as a write.
             try replace(record)
-            let data = try await identity.productRequest("POST", path, payload: payload([
+            let data = try await identity.productRequest("POST", path, payload: productBody([
                 "operation_id": command.operationId.uuidString.lowercased(), "arguments_digest": command.argumentsDigest
             ]), device: true, requestID: record.request)
-            let permit = try decode(StartResponse.self, data)
+            let permit = try productDecode(StartResponse.self, from: data)
             guard permit.granted, permit.operationId == command.operationId else {
                 record.state = "unconfirmed"
                 try replace(record)
@@ -377,7 +367,7 @@ final class CalendarInbox: ObservableObject {
         guard input.state == "failed" || input.state == "succeeded" || input.state == "unknown" else { return }
         var record = input
         let path = try deviceBase() + "/" + record.command.id.uuidString.lowercased() + "/result"
-        let data = try payload(["operation_id": record.command.operationId.uuidString.lowercased(),
+        let data = try productBody(["operation_id": record.command.operationId.uuidString.lowercased(),
                                 "arguments_digest": record.command.argumentsDigest,
                                 "result_state": record.state, "result": ["status": record.state],
                                 "idempotency_key": record.request.uuidString.lowercased()])
@@ -518,8 +508,8 @@ struct ActionCenter: View {
             .navigationTitle("审批与设备")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { Task { await inbox.refresh(operationFilter: operationFilter) } } label: { Image(systemName: "arrow.clockwise") }
-                        .accessibilityLabel("刷新待处理事项").disabled(inbox.busy)
+                    Button("刷新待处理事项", systemImage: "arrow.clockwise") { Task { await inbox.refresh(operationFilter: operationFilter) } }
+                        .labelStyle(.iconOnly).disabled(inbox.busy)
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() } }
             }
@@ -849,14 +839,12 @@ struct ConversationActionCard: View {
             }
             Text(status).font(.subheadline).accessibilityIdentifier("chat.action.status")
             if canConfirm && approval.supported {
-                Button(approval.reminder == nil ? "确认日程" : "确认提醒") {
-                    if approval.reminder != nil {
-                        editing = true
-                    } else {
-                        Task { _ = await decide(allow: true) }
-                    }
-                }.buttonStyle(.borderedProminent)
-                Button(approval.reminder == nil ? "编辑日程" : "编辑提醒") { editing = true }
+                if approval.reminder != nil {
+                    Button("确认或编辑提醒") { editing = true }.buttonStyle(.borderedProminent)
+                } else {
+                    Button("确认日程") { Task { _ = await decide(allow: true) } }.buttonStyle(.borderedProminent)
+                    Button("编辑日程") { editing = true }
+                }
                 Button("拒绝", role: .destructive) { Task { _ = await decide(allow: false) } }
             } else if operation.state == "ready", approval.arguments != nil, isOriginalDevice,
                       record == nil, approval.expiresAtMs > Date.now.timeIntervalSince1970.milliseconds {

@@ -35,16 +35,15 @@ struct SuggestionsHome: View {
                 }.buttonStyle(.plain)
                 ForEach(items) { item in
                     AppCard {
-                        Label("任务回顾", systemImage: "sparkles").font(.caption).foregroundStyle(.secondary)
+                        Label("任务回顾", systemImage: "sparkles").font(.caption).foregroundStyle(AppStyle.secondaryText)
                         MessageText(text: item.fallbackText)
-                        Text(item.createdAt, style: .date).font(.caption).foregroundStyle(.secondary)
+                        Text(item.createdAt, style: .date).font(.caption).foregroundStyle(AppStyle.secondaryText)
                         Divider()
-                        HStack {
+                        CardActions {
                             NavigationLink("打开相关对话") {
                                 NotificationConversation(store: chat, identity: identity,
                                     target: MessageLocator(conversation: item.conversationId, message: item.id))
                             }
-                            Spacer()
                             if item.candidateId != nil {
                                 Menu("反馈") {
                                     Button("有用") { Task { await sendFeedback(item, kind: "useful") } }
@@ -69,8 +68,8 @@ struct SuggestionsHome: View {
         .navigationTitle("建议").navigationBarTitleDisplayMode(.inline)
         .scrollBounceBehavior(.always)
         .toolbar {
-            Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-                .accessibilityLabel("刷新建议").disabled(listState.isLoading)
+            Button("刷新建议", systemImage: "arrow.clockwise") { Task { await load() } }
+                .labelStyle(.iconOnly).disabled(listState.isLoading)
         }
         .task(id: scene) { if scene == .active { await load() } }
         .refreshable { await load() }

@@ -73,6 +73,7 @@ private final class TaskListStore: ObservableObject {
     init(identity: IdentityStore) { self.identity = identity }
 
     func loadPending() async {
+        guard status == .active else { return }
         do {
             let data = try await identity.productRequest("GET", "v1/approvals?state=pending")
             try Task.checkCancellation()
@@ -169,7 +170,8 @@ struct TasksHome: View {
                 if store.cursor != nil && !store.listState.hasPageRetry {
                     Button("加载更多任务") { Task { await store.load(more: true) } }.disabled(store.listState.isLoading)
                 }
-                ListLoadFeedback(state: store.listState, isEmpty: store.items.isEmpty, retry: { more in Task { await store.load(more: more) } }) {
+                ListLoadFeedback(state: store.listState, isEmpty: store.items.isEmpty && (store.status != .active || store.pending.isEmpty),
+                                 retry: { more in Task { await store.load(more: more) } }) {
                     AppEmptyState(title: emptyState.title, explanation: emptyState.explanation, symbol: "checkmark.square")
                 }
                 Button("待处理事项", systemImage: "checkmark.bubble") { actions = true }
@@ -183,7 +185,7 @@ struct TasksHome: View {
         }
         .background(AppStyle.background)
         .navigationTitle("任务").navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button { create = true } label: { Image(systemName: "plus") }.accessibilityLabel("创建提醒") }
+        .toolbar { Button("创建提醒", systemImage: "plus") { create = true }.labelStyle(.iconOnly) }
         .sheet(isPresented: $create) {
             ReminderForm(identity: identity, chat: chat, conversation: chat.selected) {
                 Task { await store.load(); didChangeTasks() }
@@ -215,10 +217,10 @@ struct TasksHome: View {
             AppCard {
                 Text(task.title).font(.headline).foregroundStyle(.primary)
                 if let rule = task.rule {
-                    Text(rule.descriptionText).font(.subheadline).foregroundStyle(.secondary)
+                    Text(rule.descriptionText).font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 }
                 if let schedule = task.schedule, let next = schedule.nextDescription {
-                    Text("\(next) · \(schedule.recurrence.title)").font(.subheadline).foregroundStyle(.secondary)
+                    Text("\(next) · \(schedule.recurrence.title)").font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 }
                 StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
                 if !task.ended, task.intentState == "active", task.originDeviceId == identity.snapshot?.deviceID,
@@ -414,11 +416,11 @@ struct TaskDetail: View {
                 if let message = task.detail.resultMessageId {
                     let conversation = task.detail.conversationId
                     NavigationLink { ChatDetail(store: chat, identity: identity, conversation: conversation, locator: MessageLocator(conversation: conversation, message: message)) } label: {
-                        AppCard { FeatureLabel(title: "查看原始结果", subtitle: "联网补读仍可见的业务消息", symbol: "doc.text.magnifyingglass") }
+                        AppCard { FeatureLabel(title: "查看原始结果", subtitle: "联网查看对话中的结果消息", symbol: "doc.text.magnifyingglass") }
                     }.buttonStyle(.plain)
                 }
                 NavigationLink { ChatDetail(store: chat, identity: identity, conversation: task.conversationId) } label: {
-                    AppCard { FeatureLabel(title: "打开相关对话", subtitle: "查看讨论与持久结果", symbol: "bubble.left") }
+                    AppCard { FeatureLabel(title: "打开相关对话", subtitle: "回到这项任务的对话", symbol: "bubble.left") }
                 }.buttonStyle(.plain)
                 if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
             }

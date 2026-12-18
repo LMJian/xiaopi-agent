@@ -67,6 +67,7 @@ public final class IdentityStore {
     private let vault: Vault
     private let defaults: UserDefaults
     private var busy = false
+    private var restoration: Task<Void, Error>?
     public private(set) var snapshot: IdentitySnapshot?
     public private(set) var revocationPending = false
     public private(set) var hasStoredSession = false
@@ -99,9 +100,19 @@ public final class IdentityStore {
 
     public func productRequest(_ method: String, _ path: String, payload: Data? = nil,
                                device: Bool = false, requestID: UUID = UUID()) async throws -> Data {
-        guard !busy, let identity = try vault.read(), identity.pendingLogout == nil,
+        guard !busy || restoration != nil, var identity = try vault.read(), identity.pendingLogout == nil,
               identity.session.expiresAtMs > Int64(Date().timeIntervalSince1970 * 1000) else {
             throw IdentityError.server(status: 401, requestID: nil)
+        }
+        // Background events may arrive long after the last foreground verification.
+        // Renew before sending, never by replaying a request with side effects.
+        if restoration != nil || (device && identity.device.map(needsRenewal) == true) {
+            try await restore()
+            guard !busy, let current = try vault.read(), current.pendingLogout == nil,
+                  current.session.accessToken == identity.session.accessToken else {
+                throw IdentityError.server(status: 401, requestID: nil)
+            }
+            identity = current
         }
         let token: String
         if device {
@@ -162,8 +173,18 @@ public final class IdentityStore {
     }
 
     public func restore() async throws {
+        if let restoration { return try await restoration.value }
         try lock()
-        defer { busy = false }
+        // All foreground and background callers join the same token rotation.
+        let task = Task {
+            defer { busy = false; restoration = nil }
+            try await restoreStoredSession()
+        }
+        restoration = task
+        try await task.value
+    }
+
+    private func restoreStoredSession() async throws {
         guard let identity = try vault.read() else {
             snapshot = nil
             revocationPending = false
@@ -181,6 +202,7 @@ public final class IdentityStore {
     }
 
     public func logout() async throws {
+        await cancelRestoration()
         try lock()
         defer { busy = false }
         guard var identity = try vault.read() else {
@@ -214,6 +236,7 @@ public final class IdentityStore {
     }
 
     public func deleteAccount() async throws {
+        await cancelRestoration()
         try lock()
         defer { busy = false }
         guard let identity = try vault.read(), identity.pendingLogout == nil else { return }
@@ -235,15 +258,24 @@ public final class IdentityStore {
         revocationPending = false
     }
 
+    private func cancelRestoration() async {
+        guard let restoration else { return }
+        restoration.cancel()
+        try? await restoration.value
+    }
+
     private func clearStoredSession() throws {
+        snapshot = nil
         try vault.clear()
         hasStoredSession = false
     }
 
+    private func needsRenewal(_ device: DeviceCredential) -> Bool {
+        device.expiresAtMs <= Int64((Date().timeIntervalSince1970 + 30) * 1000)
+    }
+
     private func resume(_ stored: StoredIdentity) async throws {
-        let now = Date().timeIntervalSince1970
-        snapshot = nil
-        guard Double(stored.session.expiresAtMs) / 1000 > now else {
+        guard Double(stored.session.expiresAtMs) / 1000 > Date().timeIntervalSince1970 else {
             try clearStoredSession()
             return
         }
@@ -260,7 +292,7 @@ public final class IdentityStore {
                     try clearStoredSession()
                     return
                 }
-                if Double(old.expiresAtMs) / 1000 > now + 30 {
+                if !needsRenewal(old) {
                     device = old
                 } else {
                     let challenge: Challenge = try await api.request("POST", path + "/token-challenges")
@@ -286,8 +318,10 @@ public final class IdentityStore {
                 throw error
             }
         }
-        identity.device = device
-        try vault.write(identity)
+        if identity.device?.deviceToken != device.deviceToken {
+            identity.device = device
+            try vault.write(identity)
+        }
         snapshot = IdentitySnapshot(userID: identity.session.userId, deviceID: device.deviceId)
     }
 

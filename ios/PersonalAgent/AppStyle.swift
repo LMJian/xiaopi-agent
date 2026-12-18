@@ -6,6 +6,12 @@ enum AppStyle {
     static let background = Color(uiColor: .systemGroupedBackground)
     static let surface = Color(uiColor: .secondarySystemGroupedBackground)
     static let accent = Color.accentColor
+    static let sendFill = Color(uiColor: UIColor { traits in
+        if traits.accessibilityContrast == .high { return UIColor.label.resolvedColor(with: traits) }
+        return traits.userInterfaceStyle == .dark
+            ? UIColor(red: 117/255, green: 183/255, blue: 1, alpha: 1)
+            : UIColor(red: 0, green: 91/255, blue: 190/255, alpha: 1)
+    })
     static let secondaryText = Color(uiColor: UIColor { traits in
         if traits.accessibilityContrast == .high { return UIColor.label.resolvedColor(with: traits) }
         return UIColor(white: traits.userInterfaceStyle == .dark ? 0.72 : 0.36, alpha: 1)
@@ -37,6 +43,19 @@ struct AppCard<Content: View>: View {
     }
 }
 
+struct CardActions<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { content }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 12) { content }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
+    }
+}
+
 struct FeatureLabel: View {
     let title: String
     let subtitle: String
@@ -47,11 +66,11 @@ struct FeatureLabel: View {
             Image(systemName: symbol)
                 .font(.title3)
                 .foregroundStyle(AppStyle.accent)
-                .frame(width: 36, height: 40)
+                .frame(minWidth: 36, minHeight: 40)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.body.weight(.medium)).foregroundStyle(.primary)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                Text(subtitle).font(.caption).foregroundStyle(AppStyle.secondaryText)
             }
             Spacer(minLength: 4)
         }
@@ -95,7 +114,7 @@ struct AppEmptyState: View {
             Text(title).font(.headline)
             Text(explanation)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppStyle.secondaryText)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
@@ -110,7 +129,7 @@ struct InlineNotice: View {
     var body: some View {
         Label(text, systemImage: symbol)
             .font(.subheadline)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(AppStyle.secondaryText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(AppStyle.surface, in: RoundedRectangle(cornerRadius: 16))

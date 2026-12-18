@@ -8,11 +8,11 @@ import UserNotifications
 
 @MainActor
 final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CLLocationManagerDelegate, @preconcurrency UNUserNotificationCenterDelegate, ObservableObject {
-    let deviceRules = DeviceRules()
+    let identity = IdentityStore()
+    lazy var deviceRules = DeviceRules(identity: identity)
     @Published var notificationTarget: MessageLocator?
     @Published private(set) var businessNotifications = false
     private var pendingPushToken: Data?
-    private weak var activeIdentity: IdentityStore?
     private var pushAccount: UUID?
     @Published private(set) var entries: [String] = []
     private let health = HKHealthStore()
@@ -39,7 +39,8 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
         if defaults.bool(forKey: "observe-steps"), let steps, HKHealthStore.isHealthDataAvailable() {
             startObserver(steps)
         }
-        Task { await deviceRules.activate() }
+        // A background launch can deliver a health or location event before any scene exists.
+        if application.applicationState == .background { Task { await deviceRules.activate() } }
         return true
     }
 
@@ -47,7 +48,6 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
         switch newPhase {
         case .active:
             phase = "前台"
-            Task { await deviceRules.activate() }
         case .inactive: phase = "非活跃"
         case .background:
             phase = "后台"
@@ -288,14 +288,13 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
         }
     }
 
-    func bindNotifications(_ identity: IdentityStore) {
+    func bindNotifications() {
         let user = identity.snapshot?.userID
         if user != pushAccount {
             pendingPushToken = nil
             if pushAccount != nil { notificationTarget = nil }
         }
         pushAccount = user
-        activeIdentity = identity
         businessNotifications = user.map { defaults.bool(forKey: notificationPreference($0)) } ?? false
         guard let user else { return }
         if !businessNotifications && defaults.object(forKey: notificationPreference(user)) != nil {
@@ -316,7 +315,6 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
         notificationTarget = nil
         pushAccount = nil
         businessNotifications = false
-        activeIdentity = nil
         UIApplication.shared.unregisterForRemoteNotifications()
     }
 
@@ -333,7 +331,7 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
     }
 
     private func removePushToken() async {
-        guard !businessNotifications, let identity = activeIdentity, let state = identity.snapshot,
+        guard !businessNotifications, let state = identity.snapshot,
               state.userID == pushAccount, let device = state.deviceID else { return }
         do {
             _ = try await identity.productRequest("PATCH", "v1/devices/" + device.uuidString.lowercased() + "/notification-token",
@@ -342,14 +340,14 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
     }
 
     private func uploadPushToken() async {
-        guard businessNotifications, let pendingPushToken, let activeIdentity, let state = activeIdentity.snapshot, state.userID == pushAccount,
+        guard businessNotifications, let pendingPushToken, let state = identity.snapshot, state.userID == pushAccount,
               let device = state.deviceID else { return }
         let token = pendingPushToken.map { String(format: "%02x", $0) }.joined()
         let entitlement = Bundle.main.object(forInfoDictionaryKey: "PersonalAgentAPNSEnvironment") as? String
         let environment = entitlement == "production" ? "production" : "sandbox"
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         do {
-            _ = try await activeIdentity.productRequest("PATCH", "v1/devices/" + device.uuidString.lowercased() + "/notification-token",
+            _ = try await identity.productRequest("PATCH", "v1/devices/" + device.uuidString.lowercased() + "/notification-token",
                 payload: productBody(["token": token, "environment": environment, "app_version": version]), device: true)
             if self.pendingPushToken == pendingPushToken && state.userID == pushAccount { self.pendingPushToken = nil }
             if !businessNotifications && state.userID == pushAccount { await removePushToken() }

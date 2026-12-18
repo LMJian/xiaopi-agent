@@ -131,7 +131,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     @Published private(set) var status = ""
     @Published private(set) var watches: [WatchDefinition] = []
     @Published private(set) var diagnoses: [UUID: RuleDiagnosis] = [:]
-    private let identity = IdentityStore()
+    private let identity: IdentityStore
     private let health = HKHealthStore()
     private let location = CLLocationManager()
     private var local = LocalRules()
@@ -152,7 +152,8 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     private var startedRegions: Set<String> = []
     private let prefix = "pa-rule-"
 
-    override init() {
+    init(identity: IdentityStore) {
+        self.identity = identity
         super.init()
         location.delegate = self
     }
@@ -176,19 +177,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             }
             guard activation == attempt else { return }
             await evaluate()
-            do {
-                try await identity.restore()
-            } catch let failure as IdentityError where failure.status == 401 || failure.status == 404 {
-                deactivate()
-                status = "设备身份已失效，请重新登录。"
-                return
-            }
             guard activation == attempt else { return }
-            guard identity.snapshot?.deviceID == registered else {
-                deactivate()
-                status = "设备身份已失效，请重新登录。"
-                return
-            }
             do {
                 try await loadConfiguration(since: local.canonicalConfig == nil ? 0 : local.revision, attempt: attempt)
             } catch IdentityError.response where local.revision > 0 {
@@ -200,7 +189,12 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             await evaluate()
             status = "已同步 \(watches.count) 条监听规则"
             await flushOutbox()
+        } catch let failure as IdentityError where failure.status == 401 || failure.status == 404 {
+            guard activation == attempt else { return }
+            deactivate()
+            status = "设备身份已失效，请重新登录。"
         } catch {
+            guard activation == attempt else { return }
             status = "未能同步规则，已保存的事件会稍后重试。"
         }
     }
