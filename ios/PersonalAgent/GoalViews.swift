@@ -284,10 +284,16 @@ private struct GoalDetail: View {
                         }
                     }
                 }
-                if goal.state == "active" { Button("暂停目标") { command = "pause" }.disabled(saving) }
-                if goal.state == "paused" { Button("恢复目标") { command = "resume" }.disabled(saving) }
                 if goal.state == "active" || goal.state == "paused" {
-                    Button("取消并撤销授权", role: .destructive) { command = "cancel" }.disabled(saving)
+                    CardActions {
+                        if goal.state == "active" {
+                            Button("暂停目标") { command = "pause" }
+                        } else {
+                            Button("恢复目标") { command = "resume" }
+                        }
+                        Button("取消并撤销授权", role: .destructive) { command = "cancel" }
+                    }
+                    .disabled(saving)
                 }
                 if let error { InlineNotice(text: error) }
             }.padding(20)

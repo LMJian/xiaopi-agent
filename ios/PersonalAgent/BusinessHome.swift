@@ -798,6 +798,17 @@ struct BusinessHome: View {
     }
 }
 
+private extension View {
+    func onChatVisibilityChange(_ action: @escaping (Bool) -> Void) -> some View {
+        onGeometryChange(for: Bool.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+            return viewport.intersects(CGRect(origin: .zero, size: proxy.size))
+        } action: { visible in
+            action(visible)
+        }
+    }
+}
+
 struct ChatDetail: View {
     @ObservedObject var store: ConversationStore
     let identity: IdentityStore
@@ -809,6 +820,7 @@ struct ChatDetail: View {
     @State private var confirmDelete = false
     @State private var newTask = false
     @State private var atBottom = true
+    @State private var historyStart: Int?
     @State private var updatedTaskContext: TaskChatContext?
     @State private var contextEnded = false
     @State private var retryItem: QueuedMessage?
@@ -828,36 +840,63 @@ struct ChatDetail: View {
         return value
     }
 
+    // Measure a page exactly. Very tall messages can skew a lazy stack's
+    // scroll estimate, and a full page of them can stall keyboard layout.
+    private func pageStart(before end: Int) -> Int {
+        let messages = store.state.messages
+        var start = end
+        var remaining = 8192
+        for index in messages.prefix(end).suffix(32).indices.reversed() {
+            remaining -= messages[index].fallbackText.unicodeScalars.count
+            if remaining < 0 && start < end { break }
+            start = index
+        }
+        return start
+    }
+
     var body: some View {
+        let messages = store.state.messages
+        let start = historyStart ?? pageStart(before: messages.count)
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 20) {
                     if store.state.messages.isEmpty && store.state.pending.isEmpty {
                         AppEmptyState(title: "小皮在这里", explanation: "告诉我你想做的事。", symbol: "sparkles")
                     }
-                    ForEach(store.state.messages) { message in
-                        MessageRow(message: message, store: store)
-                            .onAppear { if scene == .active { store.displayed(message) } }
-                        if let calendar = store.calendarDraft, calendar.sourceMessageId == message.id, !calendar.isExpired {
-                            AppCard {
-                                Text(calendar.fields.title ?? "日程草稿").font(.headline)
-                                if let date = calendar.fields.date {
-                                    Text([date, calendar.fields.startLocal, calendar.fields.endDate,
-                                          calendar.fields.endLocal, calendar.fields.timeZone].compactMap { $0 }.joined(separator: " · "))
-                                        .font(.subheadline)
-                                }
-                                Text("需要补充或检查" + calendar.needs).foregroundStyle(.secondary)
-                                Button("补充日程") { editingDraft = true }.buttonStyle(.bordered)
-                            }
+                    if start > 0, let first = messages.dropFirst(start).first {
+                        Button("显示更早的消息") {
+                            historyStart = pageStart(before: start)
+                            scroll.scrollTo(first.id, anchor: .top)
                         }
-                        if let run = store.state.runs.first(where: { $0.inputMessageId == message.id }) {
-                            if let action = store.actionCards[run.id] {
-                                ConversationActionCard(action: action, inbox: store.calendarInbox, identity: identity,
-                                                       refresh: { await store.refresh() }, didChangeTasks: didChangeTasks)
-                                    .id(action.operation.id)
+                        .buttonStyle(.bordered).controlSize(.large)
+                    }
+                    ForEach(messages.dropFirst(start)) { message in
+                        VStack(alignment: .leading, spacing: 20) {
+                            MessageRow(message: message, store: store)
+                                .onChatVisibilityChange { visible in
+                                    if visible && scene == .active { store.displayed(message) }
+                                }
+                            if let calendar = store.calendarDraft, calendar.sourceMessageId == message.id, !calendar.isExpired {
+                                AppCard {
+                                    Text(calendar.fields.title ?? "日程草稿").font(.headline)
+                                    if let date = calendar.fields.date {
+                                        Text([date, calendar.fields.startLocal, calendar.fields.endDate,
+                                              calendar.fields.endLocal, calendar.fields.timeZone].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.subheadline)
+                                    }
+                                    Text("需要补充或检查" + calendar.needs).foregroundStyle(.secondary)
+                                    Button("补充日程") { editingDraft = true }.buttonStyle(.bordered)
+                                }
                             }
-                            if store.actionCards[run.id]?.approval.supported != true || run.recovery == "retry_publication" {
-                                responseStatus(run)
+                            if let run = store.state.runs.first(where: { $0.inputMessageId == message.id }) {
+                                if let action = store.actionCards[run.id] {
+                                    ConversationActionCard(action: action, inbox: store.calendarInbox, identity: identity,
+                                                           refresh: { await store.refresh() }, didChangeTasks: didChangeTasks)
+                                        .id(action.operation.id)
+                                }
+                                if store.actionCards[run.id]?.approval.supported != true || run.recovery == "retry_publication" {
+                                    responseStatus(run)
+                                }
                             }
                         }
                     }
@@ -887,12 +926,16 @@ struct ChatDetail: View {
                         taskControls(context)
                     }
                     Color.clear.frame(height: 1).id("latest")
-                        .onAppear { atBottom = true }.onDisappear { atBottom = false }
+                        .onChatVisibilityChange { atBottom = $0 }
                 }
                 .padding(20)
             }
-            .onChange(of: store.state.messages.count) { _, _ in
-                if atBottom { scroll.scrollTo("latest", anchor: .bottom) }
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: messages.first?.id, initial: true) { _, _ in
+                historyStart = messages.isEmpty ? nil : pageStart(before: messages.count)
+            }
+            .onChange(of: messages.count) { previous, _ in
+                if previous == 0 || atBottom { scroll.scrollTo("latest", anchor: .bottom) }
             }
             .onChange(of: store.state.drafts.last?.text) { _, _ in
                 if atBottom { scroll.scrollTo("latest", anchor: .bottom) }

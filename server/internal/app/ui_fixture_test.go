@@ -183,8 +183,8 @@ func TestUISimulatorFixture(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(testutil.Apple().Grant(body["subject"], body["nonce"]))
 
-		case "/long-conversation":
-			if err := seedLongConversation(ctx, pool, key, owner); err != nil {
+		case "/long-conversation", "/paged-conversation":
+			if err := seedConversationHistory(ctx, pool, key, owner, r.URL.Path == "/long-conversation"); err != nil {
 				fail(err)
 				return
 			}
@@ -515,8 +515,11 @@ func TestUISimulatorFixture(t *testing.T) {
 	}
 }
 
-func seedLongConversation(ctx context.Context, pool *pgxpool.Pool, key []byte, owner string) error {
-	const count = 4097
+func seedConversationHistory(ctx context.Context, pool *pgxpool.Pool, key []byte, owner string, longRows bool) error {
+	count, title := 36, "分段会话回归"
+	if longRows {
+		count, title = 4097, "长会话回归"
+	}
 	conversation := uuid.NewString()
 	codec, err := checkpoint.New(pool, key, owner, conversation)
 	if err != nil {
@@ -530,10 +533,10 @@ func seedLongConversation(ctx context.Context, pool *pgxpool.Pool, key []byte, o
 		text := "合成历史"
 		switch {
 		case seq == 1:
-			text = "长会话回归"
+			text = title
 		case seq == count:
 			text = "长历史最后一条"
-		case seq > count-33:
+		case longRows && seq > count-33:
 			text = long
 		}
 		body, err := codec.Encode("message:"+message, []byte(text))

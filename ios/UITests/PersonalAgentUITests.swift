@@ -543,12 +543,35 @@ final class PersonalAgentUITests: XCTestCase {
         tab("对话")
         tap("历史会话")
         tap("长会话回归")
-        XCTAssertTrue(app.staticTexts["长历史最后一条"].waitForExistence(timeout: 45))
+        let latest = app.staticTexts["长历史最后一条"]
+        XCTAssertTrue(latest.waitForExistence(timeout: 45))
+        XCTAssertTrue(latest.isHittable)
+        capture("长会话定位到最后一条")
         let input = "Synthetic message after a long history"
         send(input)
         dismissKeyboard()
         XCTAssertTrue(app.staticTexts[input].waitForExistence(timeout: 12))
         XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].isHittable)
+    }
+
+    func testEarlierMessagesAndReturnToLatest() throws {
+        try control("/paged-conversation")
+        tap("历史会话")
+        tap("分段会话回归")
+        let latest = app.staticTexts["长历史最后一条"]
+        XCTAssertTrue(latest.waitForExistence(timeout: 12))
+        XCTAssertTrue(latest.isHittable)
+        let earlier = app.buttons["显示更早的消息"]
+        for _ in 0..<5 where !earlier.isHittable { app.swipeDown() }
+        XCTAssertTrue(earlier.isHittable)
+        earlier.tap()
+        let first = app.staticTexts["分段会话回归"]
+        XCTAssertTrue(first.waitForExistence(timeout: 8))
+        app.swipeDown()
+        XCTAssertTrue(first.isHittable)
+        tap("回到最新")
+        XCTAssertTrue(latest.isHittable)
     }
 
     func testNewConversationFromTaskDetailCanSend() throws {
@@ -754,6 +777,13 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "第 2 周回顾")).firstMatch.waitForExistence(timeout: 10))
         capture("四周目标复核已验证任务后发布原生消息")
         back()
+        app.swipeUp()
+        for name in ["暂停目标", "取消并撤销授权"] {
+            let button = app.buttons[name]
+            XCTAssertTrue(button.waitForExistence(timeout: 8), name)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44, name)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44, name)
+        }
         tap("取消并撤销授权")
         tap("确认撤销授权")
         for _ in 0..<4 { app.swipeDown() }
