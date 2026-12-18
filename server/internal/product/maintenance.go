@@ -33,6 +33,16 @@ func (s *Service) StartMaintenance(ctx context.Context) func() {
 	return func() { <-done }
 }
 
+// Keep retryable bodies until the original deadline. Use the same predicate
+// when selecting accounts and when rechecking their outputs under the lock.
+const outputNeedsCleanup = `(
+    (p.state='failed' AND p.body IS NOT NULL AND p.deadline<=now())
+    OR (p.state='pending' AND (p.deadline<=now() OR (
+        EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=p.user_id AND j.kind='publish' AND j.payload->>'run_id'=p.run_id::text AND j.state='failed')
+        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=p.user_id AND j.kind='publish' AND j.payload->>'run_id'=p.run_id::text AND j.state IN ('queued','leased'))
+    )))
+)`
+
 func (s *Service) maintain(ctx context.Context) error {
 	scheduleError := s.maintainSchedules(ctx)
 	goalError := s.maintainGoals(ctx)
@@ -61,9 +71,7 @@ func (s *Service) maintain(ctx context.Context) error {
    UNION SELECT t.user_id FROM tasks t JOIN runs r ON r.id=t.active_run_id LEFT JOIN prepared_outputs p ON p.run_id=r.id
     WHERE r.state IN ('failed','canceled') OR (r.state='succeeded' AND p.state IN ('suppressed','failed')) OR t.expires_at<=now()
    UNION SELECT user_id FROM tool_operations WHERE expires_at<=now() AND state IN ('awaiting_approval','ready','executing')
-   UNION SELECT p.user_id FROM prepared_outputs p WHERE p.state='pending' AND
-   (p.deadline<=now() OR EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=p.user_id AND j.kind='publish' AND j.payload->>'run_id'=p.run_id::text AND j.state='failed')
-    AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=p.user_id AND j.kind='publish' AND j.payload->>'run_id'=p.run_id::text AND j.state IN ('queued','leased')))
+   UNION SELECT p.user_id FROM prepared_outputs p WHERE `+outputNeedsCleanup+`
    UNION SELECT user_id FROM notifications WHERE state='pending' AND deadline<=now()
    UNION SELECT d.user_id FROM run_drafts d JOIN runs r ON r.id=d.run_id WHERE r.state IN ('failed','canceled')
    UNION SELECT d.user_id FROM run_drafts d JOIN prepared_outputs p ON p.run_id=d.run_id WHERE p.state IN ('committed','failed','suppressed')
@@ -92,9 +100,7 @@ func (s *Service) maintain(ctx context.Context) error {
 				`DELETE FROM run_drafts d USING runs r LEFT JOIN prepared_outputs p ON p.run_id=r.id
                    WHERE d.user_id=$1 AND d.run_id=r.id AND (r.state IN ('failed','canceled') OR p.state IN ('committed','failed','suppressed'))`,
 				`UPDATE prepared_outputs p SET state='failed',body=CASE WHEN p.deadline<=now() THEN NULL ELSE p.body END
-        WHERE p.user_id=$1 AND p.state='pending' AND (p.deadline<=now() OR
-        EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=p.user_id AND j.kind='publish' AND j.payload->>'run_id'=p.run_id::text AND j.state='failed')
-        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=p.user_id AND j.kind='publish' AND j.payload->>'run_id'=p.run_id::text AND j.state IN ('queued','leased')))`,
+        WHERE p.user_id=$1 AND ` + outputNeedsCleanup,
 				`UPDATE candidates SET state='expired',proposal=NULL WHERE user_id=$1 AND state IN ('pending_review','reviewing','deferred') AND deadline<=now()`,
 				`UPDATE approvals SET state='expired',version=version+1 WHERE user_id=$1 AND state='pending' AND expires_at<=now()`,
 				`UPDATE tool_operations SET state=CASE WHEN state='executing' THEN 'unknown' ELSE 'canceled' END,version=version+1

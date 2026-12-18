@@ -195,7 +195,7 @@ func stopTaskWork(ctx context.Context, tx pgx.Tx, owner, task string) error {
 	}
 	for _, q := range []string{
 		`UPDATE candidates SET state='canceled',proposal=NULL WHERE user_id=$1 AND task_id=$2 AND state IN ('pending_review','reviewing','deferred')`,
-		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state='pending' AND run_id IN
+		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state IN ('pending','failed') AND run_id IN
     (SELECT run_id FROM task_occurrences WHERE user_id=$1 AND task_id=$2)`,
 		`UPDATE runs SET state='canceled',version=version+1,lease_token=NULL,reason='task_changed' WHERE user_id=$1 AND
     id IN (SELECT run_id FROM task_occurrences WHERE user_id=$1 AND task_id=$2 AND state='running')

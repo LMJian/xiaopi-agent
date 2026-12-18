@@ -756,7 +756,11 @@ func (r *Runtime) recoverOne(ctx context.Context, id, user, run string) error {
 		if _, e = tx.Exec(ctx, "UPDATE run_waits SET state='ready' WHERE id=$1", id); e != nil {
 			return e
 		}
-		if _, e = tx.Exec(ctx, "UPDATE jobs SET state='done' WHERE run_id=$1 AND state='leased' AND lease_until<=now()", run); e != nil {
+		// Shutdown may have requeued the interrupted computation. Retire it
+		// before wake can enqueue the single resume job.
+		if _, e = tx.Exec(ctx, `UPDATE jobs SET state='done'
+			WHERE run_id=$1 AND id=(SELECT active_job FROM runs WHERE id=$1)
+			AND (state='queued' OR (state='leased' AND lease_until<=now()))`, run); e != nil {
 			return e
 		}
 		if _, e = tx.Exec(ctx, "UPDATE runs SET state=$2,checkpoint_ref=$3,version=version+1,lease_token=NULL WHERE id=$1", run, "waiting_"+kind, cp); e != nil {

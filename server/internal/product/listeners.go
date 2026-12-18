@@ -207,21 +207,7 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	if err = appendTaskEvent(ctx, tx, owner, t.ID, taskEvent{Key: "created:" + t.ID, Kind: "task_created"}); err != nil {
 		return nil, err
 	}
-	t, err = s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, owner, task), owner)
-	if err != nil {
-		return nil, err
-	}
-	// Mutation receipts contain metadata. Task reads supply instruction and rule.
-	t.Instruction, t.Rule = "", nil
-	body, err = json.Marshal(t)
-	if err != nil {
-		return nil, err
-	}
-	var out Object
-	if err = json.Unmarshal(body, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return s.taskReceipt(ctx, tx, owner, task)
 }
 
 func (s *Service) installEventWatch(ctx context.Context, tx pgx.Tx, owner, task string, in CreateTask) error {

@@ -43,8 +43,12 @@ func (r *Runtime) Reserve(ctx context.Context, l Lease, step string, cost int64)
 	var state string
 	var cached []byte
 	var oldRun string
-	e = tx.QueryRow(ctx, "SELECT id::text,run_id::text,state,result,reserved_cost FROM model_steps WHERE budget_id=$1 AND step_key=$2", budget, step).Scan(&t.ID, &oldRun, &state, &cached, &t.Reserved)
+	var overBudget bool
+	e = tx.QueryRow(ctx, "SELECT id::text,run_id::text,state,result,reserved_cost,COALESCE(actual_cost>reserved_cost,false) FROM model_steps WHERE budget_id=$1 AND step_key=$2", budget, step).Scan(&t.ID, &oldRun, &state, &cached, &t.Reserved, &overBudget)
 	if e == nil {
+		if overBudget {
+			return t, ErrBudget
+		}
 		if state != "settled" || len(cached) == 0 {
 			return t, ErrUncertain
 		}
@@ -107,7 +111,7 @@ func (r *Runtime) Settle(ctx context.Context, t Ticket, cost int64, usage string
 	if e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runs r JOIN jobs j ON j.id=r.active_job JOIN users u ON u.id=r.user_id JOIN user_control c ON c.user_id=u.id LEFT JOIN devices d ON d.id=r.origin_device WHERE r.id=$1 AND r.user_id=$2 AND r.state='running' AND r.lease_token=$3 AND j.lease_token=$3 AND j.lease_until>now() AND j.state='leased' AND u.active AND r.auth_epoch=c.auth_epoch AND r.deadline>now() AND (r.origin_device IS NULL OR (d.active AND d.registration_version=r.device_version)))`, t.RunID, t.UserID, t.Token).Scan(&valid); e != nil {
 		return e
 	}
-	if valid && len(result) > 0 {
+	if valid && cost <= reserved && len(result) > 0 {
 		store, e := checkpoint.New(r.Pool, r.Key, t.UserID, t.RunID)
 		if e != nil {
 			return e

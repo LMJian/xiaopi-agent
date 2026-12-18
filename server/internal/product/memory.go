@@ -154,11 +154,11 @@ func (s *Service) invalidateMemory(ctx context.Context, tx pgx.Tx, owner string)
 		`DELETE FROM run_drafts WHERE user_id=$1`,
 		`UPDATE candidates SET state='canceled',proposal=NULL WHERE user_id=$1
           AND state IN ('reviewing','pending_review','deferred')`,
-		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state='pending'
+		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state IN ('pending','failed')
           AND run_id IN (SELECT run_id FROM candidates WHERE user_id=$1 AND state='canceled')`,
 		`UPDATE model_steps SET result=NULL WHERE user_id=$1 AND run_id IN
           (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND memory_epoch<(SELECT memory_epoch FROM user_control WHERE user_id=$1))`,
-		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state='pending' AND run_id IN (SELECT run_id FROM context_manifests WHERE user_id=$1)`,
+		`UPDATE prepared_outputs SET state='suppressed',body=NULL WHERE user_id=$1 AND state IN ('pending','failed') AND run_id IN (SELECT run_id FROM context_manifests WHERE user_id=$1)`,
 		`UPDATE tool_operations SET state='canceled',version=version+1 WHERE user_id=$1 AND state IN ('awaiting_approval','ready') AND run_id IN (SELECT run_id FROM context_manifests WHERE user_id=$1)`,
 		`UPDATE runs SET state='canceled',reason='memory_changed',version=version+1,lease_token=NULL
            WHERE id IN (SELECT run_id FROM context_manifests WHERE user_id=$1) AND state NOT IN ('succeeded','failed','canceled')`,

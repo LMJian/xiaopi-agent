@@ -14,53 +14,27 @@ import (
 	"personal-agent/server/internal/jobs"
 )
 
-type challengeRate struct {
-	window time.Time
-	count  int
-}
-
 type challengeLimiter struct {
 	mu     sync.Mutex
 	window time.Time
 	total  int
-	ips    map[string]challengeRate
+	ips    map[string]int
 }
 
-func (l *challengeLimiter) allow(ip string) bool {
+func (l *challengeLimiter) allow(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := time.Now().Truncate(time.Minute)
-	if l.window != now {
+	now = now.Truncate(time.Minute)
+	if now.After(l.window) {
 		l.window, l.total = now, 0
+		// At most 120 addresses are admitted per minute.
+		l.ips = make(map[string]int)
 	}
-	if l.total >= 120 {
+	if l.total >= 120 || l.ips[ip] >= 10 {
 		return false
 	}
-	slot, present := l.ips[ip]
-	if !present && len(l.ips) >= 1024 {
-		checked := 0
-		for key, value := range l.ips {
-			if value.window.Before(now) {
-				delete(l.ips, key)
-			}
-			checked++
-			if checked == 128 {
-				break
-			}
-		}
-		if len(l.ips) >= 1024 {
-			return false
-		}
-	}
-	if slot.window != now {
-		slot = challengeRate{window: now}
-	}
-	if slot.count >= 10 {
-		return false
-	}
-	slot.count++
+	l.ips[ip]++
 	l.total++
-	l.ips[ip] = slot
 	return true
 }
 
@@ -80,7 +54,7 @@ func appleClientIP(c *app.RequestContext) string {
 }
 
 func appleRoutes(h *server.Hertz, identity *auth.Service, apple *auth.AppleService, workers *jobs.Workers) {
-	limiter := &challengeLimiter{ips: make(map[string]challengeRate)}
+	var limiter challengeLimiter
 	user := func(ctx context.Context, c *app.RequestContext) (auth.Principal, error) {
 		header := string(c.Request.Header.Peek("Authorization"))
 		if !strings.HasPrefix(header, "Bearer ") {
@@ -95,7 +69,7 @@ func appleRoutes(h *server.Hertz, identity *auth.Service, apple *auth.AppleServi
 	h.POST("/v1/auth/apple/challenges", func(ctx context.Context, c *app.RequestContext) {
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
-		if !limiter.allow(appleClientIP(c)) {
+		if !limiter.allow(appleClientIP(c), time.Now()) {
 			respond(c, 429, nil, fault.Limited)
 			return
 		}

@@ -101,21 +101,38 @@ func (s *Service) Challenge(ctx context.Context, p Principal, installation, pub,
 		return Challenge{}, e
 	}
 	defer tx.Rollback(ctx)
-	c := Challenge{ID: uuid.NewString(), UserID: p.UserID, Installation: installation, Key: pub, DeviceID: deviceID, Expires: time.Unix(time.Now().Add(time.Minute).Unix(), 0)}
+	c := Challenge{ID: uuid.NewString(), UserID: p.UserID, DeviceID: deviceID, Expires: time.Unix(time.Now().Add(time.Minute).Unix(), 0)}
+	var key []byte
 	if deviceID == "" {
 		if _, e = s.CheckUserTx(ctx, tx, p); e != nil {
 			return c, e
 		}
-		key, err := base64.StdEncoding.DecodeString(pub)
-		if err != nil || len(key) != ed25519.PublicKeySize || !validID(installation) {
+		id, err := uuid.Parse(installation)
+		if err != nil {
 			return c, fault.Invalid
 		}
+		// Register reconstructs the signed payload from the persisted UUID and key.
+		c.Installation = id.String()
+		key, err = base64.StdEncoding.DecodeString(pub)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			return c, fault.Invalid
+		}
+		c.Key = base64.StdEncoding.EncodeToString(key)
 	} else {
 		if !validID(deviceID) {
 			return c, fault.NotFound
 		}
-		var key []byte
-		e = tx.QueryRow(ctx, "SELECT user_id::text,installation_id::text,public_key FROM devices WHERE id=$1 AND active", deviceID).Scan(&c.UserID, &c.Installation, &key)
+		e = tx.QueryRow(ctx, "SELECT user_id::text FROM devices WHERE id=$1 AND active", deviceID).Scan(&c.UserID)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return c, fault.NotFound
+		}
+		if e != nil {
+			return c, e
+		}
+		if _, e = Lock(ctx, tx, c.UserID, true); e != nil {
+			return c, e
+		}
+		e = tx.QueryRow(ctx, "SELECT installation_id::text,public_key FROM devices WHERE id=$1 AND active", deviceID).Scan(&c.Installation, &key)
 		if errors.Is(e, pgx.ErrNoRows) {
 			return c, fault.NotFound
 		}
@@ -123,22 +140,8 @@ func (s *Service) Challenge(ctx context.Context, p Principal, installation, pub,
 			return c, e
 		}
 		c.Key = base64.StdEncoding.EncodeToString(key)
-		if _, e = Lock(ctx, tx, c.UserID, true); e != nil {
-			return c, e
-		}
-		var active bool
-		if e = tx.QueryRow(ctx, "SELECT active FROM devices WHERE id=$1", deviceID).Scan(&active); e != nil {
-			return c, e
-		}
-		if !active {
-			return c, fault.NotFound
-		}
-		var existing Challenge
-		existing.UserID = c.UserID
-		existing.DeviceID = deviceID
-		existing.Installation = c.Installation
-		existing.Key = c.Key
-		e = tx.QueryRow(ctx, "SELECT id::text,nonce,expires_at FROM device_challenges WHERE device_id=$1 AND NOT consumed AND expires_at>now() ORDER BY created_at DESC LIMIT 1", deviceID).Scan(&existing.ID, &existing.Nonce, &existing.Expires)
+		existing := c
+		e = tx.QueryRow(ctx, "SELECT id::text,nonce,expires_at FROM device_challenges WHERE device_id=$1 AND public_key=$2 AND NOT consumed AND expires_at>now() ORDER BY created_at DESC LIMIT 1", deviceID, key).Scan(&existing.ID, &existing.Nonce, &existing.Expires)
 		if e == nil {
 			return existing, tx.Commit(ctx)
 		}
@@ -158,7 +161,6 @@ func (s *Service) Challenge(ctx context.Context, p Principal, installation, pub,
 		return c, e
 	}
 	c.Nonce = nonce
-	key, _ := base64.StdEncoding.DecodeString(c.Key)
 	var did any
 	if deviceID != "" {
 		did = deviceID

@@ -36,6 +36,7 @@ type taskFacts struct {
 	ReplyVisible     bool           `json:"reply_visible"`
 	Active           bool           `json:"active"`
 	DeviceValid      bool           `json:"device_valid"`
+	CurrentReminder  bool           `json:"current_reminder"`
 	CanPublish       bool           `json:"can_publish"`
 }
 
@@ -65,6 +66,7 @@ const taskFactsBase = `,jsonb_build_object(
  'reply_visible',EXISTS(SELECT 1 FROM messages m WHERE m.source_run_id=` + latestTaskRun + ` AND m.role='assistant' AND m.user_id=tasks.user_id AND m.conversation_id=tasks.conversation_id AND m.body IS NOT NULL),
  'active',tasks.active_run_id IS NOT NULL,
  'device_valid',EXISTS(SELECT 1 FROM devices d WHERE d.id=tasks.origin_device_id AND d.user_id=tasks.user_id AND d.active),
+ 'current_reminder',tasks.goal_kind='notify' AND EXISTS(SELECT 1 FROM conversation_runs cr WHERE cr.run_id=` + latestTaskRun + ` AND cr.user_id=tasks.user_id AND cr.task_version=tasks.version),
  'result_message_id',(SELECT m.id::text FROM messages m JOIN conversation_runs cr ON cr.run_id=m.source_run_id JOIN task_occurrences oc ON oc.id=cr.occurrence_id WHERE oc.task_id=tasks.id AND oc.user_id=tasks.user_id AND m.user_id=tasks.user_id AND m.conversation_id=tasks.conversation_id AND m.role='assistant' AND m.body IS NOT NULL AND (tasks.goal_kind<>'action' OR EXISTS(SELECT 1 FROM tool_operations o WHERE o.run_id=cr.run_id AND o.user_id=tasks.user_id AND o.state='succeeded' AND NOT o.disputed)) ORDER BY m.seq DESC LIMIT 1),
  'can_publish',EXISTS(SELECT 1 FROM prepared_outputs p WHERE p.run_id=` + latestTaskRun + ` AND p.state='failed' AND p.body IS NOT NULL AND p.deadline>now()) OR
   (tasks.goal_kind='action' AND EXISTS(SELECT 1 FROM tool_operations o JOIN conversation_runs cr ON cr.run_id=o.run_id JOIN messages m ON m.id=cr.input_message_id WHERE o.run_id=` + latestTaskRun + ` AND o.user_id=tasks.user_id AND o.state='succeeded' AND NOT o.disputed AND m.body IS NOT NULL AND NOT EXISTS(SELECT 1 FROM prepared_outputs p WHERE p.run_id=o.run_id)))`
@@ -88,6 +90,11 @@ func projectTaskDetail(t Task, raw []byte) (*TaskDetail, error) {
 		runState = *facts.RunState
 	}
 	terminal := runState == "succeeded" || runState == "failed" || runState == "canceled"
+	now := time.Now().UnixMilli()
+	retryReminder := facts.CurrentReminder && t.Intent == "active" && t.Lifecycle == "open" && t.ExpiresAt > now &&
+		(t.Kind == "scheduled" || t.Kind == "event" && facts.DeviceValid) &&
+		t.OccurrenceDeadline != nil && *t.OccurrenceDeadline > now &&
+		(t.Publication == nil || *t.Publication != "suppressed")
 	switch {
 	case t.Disputed || operation == "unknown":
 		d.Stage = "needs_reconciliation"
@@ -98,14 +105,14 @@ func projectTaskDetail(t Task, raw []byte) (*TaskDetail, error) {
 	case operation == "executing":
 		d.Stage = "working"
 		return d, nil
-	case facts.CanPublish && !t.Disputed && t.Intent == "active":
+	case facts.CanPublish && (retryReminder || t.Goal == "action" && t.Intent == "active" && t.Lifecycle == "completed" && operation == "succeeded"):
 		d.Stage = "publication_failed"
 		d.Actions = append(d.Actions, "retry_publication")
 		return d, nil
 	case t.Intent == "canceled":
 		d.Stage = "canceled"
 		return d, nil
-	case t.Lifecycle == "expired" || t.Lifecycle == "open" && t.ExpiresAt <= time.Now().UnixMilli():
+	case t.Lifecycle == "expired" || t.Lifecycle == "open" && t.ExpiresAt <= now:
 		d.Stage = "expired"
 		return d, nil
 	case t.Lifecycle == "completed":
@@ -155,9 +162,7 @@ func projectTaskDetail(t Task, raw []byte) (*TaskDetail, error) {
 	if t.Kind == "scheduled" || t.Kind == "event" && (t.Intent == "paused" || facts.DeviceValid) {
 		d.Actions = append(d.Actions, "edit_reminder")
 	}
-	if t.Intent == "active" && (t.Kind == "scheduled" || t.Kind == "event" && facts.DeviceValid) &&
-		t.Goal == "notify" && t.OccurrenceState != nil && *t.OccurrenceState == "failed" && !facts.Active &&
-		t.OccurrenceDeadline != nil && *t.OccurrenceDeadline > time.Now().UnixMilli() {
+	if retryReminder && t.OccurrenceState != nil && *t.OccurrenceState == "failed" && !facts.Active {
 		d.Actions = append(d.Actions, "retry_compute")
 	}
 	if facts.DeviceValid && t.Intent == "active" && t.Kind == "one_off" && t.Goal == "action" && t.Occurrence != nil && (operation == "awaiting_approval" || operation == "ready" || terminal && (operation == "canceled" || operation == "")) {

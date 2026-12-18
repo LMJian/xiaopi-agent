@@ -134,6 +134,40 @@ func device(t *testing.T, a *auth.Service, p auth.Principal) (string, string, ed
 	require(t, e)
 	return v["device_id"].(string), v["device_token"].(string), priv
 }
+
+func TestDeviceChallengeUsesPersistedSigningFields(t *testing.T) {
+	a, _, p := setup(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require(t, err)
+	c, err := a.Challenge(ctx, p, "AAABBBCC-ABCD-4567-8000-000000000001", base64.StdEncoding.EncodeToString(pub), "")
+	require(t, err)
+	_, err = a.Register(ctx, p, c.ID, base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(c.SigningPayload()))), "")
+	require(t, err)
+}
+
+func TestDeviceChallengeAfterKeyRotation(t *testing.T) {
+	a, _, p := setup(t)
+	id, _, _ := device(t, a, p)
+	old, err := a.Challenge(ctx, auth.Principal{}, "", "", id)
+	require(t, err)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require(t, err)
+	sign := func(c auth.Challenge) string {
+		return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(c.SigningPayload())))
+	}
+	reg, err := a.Challenge(ctx, p, old.Installation, base64.StdEncoding.EncodeToString(pub), "")
+	require(t, err)
+	_, err = a.Register(ctx, p, reg.ID, sign(reg), "")
+	require(t, err)
+	refresh, err := a.Challenge(ctx, auth.Principal{}, "", "", id)
+	require(t, err)
+	if refresh.ID == old.ID {
+		t.Fatal("challenge still bound to previous key")
+	}
+	_, err = a.Register(ctx, auth.Principal{}, refresh.ID, sign(refresh), id)
+	require(t, err)
+}
+
 func TestIdentityProofRevocationAndIsolation(t *testing.T) {
 	a, r, p := setup(t)
 	other := user(t, a)
@@ -349,6 +383,44 @@ func TestDurableWaitEarlySignalAndIdempotency(t *testing.T) {
 	require(t, r.Cancel(ctx, p, rid, v.Version))
 	expect(t, r.Finish(ctx, next, nil, nil), agent.ErrStale)
 }
+func TestRecoverRequeuedCheckpoint(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("early=%t", early), func(t *testing.T) {
+			_, r, p := setup(t)
+			create(t, r, p, spec("stop-before-wait-ready"))
+			l := claim(t, r, "agent-shared")
+			wait, cp, err := r.PrepareWait(ctx, l, "confirm", "approval")
+			require(t, err)
+			require(t, (&agent.FencedStore{Runtime: r, Lease: l}).Set(ctx, cp, []byte("synthetic")))
+			if early {
+				require(t, r.Signal(ctx, p, wait, uuid.NewString(), "approved"))
+			}
+			// A graceful stop retries the compute lease before MarkWaitReady.
+			require(t, r.Retry(ctx, l, 0))
+			noClaim := func() {
+				t.Helper()
+				next, err := r.Claim(ctx, "agent-shared")
+				require(t, err)
+				if next != nil {
+					t.Fatal("unexpected compute job while waiting or resuming")
+				}
+			}
+			noClaim()
+			require(t, r.Recover(ctx))
+			if !early {
+				noClaim()
+				require(t, r.Signal(ctx, p, wait, uuid.NewString(), "approved"))
+			}
+			resume := claim(t, r, "agent-shared")
+			if resume.JobID == l.JobID || !bytes.Contains(resume.Payload, []byte(wait)) {
+				t.Fatal("claimed original computation instead of resume")
+			}
+			noClaim()
+			require(t, r.Finish(ctx, resume, nil, nil))
+		})
+	}
+}
+
 func TestBudgetSurvivesLeaseRestartCancelAndUnknown(t *testing.T) {
 	_, r, p := setup(t)
 	s := spec("budget")
@@ -428,6 +500,22 @@ func (m *deterministic) Stream(ctx context.Context, in []*schema.Message, o ...m
 	}
 	return schema.StreamReaderFromArray([]*schema.Message{v}), nil
 }
+func TestOverBudgetResultCannotBeReplayed(t *testing.T) {
+	_, r, p := setup(t)
+	create(t, r, p, spec("over-budget"))
+	l := claim(t, r, "agent-shared")
+	ticket, err := r.Reserve(ctx, l, "large", 10)
+	require(t, err)
+	require(t, r.Settle(ctx, ticket, 11, "over-bound", []byte("synthetic answer")))
+	if count(t, "SELECT count(*) FROM model_steps WHERE id=$1 AND actual_cost=11 AND result IS NULL", ticket.ID) != 1 {
+		t.Error("over-bound result must record actual usage without caching the answer")
+	}
+	require(t, r.Retry(ctx, l, 0))
+	next := claim(t, r, "agent-shared")
+	_, err = r.Reserve(ctx, next, "large", 10)
+	expect(t, err, agent.ErrBudget)
+}
+
 func TestBudgetedModelCachesAndUnknownDoesNotRetry(t *testing.T) {
 	_, r, p := setup(t)
 	create(t, r, p, spec("model"))

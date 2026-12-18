@@ -141,6 +141,22 @@ func (s *Service) Task(ctx context.Context, p Session, task string) (Task, error
 	return s.scanTaskDetails(s.pool.QueryRow(ctx, `SELECT `+taskWithDeviceColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
 }
 
+// Mutation receipts contain metadata. Task reads supply the instruction and rule.
+func (s *Service) taskReceipt(ctx context.Context, tx pgx.Tx, owner, task string) (Object, error) {
+	t, err := s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, owner, task), owner)
+	if err != nil {
+		return nil, err
+	}
+	t.Instruction, t.Rule = "", nil
+	body, err := json.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	var out Object
+	err = json.Unmarshal(body, &out)
+	return out, err
+}
+
 type UpdateTask struct {
 	Version int64           `json:"expected_version"`
 	Command string          `json:"command"`
@@ -182,21 +198,15 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 				return nil, fault.Conflict
 			}
 		}
-		if in.Command != "update" && t.Intent == next {
-			t, err = s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
+		saveReceipt := func() (Object, error) {
+			out, err := s.taskReceipt(ctx, tx, p.UserID, task)
 			if err != nil {
-				return nil, err
-			}
-			t.Instruction, t.Rule = "", nil
-			encoded, err := json.Marshal(t)
-			if err != nil {
-				return nil, err
-			}
-			var out Object
-			if err = json.Unmarshal(encoded, &out); err != nil {
 				return nil, err
 			}
 			return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
+		}
+		if in.Command != "update" && t.Intent == next {
+			return saveReceipt()
 		}
 		if in.Command == "update" {
 			next = t.Intent
@@ -204,10 +214,8 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 				return nil, err
 			}
 		}
-		if t.Intent != next || in.Command == "update" {
-			if err = stopTaskWork(ctx, tx, p.UserID, task); err != nil {
-				return nil, err
-			}
+		if err = stopTaskWork(ctx, tx, p.UserID, task); err != nil {
+			return nil, err
 		}
 		t, err = scanTask(tx.QueryRow(ctx, `UPDATE tasks SET intent_state=$3,active_run_id=NULL,version=version+1 WHERE id=$1 AND user_id=$2 RETURNING `+taskColumns, task, p.UserID, next))
 		if err != nil {
@@ -231,21 +239,7 @@ func (s *Service) TaskIntent(ctx context.Context, p Session, task string, in Upd
 		if err = appendTaskEvent(ctx, tx, p.UserID, task, taskEvent{Key: "task-intent:" + task + ":" + strconv.FormatInt(t.Version, 10), Kind: kind, Reason: "user_request"}); err != nil {
 			return nil, err
 		}
-		t, err = s.scanTaskDetails(tx.QueryRow(ctx, `SELECT `+taskReadColumns+` FROM tasks WHERE user_id=$1 AND id=$2`, p.UserID, task), p.UserID)
-		if err != nil {
-			return nil, err
-		}
-		// Mutation receipts contain metadata. Task reads supply instruction and rule.
-		t.Instruction, t.Rule = "", nil
-		b, err := json.Marshal(t)
-		if err != nil {
-			return nil, err
-		}
-		var out Object
-		if err = json.Unmarshal(b, &out); err != nil {
-			return nil, err
-		}
-		return out, saveCommand(ctx, tx, p.UserID, scope, in.Key, in, out)
+		return saveReceipt()
 	})
 }
 
@@ -446,6 +440,7 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
 			if goal == "notify" {
 				tag, err := tx.Exec(ctx, `UPDATE tasks t SET active_run_id=$2 FROM conversation_runs cr,task_occurrences o
 				    WHERE t.user_id=$1 AND t.id=$3 AND t.expires_at>now() AND t.lifecycle_state='open'
+				      AND (t.kind<>'event' OR EXISTS(SELECT 1 FROM devices d WHERE d.id=t.origin_device_id AND d.user_id=t.user_id AND d.active))
 				      AND (t.active_run_id IS NULL OR t.active_run_id=$2)
 				      AND cr.run_id=$2 AND cr.user_id=t.user_id AND cr.task_version=t.version
 				      AND o.id=$4 AND o.id=cr.occurrence_id AND o.task_id=t.id
@@ -479,6 +474,7 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
 			var current bool
 			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_runs cr
 			    WHERE cr.user_id=$1 AND cr.run_id=$2 AND cr.task_version=$3
+			      AND NOT EXISTS(SELECT 1 FROM prepared_outputs p WHERE p.run_id=cr.run_id AND p.state='suppressed')
 			      AND cr.occurrence_id=(SELECT id FROM task_occurrences WHERE task_id=$4 ORDER BY created_at DESC,id DESC LIMIT 1))`,
 				p.UserID, run, version, task).Scan(&current)
 			if err != nil {

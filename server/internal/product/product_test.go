@@ -460,6 +460,7 @@ func TestMVPAccountEraseFencesDelivery(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	conv, err := s.CreateConversation(ctx, user, id())
 	check(t, err)
+	acceptanceReminder(t, ctx, s, user, device, conv.ID, acceptanceStepRule)
 	_, err = s.Post(ctx, user, conv.ID, PostMessage{ClientID: id(), Content: "synthetic private input"})
 	check(t, err)
 	work(t, ctx, s, "agent-shared", s.Main)
@@ -476,6 +477,10 @@ func TestMVPAccountEraseFencesDelivery(t *testing.T) {
   (SELECT count(*) FROM notification_tokens WHERE user_id=$1)`, user.UserID).Scan(&active, &bodies, &tokens))
 	if active+bodies+tokens != 0 {
 		t.Fatalf("erasure left active=%d bodies=%d tokens=%d", active, bodies, tokens)
+	}
+	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM watches WHERE user_id=$1`, user.UserID) != 0 ||
+		acceptanceCount(t, ctx, s, `SELECT count(*) FROM subscriptions WHERE user_id=$1`, user.UserID) != 0 {
+		t.Fatal("erasure retained reminder conditions or subscriptions")
 	}
 	if _, err = s.SaveNotificationToken(ctx, device, NotificationToken{Token: strings.Repeat("a", 64), Environment: "sandbox", AppVersion: "fixture"}); !errors.Is(err, fault.Unauthorized) {
 		t.Fatalf("old device survived deletion: %v", err)
