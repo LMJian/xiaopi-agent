@@ -353,10 +353,7 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("running_main", minimum: 1)
         tap("对话选项")
         tap("重新同步")
-        let cancellation = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.cancel.'")).firstMatch
-        XCTAssertTrue(cancellation.appears(within: 8))
-        let runID = String(cancellation.identifier.dropFirst("chat.cancel.".count))
-        cancellation.tap()
+        let runID = cancelVisibleReply()
         try waitForCount("latest_main_canceled", minimum: 1)
         let canceled = app.descendants(matching: .any)["chat.run." + runID + ".canceled"].firstMatch
         XCTAssertTrue(canceled.appears(within: 8))
@@ -549,10 +546,7 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("running_main", minimum: 1)
         tap("对话选项")
         tap("重新同步")
-        let cancellation = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.cancel.'")).firstMatch
-        XCTAssertTrue(cancellation.appears(within: 8))
-        let runID = String(cancellation.identifier.dropFirst("chat.cancel.".count))
-        cancellation.tap()
+        let runID = cancelVisibleReply()
         try waitForCount("canceled_runs", minimum: 1)
         try waitForCount("latest_main_canceled", minimum: 1)
         let canceled = app.descendants(matching: .any)["chat.run." + runID + ".canceled"].firstMatch
@@ -1554,6 +1548,21 @@ final class PersonalAgentUITests: XCTestCase {
         }
         button.tap()
     }
+    private func cancelVisibleReply() -> String {
+        let cancellation = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.cancel.'")).firstMatch
+        XCTAssertTrue(cancellation.appears(within: 8))
+        if !cancellation.isHittable {
+            let latest = app.buttons["回到最新"]
+            if latest.exists && latest.isHittable { latest.tap() }
+            else { app.swipeUp() }
+        }
+        XCTAssertTrue(cancellation.isHittable)
+        XCTAssertGreaterThanOrEqual(cancellation.frame.height, 44)
+        let runID = String(cancellation.identifier.dropFirst("chat.cancel.".count))
+        cancellation.tap()
+        return runID
+    }
+
     private func verifyKeyboardDismissal(_ screenshot: String) {
         let done = app.buttons["完成"].firstMatch
         XCTAssertTrue(done.appears(within: 5))
@@ -1622,6 +1631,10 @@ final class PersonalAgentUITests: XCTestCase {
         let item = app.tabBars.buttons[label]
         XCTAssertTrue(item.appears(within: 5))
         item.tap()
+        if !item.isSelected {
+            let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "selected == true"), object: item)
+            XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+        }
     }
     private func back() {
         let buttons = app.navigationBars.buttons.allElementsBoundByIndex

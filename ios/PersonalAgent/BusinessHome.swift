@@ -1146,6 +1146,12 @@ struct ChatDetail: View {
                 scroll.scrollTo(target, anchor: .center)
                 jump = nil
             }
+            .onChange(of: store.state.pending.count) { previous, current in
+                if current > previous {
+                    atBottom = true
+                    scroll.scrollTo("latest", anchor: .bottom)
+                }
+            }
             .onChange(of: messages.count) { previous, _ in
                 if previous == 0 || atBottom { scroll.scrollTo("latest", anchor: .bottom) }
             }
@@ -1336,7 +1342,8 @@ struct ChatDetail: View {
                     Button("查看待确认事项") { taskActions = true }.font(.subheadline)
                 }
                 if run.state != "succeeded" {
-                    Button("取消这次回复") { Task { await store.cancel(run) } }.font(.subheadline)
+                    Button("取消这次回复") { Task { await store.cancel(run) } }
+                        .buttonStyle(.bordered).controlSize(.large)
                         .accessibilityIdentifier("chat.cancel." + run.id.uuidString.lowercased())
                 }
             }
@@ -1394,7 +1401,10 @@ private struct MessageComposer: View {
             TextField("和小皮说说你的安排…", text: $text, axis: .vertical)
                 .lineLimit(1...(typeSize.isAccessibilitySize ? 2 : 6)).focused($editing).padding(.vertical, 10).padding(.leading, 8)
                 .accessibilityIdentifier("chat.input").disabled(busy)
-            Button(action: send) {
+            Button {
+                send()
+                if text.isEmpty { editing = false }
+            } label: {
                 Image(systemName: busy ? "hourglass" : "arrow.up")
                     .font(.headline).foregroundStyle(Color(uiColor: .systemBackground))
                     .padding(8)
