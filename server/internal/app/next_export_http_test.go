@@ -71,8 +71,12 @@ func TestNextMemoryExportHTTP(t *testing.T) {
 			decodeError := json.NewDecoder(response.Body).Decode(&ready)
 			response.Body.Close()
 			if response.StatusCode == 200 && decodeError == nil {
-				if ready.Version != 14 {
-					t.Fatalf("readyz schema version = %d, want 14", ready.Version)
+				var applied int
+				if err := pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&applied); err != nil {
+					t.Fatal(err)
+				}
+				if ready.Version != applied {
+					t.Fatalf("readyz schema version = %d, applied migrations = %d", ready.Version, applied)
 				}
 				break
 			}
