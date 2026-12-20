@@ -588,6 +588,7 @@ struct ActionCenter: View {
     @State private var command: CalendarCommand?
     @State private var resolution: CalendarReconciliation?
     @State private var resolutionSaved = false
+    @State private var loaded = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var chat: ConversationStore
     let operationFilter: UUID?
@@ -601,9 +602,9 @@ struct ActionCenter: View {
         self.inbox = chat.calendarInbox
     }
 
-    private var pendingApprovals: some View {
+    private func pendingApprovals(_ items: [PendingApproval], hasMore: Bool) -> some View {
         Section("等待确认") {
-            ForEach(inbox.approvals.filter { operationFilter == nil || $0.operationId == operationFilter }) { item in
+            ForEach(items) { item in
                 Button { approval = item } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title)
@@ -620,7 +621,7 @@ struct ActionCenter: View {
                     Text(notice.text).font(.subheadline)
                 }
             }
-            if inbox.approvalsCursor != nil && !findApproval {
+            if hasMore {
                 Button("加载更多审批") { Task { await inbox.loadMoreApprovals() } }
                     .disabled(inbox.loadingApprovals)
                     .accessibilityIdentifier("approval.loadMore")
@@ -635,23 +636,32 @@ struct ActionCenter: View {
             let reviewIDs = Set(unresolved.map(\.id))
             // A local claim replaces the execute button immediately, even when the upload fails.
             let started = reviewIDs.union(records.map { $0.command.operationId })
-            pendingApprovals
-            Section("待设备执行") {
-                let ready = inbox.commands.filter { (operationFilter == nil || $0.operationId == operationFilter) && !started.contains($0.operationId) }
-                if !ready.isEmpty { CalendarManagementAccess(inbox: inbox) }
-                ForEach(ready) { item in
-                    Button(item.arguments.title) { command = item }
-                        .accessibilityIdentifier("calendar.command." + item.id.uuidString)
+            let approvals = inbox.approvals.filter { operationFilter == nil || $0.operationId == operationFilter }
+            let hasMore = inbox.approvalsCursor != nil && !findApproval
+            let ready = inbox.commands.filter { (operationFilter == nil || $0.operationId == operationFilter) && !started.contains($0.operationId) }
+            let history = records.filter { !reviewIDs.contains($0.command.operationId) }
+            if !approvals.isEmpty || hasMore {
+                pendingApprovals(approvals, hasMore: hasMore)
+            }
+            if !ready.isEmpty {
+                Section("待设备执行") {
+                    CalendarManagementAccess(inbox: inbox)
+                    ForEach(ready) { item in
+                        Button(item.arguments.title) { command = item }
+                            .accessibilityIdentifier("calendar.command." + item.id.uuidString)
+                    }
                 }
             }
-            Section("此设备的日历操作") {
-                ForEach(records.filter { !reviewIDs.contains($0.command.operationId) }) { item in
-                    VStack(alignment: .leading) {
-                        Text(item.command.arguments.title)
-                        Text(item.statusText).font(.caption).foregroundStyle(AppStyle.secondaryText)
-                        if let link = item.link, inbox.canManage(item) {
-                            Text(link.payload.dateSummary).font(.subheadline)
-                            CalendarManageButton(item: item, link: link, inbox: inbox)
+            if !history.isEmpty {
+                Section("此设备的日历操作") {
+                    ForEach(history) { item in
+                        VStack(alignment: .leading) {
+                            Text(item.command.arguments.title)
+                            Text(item.statusText).font(.caption).foregroundStyle(AppStyle.secondaryText)
+                            if let link = item.link, inbox.canManage(item) {
+                                Text(link.payload.dateSummary).font(.subheadline)
+                                CalendarManageButton(item: item, link: link, inbox: inbox)
+                            }
                         }
                     }
                 }
@@ -686,6 +696,10 @@ struct ActionCenter: View {
             }
             if resolutionSaved { InlineNotice(text: "已登记核对结果。", symbol: "checkmark.circle") }
             if let error = inbox.error { Text(error).foregroundStyle(AppStyle.secondaryText) }
+            else if !resolutionSaved && approvals.isEmpty && !hasMore && ready.isEmpty && records.isEmpty && unresolved.isEmpty {
+                if loaded { InlineNotice(text: "暂无待处理事项。", symbol: "checkmark.circle") }
+                else { ProgressView("正在读取待处理事项") }
+            }
         }
     }
 
@@ -718,7 +732,10 @@ struct ActionCenter: View {
                 ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() } }
             }
             .refreshable { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) }
-            .task(id: chat.approvalListRevision) { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) }
+            .task(id: chat.approvalListRevision) {
+                await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval)
+                if !Task.isCancelled { loaded = true }
+            }
             .onChange(of: inbox.approvals.map(\.id)) { _, ids in
                 if let selected = approval, !ids.contains(selected.id) { approval = nil }
             }

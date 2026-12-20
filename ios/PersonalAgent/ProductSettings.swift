@@ -315,7 +315,8 @@ private struct MemorySourcePanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                PageHeading(title: "记忆来源", subtitle: "来源记录形成过程，当前内容以最新确认版本为准。")
+                Text("来源记录形成过程，当前内容以最新确认版本为准。")
+                    .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 if let snapshot {
                     AppCard {
                         Text(memory.origin == "user_explicit" && memory.status == "active" ? "当前确认内容" : "当前记忆内容").font(.headline)
@@ -957,6 +958,7 @@ struct ReminderForm: View {
             .disabled(saving)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(approve == nil ? "创建提醒" : "确认提醒")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {

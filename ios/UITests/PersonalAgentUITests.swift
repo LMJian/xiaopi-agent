@@ -380,6 +380,10 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("calendar_unknown", minimum: 0, maximum: 0)
         try control("/approval-pagination-clear")
         try waitForCount("pending_approvals", minimum: 0, maximum: 0)
+        XCTAssertTrue(app.staticTexts["已登记核对结果。"].appears(within: 8))
+        for section in ["等待确认", "待设备执行", "此设备的日历操作"] {
+            XCTAssertFalse(app.staticTexts[section].exists)
+        }
         capture("第二页审批与目标操作核对")
         tap("关闭")
         back()
