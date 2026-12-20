@@ -530,7 +530,11 @@ final class CalendarInbox: ObservableObject {
                 item.change = .rescheduled
             } else {
                 try store.remove(event, span: .thisEvent)
-                guard EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+                // A system-wide status lookup may still reflect the previous
+                // write-only grant. Verify that the same calendar is readable
+                // after the commit before treating a missing event as removed.
+                store.reset()
+                guard store.calendar(withIdentifier: link.calendarID)?.allowsContentModifications == true,
                       store.event(withIdentifier: link.identifier) == nil else { return uncertain }
                 item.link = nil
                 item.change = .removed
