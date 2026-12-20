@@ -1202,7 +1202,10 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["等待提醒时间"].appears(within: 10))
         back()
 
-        tap("长期目标")
+        let goals = app.buttons["长期目标"]
+        XCTAssertTrue(goals.appears(within: 8))
+        XCTAssertTrue(goals.isHittable)
+        goals.tap()
         tap("创建四周回顾")
         switchOn("goal.authorize")
         switchOn("goal.trackProgress")

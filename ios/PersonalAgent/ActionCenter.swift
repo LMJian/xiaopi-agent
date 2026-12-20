@@ -199,6 +199,7 @@ final class CalendarInbox: ObservableObject {
     private var refreshRevision = 0
     private let identity: IdentityStore
     private let calendarPermissions = EKEventStore()
+    @Published private(set) var calendarAccess = EKEventStore.authorizationStatus(for: .event)
     private let path: URL
 
     init(identity: IdentityStore, account: UUID) {
@@ -401,13 +402,12 @@ final class CalendarInbox: ObservableObject {
         defer { busy = false }
         error = nil
         do {
-            let fullAccess = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            let fullAccess = calendarAccess == .fullAccess || EKEventStore.authorizationStatus(for: .event) == .fullAccess
             let writeAccess = fullAccess ? true : try await calendarPermissions.requestWriteOnlyAccessToEvents()
             guard owns(command) else { return }
-            // A store opened with write-only access may still expose the
-            // virtual write-only calendar after an upgrade. Resolve both
-            // the calendar and the event in a store opened after the grant.
-            let calendar = EKEventStore()
+            // Use the store that received the user's full-access grant. A
+            // separate store can still see the previous write-only calendar.
+            let calendar = fullAccess ? calendarPermissions : EKEventStore()
             guard writeAccess,
                   UIApplication.shared.applicationState == .active,
                   let target = calendar.defaultCalendarForNewEvents else {
@@ -450,8 +450,7 @@ final class CalendarInbox: ObservableObject {
                 do {
                     try calendar.save(event, span: .thisEvent)
                     record.state = "succeeded"
-                    if fullAccess, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
-                       let id = event.eventIdentifier, let saved = calendar.event(withIdentifier: id) {
+                    if fullAccess, let id = event.eventIdentifier, let saved = calendar.event(withIdentifier: id) {
                         record.link = CalendarEventLink(saved, matching: command.arguments)
                     }
                 } catch {
@@ -466,14 +465,22 @@ final class CalendarInbox: ObservableObject {
         }
     }
 
-    func requestCalendarManagement() async -> EKAuthorizationStatus {
-        guard !busy, UIApplication.shared.applicationState == .active else {
-            return EKEventStore.authorizationStatus(for: .event)
-        }
+    func refreshCalendarAccess() {
+        guard !busy else { return }
+        calendarAccess = EKEventStore.authorizationStatus(for: .event)
+    }
+
+    func requestCalendarManagement() async {
+        guard !busy, UIApplication.shared.applicationState == .active else { return }
         busy = true
         defer { busy = false }
-        _ = try? await calendarPermissions.requestFullAccessToEvents()
-        return EKEventStore.authorizationStatus(for: .event)
+        // The system sheet can recreate the requesting card. Publish the
+        // grant on the account inbox, even if that card is no longer mounted.
+        if (try? await calendarPermissions.requestFullAccessToEvents()) == true {
+            calendarAccess = .fullAccess
+        } else {
+            calendarAccess = EKEventStore.authorizationStatus(for: .event)
+        }
     }
 
     func canManage(_ item: CalendarRecord) -> Bool {
@@ -491,10 +498,11 @@ final class CalendarInbox: ObservableObject {
               let link = item.link, original.link == link else {
             return "这条记录已变化或暂时不可用，请重新打开。"
         }
-        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+        guard calendarAccess == .fullAccess || EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
             return "请在系统设置中允许完整日历访问，再核对日程。"
         }
-        let store = EKEventStore()
+        let store = calendarPermissions
+        store.reset()
         guard let event = store.event(withIdentifier: link.identifier),
               CalendarEventLink(event, matching: link.payload) == link else {
             return "日程已变更、被移除或不再可写。请到系统日历核对。"
@@ -756,27 +764,32 @@ struct ActionCenter: View {
 
 private struct CalendarManagementAccess: View {
     @ObservedObject var inbox: CalendarInbox
-    @State private var access = EKEventStore.authorizationStatus(for: .event)
     @State private var attempted = false
-    @Environment(\.scenePhase) private var scene
 
     var body: some View {
-        if access != .fullAccess {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("仅添加日程也能写入。如需之后在小皮改期或撤销，请先允许完整日历访问。")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                Button("允许后续改期与撤销") {
-                    Task {
-                        access = await inbox.requestCalendarManagement()
-                        attempted = true
-                    }
-                }.buttonStyle(.bordered).disabled(inbox.busy)
-                if attempted || access == .denied || access == .restricted {
-                    Text("无法读取日历，请在系统设置中检查权限。").font(.caption)
+        Group {
+            if inbox.calendarAccess != .fullAccess { permissionCard }
+        }
+        // Returning from Settings can change access. Dismissing the system
+        // permission sheet only ends inactivity and must not replace its grant
+        // with the previous process-wide authorization status.
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            inbox.refreshCalendarAccess()
+        }
+    }
+
+    private var permissionCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("仅添加日程也能写入。如需之后在小皮改期或撤销，请先允许完整日历访问。")
+                .font(.subheadline).foregroundStyle(.secondary)
+            Button("允许后续改期与撤销") {
+                Task {
+                    await inbox.requestCalendarManagement()
+                    attempted = true
                 }
-            }
-            .onChange(of: scene) {
-                if scene == .active && !inbox.busy { access = EKEventStore.authorizationStatus(for: .event) }
+            }.buttonStyle(.bordered).disabled(inbox.busy)
+            if attempted || inbox.calendarAccess == .denied || inbox.calendarAccess == .restricted {
+                Text("无法读取日历，请在系统设置中检查权限。").font(.caption)
             }
         }
     }

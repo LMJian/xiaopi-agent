@@ -296,18 +296,17 @@ struct TasksHome: View {
                     AppEmptyState(title: emptyState.title, explanation: emptyState.explanation, symbol: "checkmark.square")
                 }
                 Button("待处理事项", systemImage: "checkmark.bubble") { actions = true }
-                NavigationLink {
-                    GoalsHome(identity: identity, chat: chat, account: account)
-                } label: {
-                    Label("长期目标", systemImage: "flag")
-                }
+                    .buttonStyle(.bordered).controlSize(.large)
             }
             .padding(20)
         }
         .background(AppStyle.background)
         .navigationTitle("任务").navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
+                NavigationLink {
+                    GoalsHome(identity: identity, chat: chat, account: account)
+                } label: { Label("长期目标", systemImage: "flag") }
                 NavigationLink {
                     ActivityView(identity: identity, chat: chat, inbox: inbox, account: account, didChange: didChangeTasks)
                 } label: { Label("执行动态", systemImage: "clock.arrow.circlepath") }
