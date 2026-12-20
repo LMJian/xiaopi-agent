@@ -19,6 +19,24 @@ enum AppStyle {
     static let radius: CGFloat = 22
 }
 
+// SwiftUI's .keyboard toolbar can produce an invalid frame while iOS 27
+// measures the input accessory. Keep Done in the app's bottom safe area.
+struct KeyboardDoneBar: View {
+    let dismiss: () -> Void
+
+    var body: some View {
+        Button(action: dismiss) {
+            Text("完成")
+                .font(.body.weight(.semibold))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .background(.bar)
+    }
+}
+
 struct PageHeading: View {
     let title: String
     let subtitle: String

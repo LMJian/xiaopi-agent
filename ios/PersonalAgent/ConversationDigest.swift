@@ -97,7 +97,9 @@ struct ConversationDigest: View {
                         .disabled(!valid).accessibilityIdentifier("digest.start")
                 }
             }
-            ToolbarItem(placement: .keyboard) { Button("完成") { editing = false } }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if editing { KeyboardDoneBar { editing = false } }
         }
         .disabled(sending).interactiveDismissDisabled(sending).navigationBarBackButtonHidden(sending)
     }

@@ -797,7 +797,9 @@ struct ReminderForm: View {
                     Button(approve == nil ? "确认创建提醒" : "确认提醒") { Task { await save() } }
                         .disabled(saving || !valid).accessibilityIdentifier("task.create")
                 }
-                ToolbarItem(placement: .keyboard) { Button("完成") { focus = nil } }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if focus != nil { KeyboardDoneBar { focus = nil } }
             }
             .onChange(of: first) {
                 if trigger == .scheduled && first >= expiry {

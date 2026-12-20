@@ -1272,8 +1272,8 @@ private struct MessageComposer: View {
         .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(Color.primary.opacity(0.08)))
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(AppStyle.background)
-        .toolbar {
-            ToolbarItem(placement: .keyboard) { Button("完成") { editing = false } }
+        if editing {
+            KeyboardDoneBar { editing = false }
         }
     }
 }

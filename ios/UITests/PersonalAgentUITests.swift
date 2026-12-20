@@ -77,6 +77,8 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(button.waitForExistence(timeout: 12))
         XCTAssertGreaterThan(button.frame.height, normalHeight)
         tap(example)
+        field("chat.input").tap()
+        verifyKeyboardDismissal("最大辅助字号下的输入框")
         let send = app.buttons["chat.send"]
         XCTAssertTrue(send.isHittable)
         XCTAssertGreaterThanOrEqual(send.frame.width, 44)
@@ -604,6 +606,8 @@ final class PersonalAgentUITests: XCTestCase {
         let instruction = field("task.instruction")
         XCTAssertTrue(instruction.waitForExistence(timeout: 8))
         replace(instruction, with: "Review navigation reminder")
+        verifyKeyboardDismissal("提醒内容输入")
+        XCTAssertEqual(instruction.value as? String, "Review navigation reminder")
         tap("确认创建提醒")
         tap("Review navigation reminder")
         XCTAssertTrue(app.staticTexts["任务详情"].waitForExistence(timeout: 8))
@@ -692,6 +696,12 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
         tap("历史会话")
         tap("digest.open")
+        let instruction = field("digest.instruction")
+        XCTAssertTrue(instruction.waitForExistence(timeout: 8))
+        let draft = instruction.value as? String
+        instruction.tap()
+        verifyKeyboardDismissal("整理要求输入")
+        XCTAssertEqual(instruction.value as? String, draft)
         let first = app.buttons["digest.source"].firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 8))
         XCTAssertTrue(first.label.contains(source))
@@ -1330,6 +1340,16 @@ final class PersonalAgentUITests: XCTestCase {
             return
         }
         button.tap()
+    }
+    private func verifyKeyboardDismissal(_ screenshot: String) {
+        let done = app.buttons["完成"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(done.isHittable)
+        XCTAssertGreaterThanOrEqual(done.frame.height, 44)
+        capture(screenshot)
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
     }
     private func dismissKeyboard() {
         guard app.keyboards.firstMatch.exists else { return }

@@ -57,6 +57,10 @@ def test_results(bundle, requested):
         ], env=env, text=True, timeout=30))
 
     summary = read('summary')
+    invalid_frames = sum(warning['message'].startswith('Invalid frame dimension')
+                         for warning in summary.get('runtimeWarnings', []))
+    if invalid_frames:
+        raise RuntimeError(f'Invalid frame dimension reported {invalid_frames} time(s); see {bundle}')
     passed = summary.get('passedTests', 0)
     skipped = summary.get('skippedTests', 0)
     if not passed or summary.get('failedTests', 0) or passed + skipped != summary.get('totalTestCount'):
