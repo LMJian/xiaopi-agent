@@ -617,8 +617,12 @@ final class PersonalAgentUITests: XCTestCase {
         search.tap()
         search.typeText("分段会话回归")
         tap("history.hit")
-        XCTAssertTrue(first.appears(within: 8))
-        XCTAssertTrue(first.isHittable)
+        // The original row already exists behind the search sheet. Wait for
+        // dismissal and the scroll to finish within the same deadline.
+        let located = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !search.exists && first.exists && first.isHittable && first.value as? String == "你"
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [located], timeout: 8), .completed)
         capture("历史搜索定位原消息")
     }
 
