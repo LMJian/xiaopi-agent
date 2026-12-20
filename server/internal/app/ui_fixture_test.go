@@ -84,6 +84,9 @@ func TestUISimulatorFixture(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, address, pool, key, testutil.Apple().Provider()) }()
 	var offline atomic.Bool
+	var blockMessages atomic.Bool
+	var holdAccount atomic.Bool
+	var heldAccounts atomic.Int64
 	var cancelApple atomic.Bool
 	var eventRetryProbe atomic.Bool
 	var eventProbeAttempts atomic.Int64
@@ -119,9 +122,19 @@ func TestUISimulatorFixture(t *testing.T) {
 	}
 
 	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if offline.Load() {
+		if offline.Load() || (blockMessages.Load() && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages")) {
 			http.Error(w, "synthetic network unavailable", http.StatusServiceUnavailable)
 			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/account" && holdAccount.Load() {
+			heldAccounts.Add(1)
+			for deadline := time.Now().Add(12 * time.Second); holdAccount.Load() && time.Now().Before(deadline); {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
 		}
 		if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1/devices/") && strings.HasSuffix(r.URL.Path, "/result") {
 			switch calendarResultsMode.Load() {
@@ -229,6 +242,7 @@ func TestUISimulatorFixture(t *testing.T) {
 		case "/status":
 			counts := map[string]int{}
 			counts["task_detail_reads"] = int(taskDetailReads.Load())
+			counts["held_accounts"] = int(heldAccounts.Load())
 			counts["device_event_attempts"] = int(eventProbeAttempts.Load())
 			counts["device_receipt_rebased"] = 0
 			if floor := listenerProbeFloor.Load(); floor > 0 {
@@ -253,6 +267,7 @@ func TestUISimulatorFixture(t *testing.T) {
 				"displayed_event_messages":    `SELECT count(DISTINCT m.id) FROM message_receipts mr JOIN messages m ON m.id=mr.message_id JOIN runs r ON r.id=m.source_run_id WHERE mr.user_id=$1 AND mr.stage='displayed' AND r.profile='event-v1'`,
 				"review_ready_tasks":          `SELECT count(*) FROM tasks WHERE user_id=$1 AND review_ready_at IS NOT NULL`,
 				"assistant_messages":          `SELECT count(*) FROM messages WHERE user_id=$1 AND role='assistant' AND body IS NOT NULL`,
+				"user_messages":               `SELECT count(*) FROM messages WHERE user_id=$1 AND role='user'`,
 				"precise_limits_preserved":    `SELECT count(*) FROM tasks WHERE user_id=$1 AND kind='event' AND version>1 AND max_delay_ms=119999 AND mod(extract(milliseconds FROM expires_at)::integer,1000)=123`,
 				"completed_tasks":             `SELECT count(*) FROM tasks WHERE user_id=$1 AND lifecycle_state='completed'`,
 				"active_users":                `SELECT count(*) FROM users WHERE id=$1 AND active`,
@@ -402,6 +417,8 @@ func TestUISimulatorFixture(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
 		case "/network":
 			offline.Store(body["state"] == "offline")
+			blockMessages.Store(body["state"] == "block-messages")
+			holdAccount.Store(body["state"] == "hold-account")
 			_ = json.NewEncoder(w).Encode(map[string]bool{"offline": offline.Load()})
 		case "/reply-mode":
 			interruptReply.Store(body["state"] == "interrupted")

@@ -41,7 +41,7 @@ struct ConversationDigest: View {
                 TextField("整理要求", text: $instruction, axis: .vertical)
                     .lineLimit(2...6).focused($editing).accessibilityIdentifier("digest.instruction")
                 if content.unicodeScalars.count > 500 {
-                    Text("请将要求精简到 500 字以内。").foregroundStyle(.secondary)
+                    Text("请将要求精简到 500 字以内。").foregroundStyle(AppStyle.secondaryText)
                 }
             } footer: {
                 Text("小皮会用每个对话最近 6 条消息的节选整理一份清单。只读取你选中的内容，不创建提醒或写入日历。")
@@ -59,7 +59,7 @@ struct ConversationDigest: View {
                                 Text(item.title ?? "未命名对话").foregroundStyle(.primary).lineLimit(2)
                                 if let date = item.updatedAtMs {
                                     Text(Date(timeIntervalSince1970: Double(date) / 1000), format: .dateTime.month().day().hour().minute())
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(AppStyle.secondaryText)
                                 }
                             }
                             Spacer()
@@ -75,7 +75,7 @@ struct ConversationDigest: View {
                 }
                 ListLoadFeedback(state: chat.conversationListState, isEmpty: sources.isEmpty && !chat.hasMoreConversations,
                                  retry: { more in Task { await chat.loadConversations(more: more) } }) {
-                    Text("还没有可以整理的对话。先和小皮聊几句吧。").foregroundStyle(.secondary)
+                    Text("还没有可以整理的对话。先和小皮聊几句吧。").foregroundStyle(AppStyle.secondaryText)
                 }
             } header: {
                 Text("选择 1 到 3 个对话，已选 \(selected.count) 个")

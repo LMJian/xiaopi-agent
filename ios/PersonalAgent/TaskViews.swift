@@ -188,7 +188,7 @@ struct TodayReminders: View {
                 Task { await store.load(more: more) }
             }) {
                 Text(store.cursor == nil ? "今天没有待触发的定时提醒。" : "已加载的任务中没有今日定时提醒。")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppStyle.secondaryText)
             }
             if store.cursor != nil && !store.listState.hasPageRetry {
                 Button("加载更多任务") { Task { await store.load(more: true) } }.disabled(store.listState.isLoading)
@@ -202,7 +202,6 @@ struct TasksHome: View {
     let identity: IdentityStore
     @ObservedObject var chat: ConversationStore
     let account: UUID
-    let didChangeTasks: () -> Void
     @StateObject private var store: TaskListStore
     @State private var create = false
     @State private var actions = false
@@ -211,11 +210,10 @@ struct TasksHome: View {
     @EnvironmentObject private var deviceRules: DeviceRules
     @Environment(\.scenePhase) private var scene
 
-    init(identity: IdentityStore, chat: ConversationStore, account: UUID, didChangeTasks: @escaping () -> Void) {
+    init(identity: IdentityStore, chat: ConversationStore, account: UUID) {
         self.identity = identity
         self.chat = chat
         self.account = account
-        self.didChangeTasks = didChangeTasks
         self.inbox = chat.calendarInbox
         _store = StateObject(wrappedValue: TaskListStore(identity: identity))
     }
@@ -308,7 +306,7 @@ struct TasksHome: View {
                     GoalsHome(identity: identity, chat: chat, account: account)
                 } label: { Label("长期目标", systemImage: "flag") }
                 NavigationLink {
-                    ActivityView(identity: identity, chat: chat, inbox: inbox, account: account, didChange: didChangeTasks)
+                    ActivityView(identity: identity, chat: chat, inbox: inbox, account: account, didChange: reload)
                 } label: { Label("执行动态", systemImage: "clock.arrow.circlepath") }
                 .accessibilityIdentifier("tasks.activity")
             }
@@ -318,12 +316,12 @@ struct TasksHome: View {
         }
         .sheet(isPresented: $create) {
             ReminderForm(identity: identity, chat: chat, conversation: chat.selected) {
-                Task { await store.load(); didChangeTasks() }
+                reload()
             }
         }
-        .sheet(isPresented: $actions, onDismiss: reload) { ActionCenter(chat: chat, didChangeTasks: didChangeTasks) }
+        .sheet(isPresented: $actions, onDismiss: reload) { ActionCenter(chat: chat) }
         .sheet(isPresented: Binding(get: { selectedOperation != nil }, set: { if !$0 { selectedOperation = nil } }), onDismiss: reload) {
-            ActionCenter(chat: chat, didChangeTasks: didChangeTasks, operationFilter: selectedOperation,
+            ActionCenter(chat: chat, operationFilter: selectedOperation,
                          findApproval: store.pending.contains(where: { $0.operationId == selectedOperation }))
         }
         .task(id: scene == .active ? store.status : nil) {
@@ -340,10 +338,7 @@ struct TasksHome: View {
 
     private func taskRow(_ task: ProductTask) -> some View {
         NavigationLink {
-            TaskDetail(task: task, identity: identity, chat: chat, account: account) {
-                reload()
-                didChangeTasks()
-            }
+            TaskDetail(task: task, identity: identity, chat: chat, account: account, didChange: reload)
         } label: {
             AppCard {
                 Text(task.title).font(.headline).foregroundStyle(.primary)
@@ -361,7 +356,7 @@ struct TasksHome: View {
                    let rule = task.rule, let goal = rule.conditions.first(where: { $0.kind == "health.daily_steps" })?.value,
                    let watch = deviceRules.watches.first(where: { $0.rule == rule }), let steps = deviceRules.diagnoses[watch.id]?.steps {
                     Text("今天 \(steps.formatted(.number.precision(.fractionLength(0)))) / \(goal.formatted()) 步")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 }
             }
         }.buttonStyle(.plain).accessibilityIdentifier("tasks.row." + task.id.uuidString.lowercased())
@@ -519,15 +514,15 @@ struct TaskDetail: View {
                 }
                 if let updatedAt {
                     Text((showingCache ? "缓存 · " : "已同步 · ") + updatedAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(AppStyle.secondaryText)
                 }
                 if let context = TaskChatContext(task: task, mode: "revise") {
-                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: context.conversationId, taskContext: context, didChangeTasks: didChange) } label: {
+                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: context.conversationId, taskContext: context) } label: {
                         AppCard { FeatureLabel(title: "继续处理这件事", subtitle: "保留原任务，修改后重新确认", symbol: "arrow.triangle.branch") }
                     }.buttonStyle(.plain).accessibilityIdentifier("task.continue")
                 }
                 if let context = TaskChatContext(task: task, mode: "review") {
-                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: context.conversationId, taskContext: context, didChangeTasks: didChange) } label: {
+                    NavigationLink { ChatDetail(store: chat, identity: identity, conversation: context.conversationId, taskContext: context) } label: {
                         AppCard { FeatureLabel(title: "回看任务", subtitle: "根据当前事实解释进展", symbol: "text.bubble") }
                     }.buttonStyle(.plain).accessibilityIdentifier("task.review")
                 }
@@ -545,7 +540,7 @@ struct TaskDetail: View {
                                             .font(.subheadline)
                                     }
                                 } else {
-                                    Text(ambiguousWatch).font(.subheadline).foregroundStyle(.secondary)
+                                    Text(ambiguousWatch).font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                                 }
                                 if let health = rule.conditions.first(where: { $0.kind == "health.workout.completed" || $0.kind == "health.sleep.completed" }) {
                                     Button("设置健康读取权限") { Task { await deviceRules.authorizeHealth(kind: health.kind); await reload() } }
@@ -559,7 +554,7 @@ struct TaskDetail: View {
                                 }
                             } else if task.intentState == "active" && !task.ended {
                                 Text("这台 iPhone 尚未收到对应的监听规则。")
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                                    .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                             }
                             Button("立即检查") {
                                 Task {
@@ -574,7 +569,7 @@ struct TaskDetail: View {
                 AppCard {
                     Text("有效期与设备").font(.headline)
                     LabeledContent("截止", value: date(task.expiresAtMs))
-                    if task.goalKind == "action" { Text("续办与审批共用首次确定的截止时间。").font(.caption).foregroundStyle(.secondary) }
+                    if task.goalKind == "action" { Text("续办与审批共用首次确定的截止时间。").font(.caption).foregroundStyle(AppStyle.secondaryText) }
                     LabeledContent("允许迟到", value: "\(task.maxDelayMs / 60000) 分钟")
                     if let device = task.originDeviceId {
                         LabeledContent(task.goalKind == "action" ? "最初设备" : "执行设备", value: device == identity.snapshot?.deviceID ? "当前 iPhone" : "原 iPhone")
@@ -598,10 +593,10 @@ struct TaskDetail: View {
                     Text("最近执行与结果").font(.headline)
                     if let occurrence = task.latestOccurrenceState {
                         LabeledContent("执行", value: ["claimed":"已接收", "running":"执行中", "succeeded":"已完成", "failed":"失败", "canceled":"已取消"][occurrence] ?? occurrence)
-                    } else { Text("尚无执行记录").foregroundStyle(.secondary) }
+                    } else { Text("尚无执行记录").foregroundStyle(AppStyle.secondaryText) }
                     if let run {
                         LabeledContent("运行", value: ["queued":"已排队", "running":"正在处理", "waiting_approval":"等你确认", "waiting_device":"等待原设备", "waiting_result":"等待设备结果", "retry_wait":"等待恢复", "succeeded":"处理完成", "failed":"未完成", "canceled":"已取消"][run.state] ?? "状态待确认")
-                        if let reason = run.reason, !reason.isEmpty { Text("运行说明 · " + reason).font(.footnote).foregroundStyle(.secondary) }
+                        if let reason = run.reason, !reason.isEmpty { Text("运行说明 · " + reason).font(.footnote).foregroundStyle(AppStyle.secondaryText) }
                     }
                     if let publication = task.publicationState {
                         LabeledContent("消息", value: ["pending":"等待发布", "committed":"已发布", "failed":"发布失败", "suppressed":"已停止发布"][publication] ?? publication)
@@ -644,9 +639,9 @@ struct TaskDetail: View {
         .task(id: scene) { if scene == .active { loadCache(); await reload() } }
         .onDisappear { generation = UUID() }
         .refreshable { await reload() }
-        .sheet(isPresented: $editing) { TaskEditForm(task: task, identity: identity) { Task { await reload() }; didChange() } }
+        .sheet(isPresented: $editing) { TaskEditForm(task: task, identity: identity) { Task { await taskChanged() } } }
         .sheet(isPresented: $actions, onDismiss: { Task { await reload(); didChange() } }) {
-            ActionCenter(chat: chat, didChangeTasks: didChange, operationFilter: task.operationId ?? task.detail.latestOccurrence?.operationId,
+            ActionCenter(chat: chat, operationFilter: task.operationId ?? task.detail.latestOccurrence?.operationId,
                          findApproval: task.allows("open_approval"))
         }
         .confirmationDialog("取消这项任务？", isPresented: $confirmCancel) {
@@ -723,6 +718,12 @@ struct TaskDetail: View {
         }
     }
 
+    private func taskChanged() async {
+        if task.rule != nil { Task { await deviceRules.activate() } }
+        await reload()
+        didChange()
+    }
+
     private func command(_ command: String) async {
         guard !busy else { return }
         busy = true
@@ -732,8 +733,7 @@ struct TaskDetail: View {
             _ = try await identity.productRequest("PATCH", "v1/tasks/" + task.id.uuidString.lowercased(),
                 payload: productBody(["expected_version":task.taskVersion,"command":command,"idempotency_key":key.uuidString.lowercased()]), requestID: key)
             if let id = task.detail.latestOccurrence?.approvalId { ApprovalFollowup.remove(id, identity: identity) }
-            await reload()
-            didChange()
+            await taskChanged()
         } catch { let message = productErrorText(error); if (error as? IdentityError)?.status == 409 { await reload() }; self.error = message }
     }
 
@@ -799,12 +799,12 @@ private struct TaskEditForm: View {
                     Stepper("允许迟到 \(delay) 分钟", value: $delay, in: 1...max(1, Int(task.maxDelayMs / 60000)))
                         .disabled(task.maxDelayMs < 60000)
                     Text("可以修改提醒内容，或缩短有效期与迟到窗口。条件变更需要重新确认新的提醒。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                 }
                 Button("保存修改") { Task { await save() } }
                     .disabled(saving || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                               (reschedule && (first >= expiry || !ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays))))
-                if let error { Text(error).foregroundStyle(.secondary) }
+                if let error { Text(error).foregroundStyle(AppStyle.secondaryText) }
             }
             .navigationTitle("编辑提醒").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(saving) } }
@@ -953,12 +953,12 @@ private struct TaskTimelineView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 PageHeading(title: "任务时间线", subtitle: "批准、实际结果、发布与展示分别记录。")
-                if let date = store.updatedAt { Text("缓存更新时间 " + date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary) }
+                if let date = store.updatedAt { Text("缓存更新时间 " + date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(AppStyle.secondaryText) }
                 ForEach(store.items) { item in
                     AppCard {
                         Text(item.title).font(.headline)
                         Text(Date(timeIntervalSince1970: Double(item.recordedAtMs) / 1000).formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(AppStyle.secondaryText)
                         if item.known, let message = item.resultMessageId {
                             let conversation = task.detail.conversationId
                             NavigationLink("查看仍可见的结果") {
@@ -967,7 +967,7 @@ private struct TaskTimelineView: View {
                         }
                     }.accessibilityIdentifier("timeline.event.\(item.seq)")
                 }
-                if store.items.isEmpty && !store.loading { Text("暂无时间线记录").foregroundStyle(.secondary) }
+                if store.items.isEmpty && !store.loading { Text("暂无时间线记录").foregroundStyle(AppStyle.secondaryText) }
                 if store.loading { ProgressView() }
                 if store.more { Button("加载更多记录") { Task { await store.load(more: true) } } }
                 if let error = store.error { InlineNotice(text: error) }

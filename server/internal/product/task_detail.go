@@ -105,7 +105,7 @@ func projectTaskDetail(t Task, raw []byte) (*TaskDetail, error) {
 	case operation == "executing":
 		d.Stage = "working"
 		return d, nil
-	case facts.CanPublish && (retryReminder || t.Goal == "action" && t.Intent == "active" && t.Lifecycle == "completed" && operation == "succeeded"):
+	case facts.CanPublish && (retryReminder || t.Goal == "action" && terminal && t.Intent == "active" && t.Lifecycle == "completed" && operation == "succeeded"):
 		d.Stage = "publication_failed"
 		d.Actions = append(d.Actions, "retry_publication")
 		return d, nil

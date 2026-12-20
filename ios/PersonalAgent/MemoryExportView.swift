@@ -20,7 +20,7 @@ struct MemoryExportView: View {
             VStack(alignment: .leading, spacing: 16) {
                 PageHeading(title: "导出已确认记忆", subtitle: memoryIDs.isEmpty ? "全部当前已确认内容" : "已选择 \(memoryIDs.count) 条")
                 Text("生成导出时的 Markdown 副本，最多100条、256KiB。记忆内容可能包含个人信息，之后的更改或撤销不会同步到已有副本。")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 Toggle("确认生成这些已确认记忆的副本", isOn: $confirmed).accessibilityIdentifier("export.confirm")
                 Button("生成预览") { Task { await download() } }.disabled(!confirmed || loading)
                     .accessibilityIdentifier("export.generate")
@@ -31,7 +31,7 @@ struct MemoryExportView: View {
                         .accessibilityIdentifier("export.preview")
                     Button("打开系统分享面板") { share() }.accessibilityIdentifier("export.share")
                     Text("分享结束或取消后会清除本机临时副本。副本24小时后不可分享，回到前台时清理。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(AppStyle.secondaryText)
                 }
                 if let error { InlineNotice(text: error) }
             }.padding(20)

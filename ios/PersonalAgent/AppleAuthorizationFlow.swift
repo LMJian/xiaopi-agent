@@ -120,13 +120,13 @@ struct AppleAccountStatus: View {
         VStack(alignment: .leading, spacing: 12) {
             if let profile {
                 Label("已连接 Apple 账号", systemImage: "checkmark.shield")
-                if let email = profile.email { Text(email).font(.footnote).foregroundStyle(.secondary) }
+                if let email = profile.email { Text(email).font(.footnote).foregroundStyle(AppStyle.secondaryText) }
             } else if error == nil {
                 ProgressView("正在读取账号")
             } else {
                 Button("重试读取") { Task { await load() } }
             }
-            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+            if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
         }
         .task { await load() }
     }

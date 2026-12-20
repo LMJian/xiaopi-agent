@@ -108,7 +108,11 @@ func (s *Service) maintain(ctx context.Context) error {
 				`UPDATE task_occurrences o SET state='failed' FROM runs r LEFT JOIN prepared_outputs p ON p.run_id=r.id
       WHERE o.user_id=$1 AND o.run_id=r.id AND o.state='running'
       AND (r.state IN ('failed','canceled') OR (r.state='succeeded' AND p.state IN ('suppressed','failed')))`,
-				`UPDATE tasks t SET active_run_id=NULL FROM task_occurrences o WHERE t.user_id=$1 AND t.active_run_id=o.run_id AND o.state='failed'`,
+				`UPDATE tasks t SET active_run_id=NULL FROM task_occurrences o
+              JOIN runs r ON r.id=o.run_id LEFT JOIN prepared_outputs p ON p.run_id=r.id
+              WHERE t.user_id=$1 AND t.id=o.task_id AND t.active_run_id=o.run_id AND (o.state='failed'
+                OR (o.state='succeeded' AND t.goal_kind='action' AND t.lifecycle_state='completed'
+                  AND (r.state IN ('failed','canceled') OR p.state IN ('failed','suppressed'))))`,
 				`UPDATE tasks SET lifecycle_state='expired',version=version+1 WHERE user_id=$1 AND lifecycle_state='open' AND expires_at<=now()`,
 			} {
 				if _, err := tx.Exec(ctx, q, owner); err != nil {

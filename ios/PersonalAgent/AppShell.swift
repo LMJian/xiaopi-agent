@@ -6,6 +6,7 @@ struct MainAppTabs: View {
     @ObservedObject var probe: CapabilityProbe
     let identity: IdentityStore
     let account: IdentitySnapshot
+    let syncingAccount: Bool
     let logout: () -> Void
     let deleteAccount: () -> Void
     @State private var tab = 0
@@ -13,20 +14,18 @@ struct MainAppTabs: View {
     var body: some View {
         TabView(selection: $tab) {
             NavigationStack {
-                ChatHome(chat: chat, identity: identity,
-                         didChangeTasks: { Task { await probe.deviceRules.activate() } })
+                ChatHome(chat: chat, identity: identity)
             }
             .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right") }.tag(0)
             NavigationStack {
-                TasksHome(identity: identity, chat: chat, account: account.userID,
-                          didChangeTasks: { Task { await probe.deviceRules.activate() } })
+                TasksHome(identity: identity, chat: chat, account: account.userID)
             }
             .tabItem { Label("任务", systemImage: "checkmark.square") }.tag(1)
             NavigationStack { SuggestionsHome(identity: identity, chat: chat) }
                 .tabItem { Label("建议", systemImage: "sparkles") }.tag(2)
             NavigationStack {
                 ProfileHome(identity: identity, probe: probe, chat: chat, account: account,
-                            logout: logout, deleteAccount: deleteAccount)
+                            syncingAccount: syncingAccount, logout: logout, deleteAccount: deleteAccount)
             }
             .tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
         }
@@ -39,8 +38,7 @@ struct MainAppTabs: View {
                     case .message(let message):
                         NotificationConversation(store: chat, identity: identity, target: message)
                     case .approval(let reminder):
-                        ApprovalFollowupView(reminder: reminder, identity: identity, inbox: chat.calendarInbox,
-                                             didChangeTasks: { Task { await probe.deviceRules.activate() } })
+                        ApprovalFollowupView(reminder: reminder, identity: identity, inbox: chat.calendarInbox)
                     }
                 }
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { probe.notificationTarget = nil } } }
@@ -55,6 +53,7 @@ struct ProfileHome: View {
     @ObservedObject var probe: CapabilityProbe
     @ObservedObject var chat: ConversationStore
     let account: IdentitySnapshot
+    let syncingAccount: Bool
     let logout: () -> Void
     let deleteAccount: () -> Void
     @State private var confirmLogout = false
@@ -105,14 +104,16 @@ struct ProfileHome: View {
             Section("当前连接") {
                 Text(identity.address).textSelection(.enabled)
                 Text("切换服务时，请先退出，再使用新的服务地址登录。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(AppStyle.secondaryText)
             }
             Section("Apple 账号") {
                 AppleAccountStatus(identity: identity)
             }
             Section("账号") {
+                if syncingAccount { ProgressView("正在同步账号") }
                 Button("退出登录") { confirmLogout = true }
                 Button("删除账号与数据", role: .destructive, action: deleteAccount)
+                    .disabled(syncingAccount)
             }
         }
         .navigationTitle("账号与连接")
@@ -129,7 +130,7 @@ struct ProfileHome: View {
                     LabeledContent("原设备", value: device.uuidString).textSelection(.enabled)
                 }
                 Button("重新同步对话") { Task { await chat.flush(); await chat.refreshList() } }
-                if let error = chat.error { Text(error).foregroundStyle(.secondary) }
+                if let error = chat.error { Text(error).foregroundStyle(AppStyle.secondaryText) }
             }
             Section {
                 NavigationLink("端侧能力测试") { CapabilityView(probe: probe) }
@@ -153,7 +154,7 @@ private struct NotificationSettings: View {
             Section("日历") {
                 Button("查看审批与原设备操作") { actions = true }
                 Text("写入前会核对操作参数，并在原 iPhone 前台获取系统权限。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(AppStyle.secondaryText)
             }
             Section("结果通知") {
                 LabeledContent("App 通知设置", value: probe.businessNotifications ? "已开启" : "已关闭")
@@ -164,10 +165,10 @@ private struct NotificationSettings: View {
                     }
                 }
                 Text("审批中的「1 分钟后提醒我」只在这台 iPhone 上提醒，沿用主动建议里的静默时段，不会开启结果推送。关闭结果通知会同时清除已安排的审批提醒。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(AppStyle.secondaryText)
             }
         }
         .navigationTitle("日历与通知")
-        .sheet(isPresented: $actions) { ActionCenter(chat: chat, didChangeTasks: { Task { await probe.deviceRules.activate() } }) }
+        .sheet(isPresented: $actions) { ActionCenter(chat: chat) }
     }
 }

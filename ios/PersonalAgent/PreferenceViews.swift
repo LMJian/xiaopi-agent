@@ -82,6 +82,16 @@ struct SuggestionsHome: View {
                 .labelStyle(.iconOnly).disabled(listState.isLoading)
         }
         .task(id: scene) { if scene == .active { await load() } }
+        .onReceive(NotificationCenter.default.publisher(for: .xiaopiSourcesChanged)) { note in
+            guard let change = note.object as? SourceInvalidation, change.account == identity.snapshot?.userID,
+                  let conversation = change.conversation else { return }
+            // Invalidate the outstanding page before a late response can restore erased text.
+            listRequest = UUID()
+            items.removeAll { $0.conversationId == conversation }
+            cursor = nil
+            listState = .idle
+            if scene == .active { Task { await load() } }
+        }
         .refreshable { await load() }
     }
 

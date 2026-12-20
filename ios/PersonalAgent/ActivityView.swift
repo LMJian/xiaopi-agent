@@ -116,7 +116,7 @@ struct ActivityView: View {
             if scene == .active { Task { await load() } }
         }
         .sheet(item: $action, onDismiss: { Task { await load() } }) { item in
-            ActionCenter(chat: chat, didChangeTasks: didChange, operationFilter: item.operationId,
+            ActionCenter(chat: chat, operationFilter: item.operationId,
                          findApproval: item.state == "waiting_approval")
         }
     }
@@ -141,7 +141,7 @@ struct ActivityView: View {
             Text(item.title).font(.headline)
             Text(item.state == "unknown" ? item.status : (localRecord(item)?.statusText ?? item.status)).font(.subheadline)
             Text(Date(timeIntervalSince1970: Double(item.createdAtMs) / 1000), format: .dateTime.month().day().hour().minute())
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(AppStyle.secondaryText)
         }
         .padding(.vertical, 4)
     }

@@ -154,6 +154,44 @@ func TestNextMessageMemoryReferencesRespectVersionAndVisibility(t *testing.T) {
 	}
 }
 
+func TestNextTopicDisputedCalendarExcludedBeforePublication(t *testing.T) {
+	ctx, s, user, device := fixture(t)
+	task := nextCompletedCalendar(t, s, user, device)
+	topic, err := s.SetTopic(ctx, user, topicKey, TopicSettings{Enabled: true, Zone: "UTC", Cooldown: 7200, Scopes: []string{"tasks.completed"}})
+	check(t, err)
+	preview, err := s.PreviewTopic(ctx, user)
+	check(t, err)
+	if preview.CompletedTasks != 1 || preview.Reason != "eligible" {
+		t.Fatal("successful calendar task missing from the preview")
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE topic_settings SET next_due=now()-interval '1 second' WHERE task_id=$1`, topic.ID)
+	check(t, err)
+	check(t, s.scheduleTopic(ctx, user.UserID, topic.ID))
+	work(t, ctx, s, "agent-shared", s.Proactive)
+	_, err = s.pool.Exec(ctx, `UPDATE jobs SET available_at=now()-interval '1 second' WHERE state='queued'
+		AND run_id=(SELECT active_run_id FROM tasks WHERE id=$1)`, topic.ID)
+	check(t, err)
+	work(t, ctx, s, "agent-shared", s.Proactive)
+
+	// The original phone disputes the only fact after review but before publication.
+	var command, digest string
+	check(t, s.pool.QueryRow(ctx, `SELECT c.id::text,o.arguments_digest FROM device_commands c
+		JOIN tool_operations o ON o.id=c.operation_id WHERE c.operation_id=$1`, *task.OperationID).Scan(&command, &digest))
+	op, err := s.Result(ctx, device, command, CommandResult{Operation: *task.OperationID, Digest: digest,
+		State: "failed", Result: Object{"status": "failed"}, Key: id()})
+	check(t, err)
+	if !op.Disputed {
+		t.Fatal("conflicting receipt did not mark the calendar task disputed")
+	}
+	work(t, ctx, s, "control", s.Publish)
+	preview, err = s.PreviewTopic(ctx, user)
+	check(t, err)
+	if preview.Reason != "no_evidence" || preview.CompletedTasks != 0 ||
+		acceptanceCount(t, ctx, s, `SELECT count(*) FROM candidates WHERE task_id=$1 AND state='suppressed'`, topic.ID) != 1 {
+		t.Fatal("disputed calendar result remained eligible for a suggestion")
+	}
+}
+
 func TestNextTopicPreviewAndPublishedMemoryReferences(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	preview := func(reason string, tasks, preferences int) TopicPreview {

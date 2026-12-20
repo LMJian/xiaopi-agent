@@ -590,15 +590,13 @@ struct ActionCenter: View {
     @State private var resolutionSaved = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var chat: ConversationStore
-    let didChangeTasks: () -> Void
     let operationFilter: UUID?
     let findApproval: Bool
 
-    init(chat: ConversationStore, didChangeTasks: @escaping () -> Void, operationFilter: UUID? = nil,
+    init(chat: ConversationStore, operationFilter: UUID? = nil,
          findApproval: Bool = false) {
         self.findApproval = findApproval
         self.chat = chat
-        self.didChangeTasks = didChangeTasks
         self.operationFilter = operationFilter
         self.inbox = chat.calendarInbox
     }
@@ -610,7 +608,7 @@ struct ActionCenter: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title)
                         if let event = item.arguments { Text(event.start, style: .date).font(.caption) }
-                        Text(item.deadlineText).font(.caption).foregroundStyle(.secondary)
+                        Text(item.deadlineText).font(.caption).foregroundStyle(AppStyle.secondaryText)
                         if let id = item.originDeviceId {
                             Text("设备 " + id.uuidString.prefix(8)).font(.caption)
                         }
@@ -650,7 +648,7 @@ struct ActionCenter: View {
                 ForEach(records.filter { !reviewIDs.contains($0.command.operationId) }) { item in
                     VStack(alignment: .leading) {
                         Text(item.command.arguments.title)
-                        Text(item.statusText).font(.caption).foregroundStyle(.secondary)
+                        Text(item.statusText).font(.caption).foregroundStyle(AppStyle.secondaryText)
                         if let link = item.link, inbox.canManage(item) {
                             Text(link.payload.dateSummary).font(.subheadline)
                             CalendarManageButton(item: item, link: link, inbox: inbox)
@@ -664,7 +662,7 @@ struct ActionCenter: View {
                         VStack(alignment: .leading, spacing: 6) {
                             CalendarReconciliationTitle(item: item)
                             if let record = records.first(where: { $0.command.operationId == item.id }) {
-                                Text(record.statusText).font(.caption).foregroundStyle(.secondary)
+                                Text(record.statusText).font(.caption).foregroundStyle(AppStyle.secondaryText)
                             }
                             Text(item.fact.disputed ? "设备结果与已登记结果冲突" : "日历写入结果不明确")
                             if item.fact.resultProvenance == "user_confirmed" { Text("来源为用户核对").font(.caption) }
@@ -687,7 +685,7 @@ struct ActionCenter: View {
                 }
             }
             if resolutionSaved { InlineNotice(text: "已登记核对结果。", symbol: "checkmark.circle") }
-            if let error = inbox.error { Text(error).foregroundStyle(.secondary) }
+            if let error = inbox.error { Text(error).foregroundStyle(AppStyle.secondaryText) }
         }
     }
 
@@ -707,9 +705,7 @@ struct ActionCenter: View {
                     }
                 } else if let reminder = item.reminder {
                     ReminderForm(approval: reminder) { edited in
-                        let saved = await inbox.decide(item, allow: true, reminder: edited)
-                        if saved { didChangeTasks() }
-                        return saved
+                        await inbox.decide(item, allow: true, reminder: edited)
                     }
                 }
             }
@@ -785,7 +781,7 @@ private struct CalendarManagementAccess: View {
     private var permissionCard: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("仅添加日程也能写入。如需之后在小皮改期或撤销，请先允许完整日历访问。")
-                .font(.subheadline).foregroundStyle(.secondary)
+                .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
             Button("允许后续改期与撤销") {
                 Task {
                     await inbox.requestCalendarManagement()
@@ -850,7 +846,7 @@ private struct CalendarChangeSheet: View {
                         end.addTimeInterval(1800)
                     }
                     if end <= start || end.timeIntervalSince(start) > 86_400 {
-                        Text("结束时间应晚于开始时间，时长不能超过 24 小时。").foregroundStyle(.secondary)
+                        Text("结束时间应晚于开始时间，时长不能超过 24 小时。").foregroundStyle(AppStyle.secondaryText)
                     }
                     Button("预览改期") { removing = false; confirming = true }
                         .disabled(next == payload || end <= start || end.timeIntervalSince(start) > 86_400)
@@ -904,7 +900,7 @@ struct CalendarApprovalEditor: View {
                 DatePicker("开始时间", selection: $start)
                 DatePicker("结束时间", selection: $end)
                 LabeledContent("时区", value: event.timeZone)
-                if failed { Text("审批暂未提交，请刷新后再试。").foregroundStyle(.secondary) }
+                if failed { Text("审批暂未提交，请刷新后再试。").foregroundStyle(AppStyle.secondaryText) }
             }
             .environment(\.timeZone, event.zone)
             .navigationTitle("编辑日程")
@@ -1088,7 +1084,7 @@ struct CalendarDraftEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                if !draft.needs.isEmpty { Text("请补齐或检查" + draft.needs).foregroundStyle(.secondary) }
+                if !draft.needs.isEmpty { Text("请补齐或检查" + draft.needs).foregroundStyle(AppStyle.secondaryText) }
                 TextField("日程标题", text: $title)
                 DatePicker("开始日期和时间", selection: $start).accessibilityIdentifier("calendar.draft.start")
                 DatePicker("结束日期和时间", selection: $end).accessibilityIdentifier("calendar.draft.end")
@@ -1118,7 +1114,6 @@ struct ConversationActionCard: View {
     @ObservedObject var inbox: CalendarInbox
     let identity: IdentityStore
     let refresh: () async -> Void
-    let didChangeTasks: () -> Void
     @State private var editing = false
     @State private var resolving = false
     @State private var touched = false
@@ -1156,11 +1151,11 @@ struct ConversationActionCard: View {
                 Text(record?.link?.payload.dateSummary ?? event.dateSummary).font(.subheadline)
             } else if let reminder = approval.reminder {
                 Text(reminder.conditions).font(.subheadline)
-                Text("提醒有效至 " + reminder.expires.formatted()).font(.caption).foregroundStyle(.secondary)
+                Text("提醒有效至 " + reminder.expires.formatted()).font(.caption).foregroundStyle(AppStyle.secondaryText)
             }
             Text(status).font(.subheadline).accessibilityIdentifier("chat.action.status")
             if canConfirm && approval.supported {
-                Text(approval.deadlineText).font(.subheadline).foregroundStyle(.secondary)
+                Text(approval.deadlineText).font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 if approval.reminder != nil {
                     Button("确认或编辑提醒") { editing = true }.buttonStyle(.borderedProminent)
                 } else {
@@ -1197,7 +1192,7 @@ struct ConversationActionCard: View {
                 }
             } else if let record, ["claiming", "started", "unconfirmed"].contains(record.state),
                       operation.state == "ready" || operation.state == "executing" {
-                Text("请先检查系统日历，再刷新这项操作。").font(.caption).foregroundStyle(.secondary)
+                Text("请先检查系统日历，再刷新这项操作。").font(.caption).foregroundStyle(AppStyle.secondaryText)
                 Button("刷新日程状态") { Task { await refresh() } }
             }
             if inbox.busy && touched { ProgressView() }
@@ -1221,7 +1216,6 @@ struct ConversationActionCard: View {
     private func decide(allow: Bool, edited: CalendarPayload? = nil, reminder: [String: Any]? = nil) async -> Bool {
         touched = true
         let saved = await inbox.decide(approval, allow: allow, edited: edited, reminder: reminder, reloadInbox: false)
-        if saved, approval.reminder != nil { didChangeTasks() }
         await refresh()
         return saved
     }
@@ -1231,7 +1225,6 @@ struct ApprovalFollowupView: View {
     let reminder: ApprovalFollowup
     let identity: IdentityStore
     let inbox: CalendarInbox
-    let didChangeTasks: () -> Void
     @Environment(\.scenePhase) private var scene
     @State private var action: ConversationAction?
     @State private var unavailable: String?
@@ -1240,7 +1233,7 @@ struct ApprovalFollowupView: View {
     var body: some View {
         ScrollView {
             if let action {
-                ConversationActionCard(action: action, inbox: inbox, identity: identity, refresh: reload, didChangeTasks: didChangeTasks)
+                ConversationActionCard(action: action, inbox: inbox, identity: identity, refresh: reload)
                     .padding(20)
             } else if let unavailable {
                 InlineNotice(text: unavailable).padding()
@@ -1362,7 +1355,7 @@ struct CalendarAvailabilitySheet: View {
                     Text(todayFor == nil
                          ? "小皮只在本机读取明日的日程时间。选定空档并填写标题后，可把 30 分钟的草稿带入对话。"
                          : "日历和步数仅在本机读取。选定空档并填写标题后，可把 30 分钟的草稿带入对话。")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppStyle.secondaryText)
                 }
                 if let selected {
                     Section("准备日程") {
@@ -1403,7 +1396,7 @@ struct CalendarAvailabilitySheet: View {
                 case .loaded(let slots, let upcoming):
                     if todayFor != nil {
                         Section("接下来的日程") {
-                            if upcoming.isEmpty { Text("今天没有后续日程。").foregroundStyle(.secondary) }
+                            if upcoming.isEmpty { Text("今天没有后续日程。").foregroundStyle(AppStyle.secondaryText) }
                             ForEach(upcoming.indices, id: \.self) { Text(upcoming[$0]) }
                         }
                     }

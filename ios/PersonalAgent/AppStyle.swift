@@ -6,7 +6,7 @@ enum AppStyle {
     static let background = Color(uiColor: .systemGroupedBackground)
     static let surface = Color(uiColor: .secondarySystemGroupedBackground)
     static let accent = Color.accentColor
-    static let sendFill = Color(uiColor: UIColor { traits in
+    static let actionFill = Color(uiColor: UIColor { traits in
         if traits.accessibilityContrast == .high { return UIColor.label.resolvedColor(with: traits) }
         return traits.userInterfaceStyle == .dark
             ? UIColor(red: 117/255, green: 183/255, blue: 1, alpha: 1)

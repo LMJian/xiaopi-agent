@@ -4,11 +4,68 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"personal-agent/server/internal/fault"
 )
+
+func TestNextReplyRecoveryUsesCurrentInputAndMemory(t *testing.T) {
+	for _, cause := range []string{"history", "memory"} {
+		t.Run(cause, func(t *testing.T) {
+			ctx, s, user, _ := fixture(t)
+			memory, _, _ := nextConfirmedMemory(t, s, user, "espresso")
+			c, err := s.CreateConversation(ctx, user, id())
+			check(t, err)
+			failed, err := s.Post(ctx, user, c.ID, PostMessage{ClientID: id(), Content: "first question"})
+			check(t, err)
+			lease, err := s.runtime.Claim(ctx, "agent-shared")
+			check(t, err)
+			if lease == nil || lease.RunID != failed.RunID {
+				t.Fatal("expected question to be claimed")
+			}
+			check(t, s.runtime.Finish(ctx, *lease, nil, errors.New("interrupted")))
+			unpublished, err := s.Post(ctx, user, c.ID, PostMessage{ClientID: id(), Content: "second question"})
+			check(t, err)
+			work(t, ctx, s, "agent-shared", s.Main)
+			_, err = s.pool.Exec(ctx, `UPDATE prepared_outputs SET state='failed' WHERE run_id=$1`, unpublished.RunID)
+			check(t, err)
+
+			assertRecovery := func(first, second string) Object {
+				t.Helper()
+				snapshot, err := s.Snapshot(ctx, user, c.ID, "", "")
+				check(t, err)
+				runs := snapshot["runs"].([]Object)
+				if len(runs) != 2 || runs[0]["recovery"] != second || runs[1]["recovery"] != first {
+					t.Fatalf("expected recovery %s then %s, got %v", first, second, runs)
+				}
+				return snapshot
+			}
+			page := assertRecovery("retry_reply", "retry_publication")
+			if cause == "history" {
+				_, err = s.ClearHistory(ctx, user, c.ID, DeleteHistory{Version: page["context_version"].(int64), Through: page["snapshot_seq"].(int64), Key: id()})
+				check(t, err)
+			} else {
+				// Editing even an unrelated preference advances the epoch checked by RetryReply.
+				edit := UpdateMemory{Key: id(), Version: memory.Version, Content: "tea"}
+				_, err = s.MutateMemory(ctx, user, strings.ToUpper(memory.ID), edit, false)
+				check(t, err)
+				replay, err := s.MutateMemory(ctx, user, memory.ID, edit, false)
+				check(t, err)
+				if m := replay.(Memory); m.Content != edit.Content || m.Version != memory.Version+1 {
+					t.Fatal("memory edit did not replay across UUID cases")
+				}
+			}
+			assertRecovery("none", "none")
+			for _, run := range []string{failed.RunID, unpublished.RunID} {
+				if _, err := s.RetryReply(ctx, user, c.ID, run); !errors.Is(err, fault.NotFound) {
+					t.Fatalf("retry should reject stale context: %v", err)
+				}
+			}
+		})
+	}
+}
 
 func TestNextFailedReplyInvalidation(t *testing.T) {
 	for _, cause := range []string{"history", "memory", "deadline"} {

@@ -165,7 +165,7 @@ struct MemoryPanel: View {
                 }.pickerStyle(.segmented)
                 if profile {
                     Text("按主题整理你已确认的偏好。分组只在本机显示。")
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                     profileTopics(visible)
                 } else {
                     allMemories(visible)
@@ -174,7 +174,7 @@ struct MemoryPanel: View {
                     AppEmptyState(title: "从你的偏好开始", explanation: "告诉小皮你喜欢怎样的安排，候选偏好会在这里等你确认。", symbol: "brain")
                 } else if !items.isEmpty && visible.isEmpty {
                     Text(cursor == nil ? "没有找到相关偏好。" : "已加载的记忆中没有相关偏好，可继续加载。")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppStyle.secondaryText)
                 }
                 if loading { ProgressView().frame(maxWidth: .infinity) }
                 if cursor != nil { Button("加载更多记忆") { Task { await load(more: true) } } }
@@ -209,7 +209,7 @@ struct MemoryPanel: View {
                 NavigationStack {
                     Form {
                         if item.confirmed {
-                            Section("修改前") { Text(item.content).foregroundStyle(.secondary) }
+                            Section("修改前") { Text(item.content).foregroundStyle(AppStyle.secondaryText) }
                         }
                         Section(item.confirmed ? "修改后" : "偏好内容") {
                             TextEditor(text: $text).frame(minHeight: 130)
@@ -222,7 +222,7 @@ struct MemoryPanel: View {
                                 Task { if await mutate(item, content: content) { edit = nil } }
                             }
                             .disabled(saving || editConflict || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            if let error { Text(error).foregroundStyle(.secondary) }
+                            if let error { Text(error).foregroundStyle(AppStyle.secondaryText) }
                         }
                     }
                     .navigationTitle("编辑记忆").navigationBarTitleDisplayMode(.inline)
@@ -329,7 +329,7 @@ private struct MemorySourcePanel: View {
                                 NavigationLink("联网查看原始消息") {
                                     SourceMessageView(identity: identity, chat: chat, account: account, conversation: conversation, message: message, sourceMemory: memory.id, sourceVersion: snapshot.memoryVersion)
                                 }
-                            } else { Text("原始来源当前不可访问。").foregroundStyle(.secondary) }
+                            } else { Text("原始来源当前不可访问。").foregroundStyle(AppStyle.secondaryText) }
                         }
                     }
                 } else if let error { InlineNotice(text: error) } else { ProgressView() }
@@ -442,7 +442,7 @@ struct MemoryReferencesView: View {
                 ForEach(references.items, id: \.memoryId) { item in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(verbatim: item.content)
-                        Text("版本 \(item.memoryVersion)").font(.caption).foregroundStyle(.secondary)
+                        Text("版本 \(item.memoryVersion)").font(.caption).foregroundStyle(AppStyle.secondaryText)
                     }
                 }
                 if references.hasUnavailable {
@@ -507,7 +507,7 @@ private struct TopicPreviewView: View {
                 Section("任务回顾未启用") {
                     Text("示例：完成了两项任务，可以回顾哪一项最有帮助。")
                         .accessibilityIdentifier("topic.preview.example")
-                    Text("这是虚构示例，没有读取你的任务或偏好。").foregroundStyle(.secondary)
+                    Text("这是虚构示例，没有读取你的任务或偏好。").foregroundStyle(AppStyle.secondaryText)
                 }
             } else {
                 Section("按已保存的规则检查") {
@@ -522,7 +522,7 @@ private struct TopicPreviewView: View {
             }
             Section {
                 Text("试运行只检查已保存的规则，不生成或发送建议，也不会改变检查时间。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(AppStyle.secondaryText)
             }
         }
         .navigationTitle("任务回顾试运行").navigationBarTitleDisplayMode(.inline)
@@ -572,7 +572,7 @@ struct TopicPanel: View {
             }
             Button(enabled ? "确认并保存授权" : "保存关闭设置") { Task { await save() } }
                 .disabled(version == nil || saving || (enabled && !tasks && !memories))
-            if let message { Text(message).foregroundStyle(.secondary) }
+            if let message { Text(message).foregroundStyle(AppStyle.secondaryText) }
             NavigationLink("试运行已保存的规则") { TopicPreviewView(identity: identity) }
                 .accessibilityIdentifier("topic.preview")
         }
@@ -624,6 +624,7 @@ struct TopicPanel: View {
 }
 
 struct ScheduleFields: View {
+    @ScaledMetric(relativeTo: .body) private var dayWidth: CGFloat = 76
     @Binding var first: Date
     @Binding var zone: String
     @Binding var recurrence: ReminderRecurrence
@@ -638,31 +639,44 @@ struct ScheduleFields: View {
             ForEach(ReminderRecurrence.allCases) { Text($0.title).tag($0) }
         }.accessibilityIdentifier("task.schedule.recurrence")
         if recurrence == .weekly {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 70))]) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: dayWidth))], spacing: 10) {
                 ForEach(1...7, id: \.self) { day in
+                    let selected = weekDays.contains(day)
+                    let title = "周" + ReminderSchedule.dayNames[day - 1]
                     Button {
                         if !weekDays.insert(day).inserted { weekDays.remove(day) }
                     } label: {
-                        Text("周" + ReminderSchedule.dayNames[day - 1]).frame(maxWidth: .infinity, minHeight: 36)
+                        HStack(spacing: 4) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            Text(title)
+                        }
+                        .foregroundStyle(selected ? Color(uiColor: .systemBackground) : .primary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(selected ? AppStyle.actionFill : AppStyle.background, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .tint(weekDays.contains(day) ? .accentColor : .secondary)
-                    .accessibilityAddTraits(weekDays.contains(day) ? .isSelected : [])
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("task.schedule.day.\(day)")
                 }
             }
         }
-        TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
-            .accessibilityIdentifier("task.schedule.timeZone")
+        LabeledContent("时区") {
+            TextField("时区", text: $zone)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .multilineTextAlignment(.trailing)
+                .accessibilityIdentifier("task.schedule.timeZone")
+        }
         if recurrence == .weekly {
             if !Self.valid(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays) {
-                Text("请至少选择一天，并让首次提醒落在选中的星期。").font(.footnote).foregroundStyle(.secondary)
+                Text("请至少选择一天，并让首次提醒落在选中的星期。").font(.footnote).foregroundStyle(AppStyle.secondaryText)
             } else {
-                Text(preview).font(.subheadline).foregroundStyle(.secondary)
+                Text(preview).font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                     .accessibilityIdentifier("task.schedule.preview")
             }
         } else if recurrence == .weekdays && !Self.valid(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays) {
-            Text("首次提醒请选择未来的工作日。").font(.footnote).foregroundStyle(.secondary)
+            Text("首次提醒请选择未来的工作日。").font(.footnote).foregroundStyle(AppStyle.secondaryText)
         }
     }
 
@@ -791,7 +805,7 @@ struct ReminderForm: View {
     @State private var error: String?
 
     init(identity: IdentityStore, chat: ConversationStore, conversation: UUID?, suggestedBy: GoalReminderDraft? = nil,
-         didSave: @escaping () -> Void) {
+         didSave: @escaping () -> Void = {}) {
         self.identity = identity
         self.chat = chat
         self.suggestedBy = suggestedBy
@@ -854,7 +868,7 @@ struct ReminderForm: View {
                 Section("什么时候提醒") {
                     if suggestedBy != nil {
                         Text("选择提醒时间，确认后才会创建。提醒独立保留，不会自动关联目标。")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                            .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                     } else if approve == nil {
                         Picker("触发方式", selection: $trigger) {
                             ForEach(Trigger.allCases) { Text($0.title).tag($0) }
@@ -869,7 +883,7 @@ struct ReminderForm: View {
                             Text("公司").tag(ReminderPlace.work)
                         }.accessibilityIdentifier("task.departure.place")
                         Text("离开选定地点附近时提醒，同一条提醒在 10 分钟内只触发一次。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                     case .workout:
                         Picker("训练类型", selection: $workout) {
                             Text("所有训练").tag("any")
@@ -878,7 +892,7 @@ struct ReminderForm: View {
                             Text("骑行").tag("cycling")
                         }.accessibilityIdentifier("task.workout")
                     case .sleep:
-                        Text("读取到已结束的主睡眠后提醒，每天最多一次。").foregroundStyle(.secondary)
+                        Text("读取到已结束的主睡眠后提醒，每天最多一次。").foregroundStyle(AppStyle.secondaryText)
                     case .conditions:
                         Toggle("当天步数", isOn: $useSteps)
                         if useSteps {
@@ -896,7 +910,7 @@ struct ReminderForm: View {
                 }
                 if let kind = trigger.healthKind {
                     Section("在这台 iPhone 上检查") {
-                        Text("小皮在本机判断是否完成。").font(.footnote).foregroundStyle(.secondary)
+                        Text("小皮在本机判断是否完成。").font(.footnote).foregroundStyle(AppStyle.secondaryText)
                         Button("设置健康读取权限") { Task { await deviceRules.authorizeHealth(kind: kind) } }
                     }
                 }
@@ -909,7 +923,7 @@ struct ReminderForm: View {
                     Section("在这台 iPhone 上检查") {
                         if useSteps {
                             Text(stepPreview ?? "这条提醒需要读取当天累计步数。")
-                                .font(.footnote).foregroundStyle(.secondary)
+                                .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                             Button("设置步数权限") {
                                 checking = true
                                 Task {
@@ -998,11 +1012,21 @@ struct ReminderForm: View {
                                "conditions":conditions,"emit":["kind":"once_per_window","on_new_subscription":trigger == .conditions ? "recheck" : "future_only"]]
         }
         if let approve {
-            if await approve(payload) { dismiss() }
-            else { error = "暂未确认提醒，请检查状态后重试。" }
-            return
+            guard await approve(payload) else {
+                error = "暂未确认提醒，请检查状态后重试。"
+                return
+            }
+        } else {
+            guard await create(payload) else { return }
         }
-        guard let identity, let chat, let device = identity.snapshot?.deviceID else { return }
+        if trigger != .scheduled { Task { await deviceRules.activate() } }
+        didSave()
+        dismiss()
+    }
+
+    private func create(_ reminder: [String: Any]) async -> Bool {
+        guard let identity, let chat, let device = identity.snapshot?.deviceID else { return false }
+        var payload = reminder
         do {
             let target: UUID
             if let conversation { target = conversation }
@@ -1024,13 +1048,12 @@ struct ReminderForm: View {
             attempt = (body, key)
             payload["idempotency_key"] = key.uuidString.lowercased()
             _ = try await identity.productRequest("POST", "v1/tasks", payload: productBody(payload), requestID: key)
-            if trigger != .scheduled { Task { await deviceRules.activate() } }
-            didSave()
-            dismiss()
+            return true
         } catch {
             if suggestedBy != nil, (error as? IdentityError)?.status == 409 {
                 self.error = "目标状态可能已变化，请关闭草稿，刷新目标后重试。"
             } else { self.error = productErrorText(error) }
+            return false
         }
     }
 }

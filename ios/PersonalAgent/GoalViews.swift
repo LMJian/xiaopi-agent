@@ -84,14 +84,14 @@ struct GoalsHome: View {
                     } label: {
                         AppCard {
                             Text("连续四周做周回顾").font(.headline)
-                            Text(goal.status).foregroundStyle(.secondary)
+                            Text(goal.status).foregroundStyle(AppStyle.secondaryText)
                             Text("已结束 \(goal.closedWeeks)/4 期 · 已发布 \(goal.reportedWeeks) 份总结").font(.subheadline)
                         }
                     }.buttonStyle(.plain)
                 }
                 if cursor != nil && !listState.hasPageRetry { Button("加载更多目标") { Task { await load(more: true) } }.disabled(listState.isLoading) }
                 ListLoadFeedback(state: listState, isEmpty: items.isEmpty, retry: { more in Task { await load(more: more) } }) {
-                    Text("创建后可查看四个周期，以及无更新、跳过或失败的原因。").foregroundStyle(.secondary)
+                    Text("创建后可查看四个周期，以及无更新、跳过或失败的原因。").foregroundStyle(AppStyle.secondaryText)
                 }
             }.padding(20)
         }
@@ -172,7 +172,7 @@ private struct GoalCreation: View {
                         Text("第一期开始 \(dates.0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timezone)))")
                         Text("首次检查 \(dates.1.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: timezone)))")
                     }
-                    Text("以上为当前时区预览，受理后的四个固定周期以目标详情为准。").font(.caption).foregroundStyle(.secondary)
+                    Text("以上为当前时区预览，受理后的四个固定周期以目标详情为准。").font(.caption).foregroundStyle(AppStyle.secondaryText)
                     Toggle("授权读取这些已完成任务并生成回顾", isOn: $authorized).accessibilityIdentifier("goal.authorize")
                 }
                 Section("目标进展") {
@@ -181,13 +181,13 @@ private struct GoalCreation: View {
                         TextField("目标名称", text: $title).accessibilityIdentifier("goal.progressTitle")
                         Stepper("每周 \(weeklyTarget) 次", value: $weeklyTarget, in: 1...30)
                         Text("可手动记一次，也可关联任务的成功结果。记录从第一期开始。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                     }
                 }
                 Section {
                     Button("确认创建四周回顾") { Task { await create() } }
                         .disabled(!authorized || dates == nil || saving || !validProgress)
-                    if let error { Text(error).foregroundStyle(.red) }
+                    if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
                 }
             }
             .navigationTitle("创建四周回顾")
@@ -267,11 +267,11 @@ private struct GoalDetail: View {
                                 .font(.subheadline)
                             if reminders > 0 {
                                 Text("提醒发布会计入进展，不代表你已完成目标。")
-                                    .font(.footnote).foregroundStyle(.secondary)
+                                    .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                             }
                             if calendar > 0 || reminders > 0 {
                                 Text(calendar > 0 ? "日历写入计入进展。检查点是否达标只看手动记录。" : "检查点是否达标只看手动记录。")
-                                    .font(.footnote).foregroundStyle(.secondary)
+                                    .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                             }
                             if manual < (week.checkpointTarget ?? progress.weeklyTarget), goal.state == "active",
                                let next = goal.windows?.first(where: { $0.weekNo == week.weekNo + 1 && $0.editable }) {
@@ -293,7 +293,7 @@ private struct GoalDetail: View {
                         } else {
                             Text("每周目标 \(progress.weeklyTarget) 次").font(.headline)
                             if goal.state == "active", let next = goal.windows?.first(where: { $0.startsAtMs > Date.now.timeIntervalSince1970.milliseconds }) {
-                                Text("下一期于 \(date(next.startsAtMs)) 开始").font(.subheadline).foregroundStyle(.secondary)
+                                Text("下一期于 \(date(next.startsAtMs)) 开始").font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                             }
                         }
                         if goal.state == "active" || goal.state == "paused" {
@@ -313,7 +313,7 @@ private struct GoalDetail: View {
                     }
                 }
                 Text("已结束 \(goal.closedWeeks)/4 期 · 已发布 \(goal.reportedWeeks) 份总结")
-                Text("时区 \(goal.timeZone)").font(.subheadline).foregroundStyle(.secondary)
+                Text("时区 \(goal.timeZone)").font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 ForEach(goal.windows ?? []) { window in
                     AppCard {
                         Text("第 \(window.weekNo) 期 · \(window.status)").font(.headline)
@@ -331,7 +331,7 @@ private struct GoalDetail: View {
                                     .disabled(saving).accessibilityIdentifier("goal.editCheckpoint.\(window.weekNo)")
                             }
                         }
-                        Text("检查 \(date(window.dueAtMs))\n补做截止 \(date(window.deadlineMs))").font(.caption).foregroundStyle(.secondary)
+                        Text("检查 \(date(window.dueAtMs))\n补做截止 \(date(window.deadlineMs))").font(.caption).foregroundStyle(AppStyle.secondaryText)
                         if let entries = window.progressEntries, !entries.isEmpty {
                             DisclosureGroup("进展来源 · \(entries.count) 条") {
                                 ForEach(entries) { entry in
@@ -340,12 +340,12 @@ private struct GoalDetail: View {
                                             Task { await openSource(id) }
                                         }
                                     } else {
-                                        Text(entry.label + " · " + date(entry.occurredAtMs)).foregroundStyle(.secondary)
+                                        Text(entry.label + " · " + date(entry.occurredAtMs)).foregroundStyle(AppStyle.secondaryText)
                                     }
                                 }
                             }.accessibilityIdentifier("goal.progressSources.\(window.weekNo)")
                         }
-                        if let reason = window.reason { Text(reasonText(reason)).font(.caption).foregroundStyle(.secondary) }
+                        if let reason = window.reason { Text(reasonText(reason)).font(.caption).foregroundStyle(AppStyle.secondaryText) }
                         if let message = window.resultMessageId {
                             NavigationLink("查看本期总结") {
                                 SourceMessageView(identity: identity, chat: chat, account: account, conversation: goal.conversationId, message: message)
@@ -380,7 +380,7 @@ private struct GoalDetail: View {
                             ForEach(1...30, id: \.self) { count in Text("\(count) 次").tag(count) }
                         }.pickerStyle(.wheel)
                         Text("只调整第 \(item.id) 周。提醒发布和日历写入仍会显示在进展来源中。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                     }
                     if let error { InlineNotice(text: error) }
                     Button("保存检查点") {
@@ -415,7 +415,7 @@ private struct GoalDetail: View {
             }
         }
         .sheet(item: $sourceTask) { task in
-            NavigationStack { TaskDetail(task: task, identity: identity, chat: chat, account: account, didChange: {}) }
+            NavigationStack { TaskDetail(task: task, identity: identity, chat: chat, account: account) { Task { await load() } } }
         }
         .confirmationDialog("确认更改目标？", isPresented: Binding(get: { command != nil }, set: { if !$0 { command = nil } })) {
             if let command { Button(command == "cancel" ? "确认撤销授权" : "确认更改", role: command == "cancel" ? .destructive : nil) { Task { await update(command) } } }
@@ -517,7 +517,7 @@ private struct GoalTaskPicker: View {
                         Button("加载更多任务") { Task { await load(more: true) } }.disabled(state.isLoading)
                     }
                     ListLoadFeedback(state: state, isEmpty: tasks.isEmpty, retry: { more in Task { await load(more: more) } }) {
-                        Text("没有可关联的任务。").foregroundStyle(.secondary)
+                        Text("没有可关联的任务。").foregroundStyle(AppStyle.secondaryText)
                     }
                 } header: { Text("已选 \(selected.count) / 8") }
                 if saveFailed { InlineNotice(text: "暂未保存，请返回检查目标状态或重试。") }

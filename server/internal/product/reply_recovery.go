@@ -3,6 +3,7 @@ package product
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,8 @@ type RetryReplyResult struct {
 }
 
 // Keep the snapshot and the command's eligibility decision in sync.
+const replyRetryContext = `input.id IS NOT NULL AND (cr.digest_session_hash IS NOT NULL OR u.memory_epoch=cr.memory_epoch)`
+
 const replyRecovery = `CASE
  WHEN EXISTS(SELECT 1 FROM messages outcome WHERE outcome.source_run_id=r.id AND outcome.role='assistant' AND outcome.body IS NOT NULL) THEN 'sync'
  WHEN cr.digest_session_hash IS NOT NULL AND (
@@ -25,11 +28,11 @@ const replyRecovery = `CASE
  WHEN EXISTS(SELECT 1 FROM tool_operations op WHERE op.run_id=r.id AND op.user_id=cr.user_id AND (op.state='unknown' OR op.disputed)) THEN 'review_operation'
  WHEN input.reply_to IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE id=input.reply_to
      AND user_id=cr.user_id AND conversation_id=cr.conversation_id AND ` + visibleSuggestion + `) THEN 'none'
- WHEN o.state='failed' AND o.body IS NOT NULL AND o.deadline>now() AND cr.occurrence_id IS NULL
+ WHEN o.state='failed' AND o.body IS NOT NULL AND o.deadline>now() AND cr.occurrence_id IS NULL AND ` + replyRetryContext + `
   AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=cr.user_id AND j.dedupe_key='reply-publish:'||r.id::text) THEN 'retry_publication'
  WHEN (r.state='failed' OR o.state='failed') AND EXISTS(SELECT 1 FROM tool_operations op WHERE op.run_id=r.id AND op.user_id=cr.user_id) THEN 'review_operation'
  WHEN r.state='failed' AND EXISTS(SELECT 1 FROM memories m WHERE m.user_id=cr.user_id AND m.source_message_id=cr.input_message_id AND m.status='candidate') THEN 'review_suggestion'
- WHEN r.state='failed' AND cr.input_message_id IS NOT NULL AND cr.occurrence_id IS NULL AND cr.target_task_id IS NULL AND o.run_id IS NULL
+ WHEN r.state='failed' AND cr.occurrence_id IS NULL AND cr.target_task_id IS NULL AND o.run_id IS NULL AND ` + replyRetryContext + `
   AND NOT EXISTS(SELECT 1 FROM memories m WHERE m.user_id=cr.user_id AND m.source_message_id=cr.input_message_id) THEN 'retry_reply'
  WHEN o.state IN ('pending','committed') THEN 'sync'
  ELSE 'none' END`
@@ -38,6 +41,8 @@ func (s *Service) RetryReply(ctx context.Context, p Session, conversation, previ
 	if !isID(conversation) || !isID(previous) {
 		return RetryReplyResult{}, fault.Invalid
 	}
+	conversation = strings.ToLower(conversation)
+	previous = strings.ToLower(previous)
 	return withTx(ctx, s.pool, func(tx pgx.Tx) (RetryReplyResult, error) {
 		epoch, err := s.auth.CheckUserTx(ctx, tx, p)
 		if err != nil {
@@ -53,9 +58,9 @@ func (s *Service) RetryReply(ctx context.Context, p Session, conversation, previ
 		err = tx.QueryRow(ctx, `SELECT input.id::text,cr.digest_session_hash IS NOT NULL,`+replyRecovery+`
    FROM conversation_runs cr JOIN runs r ON r.id=cr.run_id
    JOIN messages input ON input.id=cr.input_message_id AND input.user_id=cr.user_id AND input.conversation_id=cr.conversation_id AND input.body IS NOT NULL
-   JOIN user_control u ON u.user_id=cr.user_id AND (cr.digest_session_hash IS NOT NULL OR u.memory_epoch=cr.memory_epoch)
+   JOIN user_control u ON u.user_id=cr.user_id
    LEFT JOIN prepared_outputs o ON o.run_id=r.id
-   WHERE cr.user_id=$1 AND cr.conversation_id=$2 AND cr.run_id=$3`, p.UserID, conversation, previous).Scan(&input, &isDigest, &recovery)
+   WHERE cr.user_id=$1 AND cr.conversation_id=$2 AND cr.run_id=$3 AND `+replyRetryContext, p.UserID, conversation, previous).Scan(&input, &isDigest, &recovery)
 		if err != nil {
 			return RetryReplyResult{}, notFound(err)
 		}

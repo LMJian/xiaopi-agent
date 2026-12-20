@@ -209,7 +209,7 @@ final class ConversationStore: ObservableObject {
     private var conversationCursor: String?
     private var conversationListRequest = UUID()
     private var sending = false
-    private var clearingDigest = false
+    private var clearingHistory = false
     private var digestVisibility = UUID()
     private let identity: IdentityStore
     private let account: UUID
@@ -375,7 +375,7 @@ final class ConversationStore: ObservableObject {
     func enqueue(_ text: String, in uuid: UUID, taskContext: TaskChatContext? = nil, quote: UUID? = nil) -> Bool {
         guard selected == uuid, identity.snapshot?.userID == account, taskContext == nil || taskContext?.conversationId == uuid else { return false }
         guard let clean = validatedMessage(text) else { return false }
-        guard !clearingDigest, state.digestSourceCount == nil || !state.messages.isEmpty else { return false }
+        guard !clearingHistory, state.digestSourceCount == nil || !state.messages.isEmpty else { return false }
         if state.digestSourceCount != nil && clean.unicodeScalars.count > 500 {
             error = "补充要求最多 500 字。"
             return false
@@ -413,7 +413,8 @@ final class ConversationStore: ObservableObject {
     }
 
     func flush() async {
-        guard !sending, !clearingDigest, let uuid = selected else { return }
+        guard !sending, !clearingHistory, let uuid = selected else { return }
+        guard !state.pending.isEmpty else { await refresh(); return }
         sending = true
         defer { sending = false }
         if state.digestSourceCount != nil && state.cursor == 0 {
@@ -421,6 +422,8 @@ final class ConversationStore: ObservableObject {
             guard selected == uuid, !state.messages.isEmpty, !Task.isCancelled, !state.pending.isEmpty else { return }
         }
         let path = "v1/conversations/" + uuid.uuidString.lowercased() + "/messages"
+        struct Accepted: Decodable { let clientMessageId: UUID }
+        var acknowledged = Set<UUID>()
         do {
             for item in state.pending {
                 guard selected == uuid else { return }
@@ -434,7 +437,10 @@ final class ConversationStore: ObservableObject {
                     payload["task_continuation"] = context.continuation.request
                 }
                 do {
-                    _ = try await identity.productRequest("POST", path, payload: productBody(payload), requestID: item.id)
+                    let data = try await identity.productRequest("POST", path, payload: productBody(payload), requestID: item.id)
+                    let result = try productDecode(Accepted.self, from: data)
+                    guard result.clientMessageId == item.id else { throw IdentityError.response }
+                    acknowledged.insert(item.id)
                 } catch {
                     if selected == uuid, state.digestSourceCount != nil,
                        let status = (error as? IdentityError)?.status, [404, 409, 422].contains(status) {
@@ -460,14 +466,15 @@ final class ConversationStore: ObservableObject {
                     throw error
                 }
             }
-            await refresh()
+            guard selected == uuid else { return }
+            await refresh(acknowledged: acknowledged)
         } catch {
             report(error)
         }
     }
 
     func retryContinuation(_ item: QueuedMessage, with context: TaskChatContext) async {
-        guard let uuid = selected, identity.snapshot?.userID == account,
+        guard !clearingHistory, let uuid = selected, identity.snapshot?.userID == account,
               context.conversationId == uuid, context.taskId == item.taskContext?.taskId,
               let index = state.pending.firstIndex(where: { $0.id == item.id && $0.conflict == true }) else { return }
         do {
@@ -515,7 +522,7 @@ final class ConversationStore: ObservableObject {
         return (boundary, messages)
     }
 
-    func refresh() async {
+    func refresh(acknowledged: Set<UUID> = []) async {
         guard let uuid = selected else { return }
         let visibility = digestVisibility
         let currentVersion = state.contextVersion
@@ -537,7 +544,8 @@ final class ConversationStore: ObservableObject {
             let retained = after.map { offset in state.messages.prefix { $0.seq <= offset } } ?? []
             next.digestSourceCount = saved.digestSourceCount
             next.messages = Array(retained) + messages + newerSupplements
-            next.pending.removeAll { committed.contains($0.id) }
+            // A replayed acceptance can refer to a message already cleared on another device.
+            next.pending.removeAll { committed.contains($0.id) || acknowledged.contains($0.id) }
             if after == nil, next.digestSourceCount != nil, saved.snapshotSeq > 0, messages.isEmpty {
                 // A lost acknowledgement can replay 202 even after the source was erased.
                 next.pending.removeAll()
@@ -577,7 +585,7 @@ final class ConversationStore: ObservableObject {
                 if String(decoding: event, as: UTF8.self).contains("data: ") || state.runs.contains(where: {
                     !["succeeded", "failed", "canceled"].contains($0.state) || $0.publicationState == "pending"
                 }) { await refresh() }
-                if !state.pending.isEmpty { await flush() }
+                if state.pending.contains(where: { $0.conflict != true }) { await flush() }
                 await presentations.flush()
                 try await Task.sleep(for: .seconds(2))
             } catch let failure as IdentityError where failure.status == 410 {
@@ -691,16 +699,14 @@ final class ConversationStore: ObservableObject {
         } catch { report(error) }
     }
 
-    func clearHistory() async {
-        guard let uuid = selected, !clearingDigest else { return }
-        if state.digestSourceCount != nil {
-            guard !sending else {
-                error = "正在同步整理内容，请稍后再清除。"
-                return
-            }
-            clearingDigest = true
+    func clearHistory(in uuid: UUID) async {
+        guard selected == uuid, !clearingHistory else { return }
+        guard !sending else {
+            error = "正在发送消息，请稍后再清除。"
+            return
         }
-        defer { clearingDigest = false }
+        clearingHistory = true
+        defer { clearingHistory = false }
         let through = state.cursor
         let version = state.contextVersion
         do {
@@ -714,8 +720,8 @@ final class ConversationStore: ObservableObject {
             invalidateDigestPreviews()
             list.removeAll { $0.id == uuid }
             var next = isSelected ? state : try cached(uuid)
+            next.pending.removeAll()
             if next.contextVersion < cleared.version {
-                if next.digestSourceCount != nil { next.pending.removeAll() }
                 next.messages.removeAll { $0.seq <= through }
                 next.runs = []
                 next.drafts = []
@@ -723,10 +729,10 @@ final class ConversationStore: ObservableObject {
                 if isSelected {
                     actionCards = [:]
                     calendarDraft = nil
-                    state = next
                 }
-                try persist(next, for: uuid)
             }
+            if isSelected { state = next }
+            try persist(next, for: uuid)
             NotificationCenter.default.post(name: .xiaopiSourcesChanged, object: SourceInvalidation(account: account, memory: nil, conversation: uuid))
             if isSelected { await refresh() }
         } catch {
@@ -754,7 +760,6 @@ final class ConversationStore: ObservableObject {
 struct ChatHome: View {
     @ObservedObject var chat: ConversationStore
     let identity: IdentityStore
-    let didChangeTasks: () -> Void
     @State private var draft = {
         #if UI_TESTING
         if ProcessInfo.processInfo.arguments.contains("--ui-test-oversized-first-draft") {
@@ -771,7 +776,7 @@ struct ChatHome: View {
     var body: some View {
         Group {
             if let selected = chat.selected {
-                ChatDetail(store: chat, identity: identity, conversation: selected, didChangeTasks: didChangeTasks)
+                ChatDetail(store: chat, identity: identity, conversation: selected)
                     .id(selected)
             } else {
                 ScrollView {
@@ -827,7 +832,7 @@ struct ChatHome: View {
             }
         }
         .sheet(isPresented: $history) { NavigationStack { BusinessHome(chat: chat) } }
-        .sheet(isPresented: $actions) { ActionCenter(chat: chat, didChangeTasks: didChangeTasks) }
+        .sheet(isPresented: $actions) { ActionCenter(chat: chat) }
     }
 
     private func suggestion(_ text: String) -> some View {
@@ -882,8 +887,10 @@ struct BusinessHome: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }.buttonStyle(.bordered).disabled(creating).accessibilityIdentifier("digest.open")
                 if let creationError { InlineNotice(text: creationError, symbol: "exclamationmark.circle") }
+                let matches = self.matches
                 if !query.isEmpty {
-                    Text("搜索已加载的会话标题、预览和当前对话消息").font(.footnote).foregroundStyle(.secondary)
+                    let hits = self.hits
+                    Text("搜索已加载的会话标题、预览和当前对话消息").font(.footnote).foregroundStyle(AppStyle.secondaryText)
                     if let selected = chat.selected, !hits.isEmpty {
                         Text("当前对话").font(.headline)
                         ForEach(hits) { hit in
@@ -906,7 +913,7 @@ struct BusinessHome: View {
                         }
                     }
                     if !matches.isEmpty { Text("相关会话").font(.headline) }
-                    if hits.isEmpty && matches.isEmpty {
+                    if hits.isEmpty && matches.isEmpty, case .loaded = chat.conversationListState {
                         Text(chat.hasMoreConversations ? "暂未找到，可以加载更多对话。" : "已加载内容中没有匹配项。")
                     }
                 }
@@ -938,15 +945,15 @@ struct BusinessHome: View {
                         AppCard {
                             if let count = conversation.digestSourceCount {
                                 Label("整理 · \(count) 个来源", systemImage: "list.bullet.rectangle")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(AppStyle.secondaryText)
                             }
                             Text(conversation.title ?? "新对话").font(.headline).foregroundStyle(.primary).lineLimit(2)
                             if let preview = conversation.preview, !preview.isEmpty {
-                                Text(preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                Text(preview).font(.subheadline).foregroundStyle(AppStyle.secondaryText).lineLimit(2)
                             }
                             if let time = conversation.updatedAtMs {
                                 Text(Date(timeIntervalSince1970: Double(time) / 1000), style: .date)
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(AppStyle.secondaryText)
                             }
                         }
                     }
@@ -958,7 +965,9 @@ struct BusinessHome: View {
                 }
                 ListLoadFeedback(state: chat.conversationListState, isEmpty: chat.list.isEmpty,
                                  retry: { more in Task { await chat.loadConversations(more: more) } }) {
-                    AppEmptyState(title: "还没有对话", explanation: "从一句话开始，小皮会把结果留在这里。", symbol: "bubble.left")
+                    if query.isEmpty {
+                        AppEmptyState(title: "还没有对话", explanation: "从一句话开始，小皮会把结果留在这里。", symbol: "bubble.left")
+                    }
                 }
             }
             .padding(20)
@@ -997,7 +1006,6 @@ struct ChatDetail: View {
     @State private var jump: UUID?
     @State private var highlighted: UUID?
     var taskContext: TaskChatContext? = nil
-    var didChangeTasks: () -> Void = {}
     @State private var draft = ""
     @State private var confirmDelete = false
     @State private var newTask = false
@@ -1044,9 +1052,9 @@ struct ChatDetail: View {
                 VStack(alignment: .leading, spacing: 20) {
                     if let count = store.state.digestSourceCount {
                         Label("整理自 \(count) 个对话 · 仅使用选取时的内容", systemImage: "text.badge.checkmark")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                            .font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                         if store.state.cursor > 0 && messages.isEmpty {
-                            Text("整理历史已清除，请从历史会话重新选择来源。").foregroundStyle(.secondary)
+                            Text("整理历史已清除，请从历史会话重新选择来源。").foregroundStyle(AppStyle.secondaryText)
                         }
                     } else if store.state.messages.isEmpty && store.state.pending.isEmpty {
                         AppEmptyState(title: "小皮在这里", explanation: "告诉我你想做的事。", symbol: "sparkles")
@@ -1073,14 +1081,14 @@ struct ChatDetail: View {
                                               calendar.fields.endLocal, calendar.fields.timeZone].compactMap { $0 }.joined(separator: " · "))
                                             .font(.subheadline)
                                     }
-                                    Text("需要补充或检查" + calendar.needs).foregroundStyle(.secondary)
+                                    Text("需要补充或检查" + calendar.needs).foregroundStyle(AppStyle.secondaryText)
                                     Button("补充日程") { editingDraft = true }.buttonStyle(.bordered)
                                 }
                             }
                             if let run = store.state.runs.first(where: { $0.inputMessageId == message.id }) {
                                 if let action = store.actionCards[run.id] {
                                     ConversationActionCard(action: action, inbox: store.calendarInbox, identity: identity,
-                                                           refresh: { await store.refresh() }, didChangeTasks: didChangeTasks)
+                                                           refresh: { await store.refresh() })
                                         .id(action.operation.id)
                                 }
                                 if store.actionCards[run.id]?.approval.supported != true || run.recovery == "retry_publication" {
@@ -1093,14 +1101,14 @@ struct ChatDetail: View {
                     ForEach(store.state.drafts, id: \.displayID) { item in
                         VStack(alignment: .leading, spacing: 9) {
                             MessageText(text: item.text, sender: "小皮")
-                            Label("正在生成", systemImage: "ellipsis").font(.caption).foregroundStyle(.secondary)
+                            Label("正在生成", systemImage: "ellipsis").font(.caption).foregroundStyle(AppStyle.secondaryText)
                         }
                     }
                     ForEach(store.state.digestSourceCount != nil && store.state.cursor == 0 ? [] : store.state.pending) { item in
                         VStack(alignment: .trailing, spacing: 5) {
                             Text(item.text).accessibilityValue(Text("你"))
                                 .padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
-                            Text(item.conflict == true ? (item.suggestionMessageId == nil ? "任务状态已变化，原请求已保留" : "引用不可用，消息未发送") : "待同步").font(.caption).foregroundStyle(.secondary)
+                            Text(item.conflict == true ? (item.suggestionMessageId == nil ? "任务状态已变化，原请求已保留" : "引用不可用，消息未发送") : "待同步").font(.caption).foregroundStyle(AppStyle.secondaryText)
                             if item.conflict == true {
                                 if item.suggestionMessageId != nil {
                                     Button("去掉引用，重新编辑") {
@@ -1179,8 +1187,11 @@ struct ChatDetail: View {
                         Text(messages.first(where: { $0.id == quotedMessage })?.fallbackText ?? "正在核对引用的建议…")
                             .font(.subheadline).lineLimit(2)
                         Spacer()
-                        Button("移除引用", systemImage: "xmark.circle.fill") { self.quotedMessage = nil }
-                            .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                        Button { self.quotedMessage = nil } label: {
+                            Label("移除引用", systemImage: "xmark.circle.fill")
+                                .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
                     }
                     .padding(.horizontal, 16).accessibilityIdentifier("suggestion.quote")
                 }
@@ -1214,19 +1225,19 @@ struct ChatDetail: View {
                     if taskContext == nil && store.state.digestSourceCount == nil {
                         Button("查看明日空档", systemImage: "calendar.badge.clock") { lookingUpCalendar = true }
                     }
-                    Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush(); await store.refresh() } }
+                    Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush() } }
                     Button("清除对话历史", systemImage: "trash", role: .destructive) { confirmDelete = true }
                 } label: { Label("对话选项", systemImage: "ellipsis.circle") }
                 .labelStyle(.iconOnly)
             }
         }
         .sheet(isPresented: $taskActions) {
-            ActionCenter(chat: store, didChangeTasks: didChangeTasks)
+            ActionCenter(chat: store)
         }
         .sheet(item: $recoveryTask) { task in
             if let account = identity.snapshot?.userID {
                 NavigationStack {
-                    TaskDetail(task: task, identity: identity, chat: store, account: account, didChange: didChangeTasks)
+                    TaskDetail(task: task, identity: identity, chat: store, account: account) { Task { await store.refresh() } }
                 }
             }
         }
@@ -1242,7 +1253,7 @@ struct ChatDetail: View {
                 Text("任务版本 \(context.continuation.expectedTaskVersion)，操作版本 \(context.continuation.expectedOperationVersion.map(String.init) ?? "无")。原截止 \(Date(timeIntervalSince1970: Double(context.expiresAtMs) / 1000).formatted())。发送内容保持原文。")
             }
         }
-        .sheet(isPresented: $newTask) { ReminderForm(identity: identity, chat: store, conversation: conversation, didSave: didChangeTasks) }
+        .sheet(isPresented: $newTask) { ReminderForm(identity: identity, chat: store, conversation: conversation) }
         .sheet(isPresented: $lookingUpCalendar) {
             CalendarAvailabilitySheet { request in
                 if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft += "\n" }
@@ -1262,8 +1273,8 @@ struct ChatDetail: View {
             }
         }
         .confirmationDialog("清除对话历史？", isPresented: $confirmDelete) {
-            Button("清除历史", role: .destructive) { Task { await store.clearHistory() } }
-        } message: { Text("使用此对话的整理历史也会清除。相关来源记忆与旧上下文会失效，已独立确认的任务会保留。") }
+            Button("清除历史", role: .destructive) { Task { await store.clearHistory(in: conversation) } }
+        } message: { Text("本机待发送消息和引用此对话的整理历史也会清除。相关记忆会失效，已确认的任务会保留。") }
         .task(id: scene == .active ? conversation : nil) {
             guard scene == .active else { store.hideDigest(conversation); return }
             store.select(conversation)
@@ -1303,7 +1314,7 @@ struct ChatDetail: View {
                 default: run.state == "canceled" ? "这次回复已取消。" :
                     (run.reason == "result_unresolved" ? "回复生成中断，原消息已保留。" : "这次回复未完成，原消息已保留。")
                 }
-                Text(explanation).font(.subheadline).foregroundStyle(.secondary)
+                Text(explanation).font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                     .accessibilityIdentifier("chat.run." + run.id.uuidString.lowercased() + "." + run.state)
                 switch run.recovery {
                 case "retry_reply", "retry_publication":
@@ -1409,7 +1420,7 @@ private struct MessageComposer: View {
                     .font(.headline).foregroundStyle(Color(uiColor: .systemBackground))
                     .padding(8)
                     .frame(minWidth: 44, minHeight: 44)
-                    .background(AppStyle.sendFill, in: Circle())
+                    .background(AppStyle.actionFill, in: Circle())
                     .contentShape(Rectangle())
             }
             .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1455,7 +1466,10 @@ private struct MessageRow: View {
                         Button("无用") { Task { await store.feedback(message, kind: "not_useful") } }
                         Button("太频繁") { Task { await store.feedback(message, kind: "too_frequent") } }
                         Button("关闭任务回顾", role: .destructive) { Task { await store.feedback(message, kind: "stop_topic") } }
-                    } label: { Label("任务回顾反馈", systemImage: "hand.thumbsup").font(.caption) }
+                    } label: {
+                        Label("任务回顾反馈", systemImage: "hand.thumbsup")
+                            .font(.subheadline).frame(minHeight: 44).contentShape(Rectangle())
+                    }
                 }
             }
         }

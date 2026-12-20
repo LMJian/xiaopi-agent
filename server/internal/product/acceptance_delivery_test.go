@@ -102,6 +102,16 @@ func TestAcceptanceCalendarPublishFailureAndRetry(t *testing.T) {
 	_, err = s.Result(ctx, device, cmd.ID, CommandResult{Operation: cmd.Operation, Digest: cmd.Digest,
 		State: "succeeded", Result: Object{"status": "synthetic-write"}, Key: id()})
 	check(t, err)
+	list, err := s.Tasks(ctx, user, "", "")
+	check(t, err)
+	task := list["items"].([]Task)[0]
+	if task.Occurrence == nil || task.Detail.Stage != "working" || needsAttention(task.Detail) {
+		t.Fatal("successful calendar write was shown as a failed publication while the reply was queued")
+	}
+	_, err = s.RetryTask(ctx, user, task.ID, *task.Occurrence, RetryTask{Version: task.Version, Mode: "publish", Key: id()})
+	if !errors.Is(err, fault.Conflict) {
+		t.Fatalf("premature publication retry: %v", err)
+	}
 	work(t, ctx, s, "agent-shared", s.Main)
 	first, err := s.runtime.Claim(ctx, "control")
 	check(t, err)
@@ -119,12 +129,18 @@ func TestAcceptanceCalendarPublishFailureAndRetry(t *testing.T) {
 	}
 	check(t, s.runtime.Finish(ctx, *first, nil, err))
 	check(t, s.maintain(ctx))
-	list, err := s.Tasks(ctx, user, "", "")
+	list, err = s.Tasks(ctx, user, "", "")
 	check(t, err)
-	task := list["items"].([]Task)[0]
-	if task.Lifecycle != "completed" || task.Occurrence == nil || task.Publication == nil || *task.Publication != "failed" {
+	task = list["items"].([]Task)[0]
+	if task.Lifecycle != "completed" || task.Occurrence == nil || task.Publication == nil || *task.Publication != "failed" || task.Detail.Stage != "publication_failed" {
 		t.Fatalf("failure overwrote a device-confirmed action: %#v", task)
 	}
+	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM tasks WHERE id=$1 AND active_run_id IS NOT NULL`, task.ID) != 0 {
+		t.Fatal("failed publication retained the run on a completed task")
+	}
+	// The execution permit expires independently of the stored publication.
+	_, err = s.pool.Exec(ctx, `UPDATE tasks SET expires_at=now()-interval '1 second' WHERE id=$1`, task.ID)
+	check(t, err)
 	prior := acceptanceCount(t, ctx, s, `SELECT count(*) FROM model_steps WHERE run_id=$1`, accepted.RunID)
 	cmdRetry := RetryTask{Version: task.Version, Mode: "publish", Key: id()}
 	_, err = s.RetryTask(ctx, user, task.ID, *task.Occurrence, cmdRetry)

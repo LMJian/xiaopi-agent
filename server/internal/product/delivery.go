@@ -267,7 +267,8 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
               AND (t.kind<>'event' OR EXISTS(SELECT 1 FROM devices d WHERE d.id=t.origin_device_id AND d.active))
               AND
               ((t.active_run_id=cr.run_id AND t.expires_at>now()) OR
-               ($3 AND t.active_run_id IS NULL AND t.goal_kind='action' AND o.state='succeeded' AND t.lifecycle_state='completed'))
+               ($3 AND (t.active_run_id IS NULL OR t.active_run_id=cr.run_id)
+                   AND t.goal_kind='action' AND o.state='succeeded' AND t.lifecycle_state='completed'))
         )) FROM conversation_runs cr WHERE cr.run_id=$1 AND cr.user_id=$2`, args.Run, l.UserID, args.Retry).Scan(&allowed)
 		if err != nil {
 			return nil, err

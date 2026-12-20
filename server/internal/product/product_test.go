@@ -169,7 +169,8 @@ func TestMVPChatReplayAndDeletion(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
 	})}
 	post := PostMessage{ClientID: id(), Content: "synthetic chat"}
-	accepted, err := s.Post(ctx, user, conversation.ID, post)
+	upper := strings.ToUpper(conversation.ID)
+	accepted, err := s.Post(ctx, user, upper, post)
 	check(t, err)
 	repeat, err := s.Post(ctx, user, conversation.ID, post)
 	check(t, err)
@@ -186,11 +187,13 @@ func TestMVPChatReplayAndDeletion(t *testing.T) {
 	if fragments != 2 {
 		t.Fatalf("draft stream did not record two fragments: %d", fragments)
 	}
-	provisional, err := s.Snapshot(ctx, user, conversation.ID, "", "")
+	provisional, err := s.Snapshot(ctx, user, upper, "", "")
 	check(t, err)
 	if len(provisional["draft_snapshots"].([]Object)) != 1 {
 		t.Fatal("prepared draft missing")
 	}
+	_, err = s.Events(ctx, user, upper, 0)
+	check(t, err)
 	work(t, ctx, s, "control", s.Publish)
 	snapshot, err := s.Snapshot(ctx, user, conversation.ID, "", "")
 	check(t, err)

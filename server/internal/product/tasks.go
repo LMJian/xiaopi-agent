@@ -418,7 +418,9 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
      RETURNING p.deadline`, run, p.UserID).Scan(&until)
 			if errors.Is(err, pgx.ErrNoRows) && goal == "action" && occState == "succeeded" {
 				var verified bool
+				// A successful device result may still have a queued or running reply.
 				err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM tool_operations o JOIN conversation_runs cr ON cr.run_id=o.run_id
+                  JOIN runs r ON r.id=o.run_id AND r.state IN ('succeeded','failed','canceled')
                   JOIN messages m ON m.id=cr.input_message_id WHERE o.run_id=$1 AND o.user_id=$2 AND o.state='succeeded'
                   AND NOT o.disputed AND m.body IS NOT NULL AND NOT EXISTS(SELECT 1 FROM prepared_outputs WHERE run_id=$1))`, run, p.UserID).Scan(&verified)
 				if err != nil {
@@ -448,6 +450,7 @@ func (s *Service) RetryTask(ctx context.Context, p Session, task, occurrence str
 				// advanced Task.version. It grants no new execution permission.
 				tag, err := tx.Exec(ctx, `UPDATE conversation_runs cr SET task_version=$3 FROM tasks t,task_occurrences oc,tool_operations op,messages source
                   WHERE cr.user_id=$1 AND cr.run_id=$2 AND t.user_id=$1 AND t.id=$4 AND t.version=$3 AND t.intent_state='active' AND t.lifecycle_state='completed'
+                  AND (t.active_run_id IS NULL OR t.active_run_id=cr.run_id)
                   AND oc.user_id=$1 AND oc.task_id=t.id AND oc.id=$5 AND oc.id=cr.occurrence_id AND oc.run_id=cr.run_id AND oc.state='succeeded'
                   AND oc.id=(SELECT latest.id FROM task_occurrences latest WHERE latest.task_id=t.id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
                   AND op.id=oc.operation_id AND op.user_id=$1 AND op.run_id=oc.run_id AND op.state='succeeded' AND NOT op.disputed AND op.result_provenance IN ('provider_verified','user_confirmed')

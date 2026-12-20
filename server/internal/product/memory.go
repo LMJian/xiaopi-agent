@@ -85,6 +85,7 @@ func (s *Service) MutateMemory(ctx context.Context, p Session, mid string, in Up
 	if !isID(mid) || !isID(in.Key) || in.Version < 1 || (!remove && (body == "" || utf8.RuneCountInString(body) > 8192)) {
 		return nil, fault.Invalid
 	}
+	mid = strings.ToLower(mid)
 	return withTx(ctx, s.pool, func(tx pgx.Tx) (any, error) {
 		if _, err := s.auth.CheckUserTx(ctx, tx, p); err != nil {
 			return nil, err

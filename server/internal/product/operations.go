@@ -579,9 +579,8 @@ func (s *Service) Result(ctx context.Context, p Session, command string, in Comm
 		if state != "executing" && state != "unknown" && state != "failed" && state != "succeeded" {
 			return Operation{}, fault.Conflict
 		}
-		disputed := state == "succeeded" && in.State == "failed" || state == "failed" && in.State == "succeeded"
 		if state == "succeeded" || state == "failed" {
-			if disputed {
+			if in.State != "unknown" && in.State != state {
 				_, err = tx.Exec(ctx, `UPDATE tool_operations SET disputed=true,version=version+1 WHERE id=$1`, in.Operation)
 				if err != nil {
 					return Operation{}, err
@@ -608,11 +607,10 @@ func (s *Service) Result(ctx context.Context, p Session, command string, in Comm
 				if err = s.signalCalendarResult(ctx, tx, p.UserID, wait, in.State); err != nil {
 					return Operation{}, err
 				}
-			}
-		}
-		if !disputed && (in.State == "succeeded" || in.State == "failed") {
-			if err = s.completeCalendarTask(ctx, tx, p.UserID, in.Operation, in.State); err != nil {
-				return Operation{}, err
+				// Only the first terminal transition counts toward goals linked at that time.
+				if err = s.completeCalendarTask(ctx, tx, p.UserID, in.Operation, in.State); err != nil {
+					return Operation{}, err
+				}
 			}
 		}
 		if err = saveCommand(ctx, tx, p.UserID, scope, in.Key, in, Object{"id": in.Operation}); err != nil {

@@ -5,6 +5,46 @@ import (
 	"time"
 )
 
+func TestNextGoalConfirmedCalendarDoesNotBackfillLaterLinks(t *testing.T) {
+	ctx, s, user, device := fixture(t)
+	_, _, approval := acceptanceCalendar(t, ctx, s, user)
+	command := acceptanceCommand(t, ctx, s, user, device, approval)
+	permit, err := s.StartCommand(ctx, device, command.ID, CommandStart{Operation: command.Operation, Digest: command.Digest})
+	check(t, err)
+	if permit["granted"] != true {
+		t.Fatal("first write not permitted")
+	}
+	// The phone saved the event offline. The user confirmed it before the phone reconnected.
+	_, err = s.pool.Exec(ctx, `UPDATE tool_operations SET expires_at=now()-interval '1 second' WHERE id=$1`, command.Operation)
+	check(t, err)
+	check(t, s.maintain(ctx))
+	op := acceptanceState(t, ctx, s, user, command.Operation, "unknown")
+	confirmed, err := s.Resolve(ctx, user, op.ID, Resolution{Version: op.Version, Decision: "confirmed_done", Note: "已核对", Key: id()})
+	check(t, err)
+	page, err := s.Tasks(ctx, user, "", "")
+	check(t, err)
+	task := page["items"].([]Task)[0]
+	if task.Lifecycle != "completed" {
+		t.Fatal("confirmation did not complete the task")
+	}
+	goal, err := s.CreateGoal(ctx, user, CreateGoal{Kind: "weekly_review", Zone: "UTC", Key: id(),
+		Progress: &GoalProgressInput{Title: "练习", WeeklyTarget: 3}})
+	check(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE goal_review_windows SET starts_at=now()-interval '1 day' WHERE goal_id=$1 AND week_no=1`, goal.ID)
+	check(t, err)
+	_, err = s.UpdateGoal(ctx, user, goal.ID, UpdateGoal{Version: goal.Version, Command: "set_tasks", TaskIDs: &[]string{task.ID}, Key: id()})
+	check(t, err)
+	late, err := s.Result(ctx, device, command.ID, CommandResult{Operation: op.ID, Digest: command.Digest,
+		State: "succeeded", Result: Object{"verified": true}, Key: id()})
+	check(t, err)
+	if late.Version != confirmed.Version || late.State != "succeeded" || late.Disputed {
+		t.Fatal("matching receipt changed a confirmed result")
+	}
+	if acceptanceCount(t, ctx, s, `SELECT count(*) FROM goal_progress_entries WHERE goal_id=$1`, goal.ID) != 0 {
+		t.Fatal("late receipt counted an event confirmed before the goal was linked")
+	}
+}
+
 func TestNextTaskLateVerifiedResultPublicationAfterExpiry(t *testing.T) {
 	ctx, s, user, device := fixture(t)
 	_, _, approval := acceptanceCalendar(t, ctx, s, user)

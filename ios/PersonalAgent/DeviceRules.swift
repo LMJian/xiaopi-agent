@@ -153,6 +153,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     private var observers: [HealthSignal: HKObserverQuery] = [:]
     private var locatingPlace: ReminderPlace?
     private var configuring = false
+    private var activationRequested = false
     private var receiptInFlight = false
     private var receiptDirty = false
     private var failedRegions: Set<String> = []
@@ -171,11 +172,20 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     }
 
     func activate() async {
-        guard !configuring else { return }
+        // A task edit or permission change can arrive after the current listener snapshot.
+        if configuring { activationRequested = true; return }
         configuring = true
+        defer { configuring = false }
+        repeat {
+            activationRequested = false
+            await synchronizeRules()
+        } while activationRequested
+    }
+
+    private func synchronizeRules() async {
         let attempt = UUID()
         activation = attempt
-        defer { configuring = false; if activation == attempt { activation = nil } }
+        defer { if activation == attempt { activation = nil } }
         do {
             guard let snapshot = try identity.cachedDeviceForLocalRules(), let registered = snapshot.deviceID else {
                 deactivate()
@@ -197,8 +207,11 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             }
             guard activation == attempt else { return }
             try await install()
+            guard activation == attempt else { return }
             try await sendReceipt()
+            guard activation == attempt else { return }
             await evaluate()
+            guard activation == attempt else { return }
             status = "已同步 \(watches.count) 条监听规则"
             await flushOutbox()
         } catch let failure as IdentityError where failure.status == 401 || failure.status == 404 {
@@ -373,6 +386,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
 
     func deactivate() {
         activation = nil
+        activationRequested = false
         pauseRetries()
         locatingPlace = nil
         for observer in observers.values { health.stop(observer) }
@@ -411,6 +425,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     }
 
     private func install() async throws {
+        guard let currentDevice = device else { return }
         let valid = watches.filter { $0.expiresAtMs > nowMs }
         let signals = Set(valid.flatMap { $0.rule.conditions.compactMap { HealthSignal(rawValue: $0.kind) } })
         for signal in HealthSignal.allCases {
@@ -419,6 +434,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 if let observer = observers.removeValue(forKey: signal) {
                     health.stop(observer)
                     _ = try? await health.disableBackgroundDelivery(for: type)
+                    guard device == currentDevice else { return }
                 }
                 continue
             }
@@ -433,6 +449,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 health.execute(query)
                 // Foreground reads and queries remain available if background registration fails.
                 _ = try? await health.enableBackgroundDelivery(for: type, frequency: signal == .steps ? .hourly : .immediate)
+                guard device == currentDevice else { return }
             }
         }
         let geofences = valid.filter { $0.rule.place != nil }
@@ -1023,7 +1040,7 @@ struct PlaceSetup: View {
     let place: ReminderPlace
 
     var body: some View {
-        Text(deviceRules.setupStatus(for: place)).font(.footnote).foregroundStyle(.secondary)
+        Text(deviceRules.setupStatus(for: place)).font(.footnote).foregroundStyle(AppStyle.secondaryText)
         if !deviceRules.locationReady {
             Button("设置定位权限") { deviceRules.authorizeLocation() }
         }
@@ -1044,7 +1061,7 @@ struct DeviceRulePanel: View {
                 Button("立即检查") { Task { await deviceRules.checkNow() } }
                     .accessibilityIdentifier("device-rules.check")
             }
-            if !deviceRules.status.isEmpty { Text(deviceRules.status).foregroundStyle(.secondary) }
+            if !deviceRules.status.isEmpty { Text(deviceRules.status).foregroundStyle(AppStyle.secondaryText) }
             ForEach(deviceRules.watches) { watch in
                 Section {
                     RuleDiagnosisRows(watch: watch, deviceRules: deviceRules)

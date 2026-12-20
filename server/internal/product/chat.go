@@ -161,6 +161,8 @@ func (s *Service) post(ctx context.Context, p Session, conversation string, in P
 		(in.TargetTask != "" && !isID(in.TargetTask)) {
 		return Accepted{}, fault.Invalid
 	}
+	// The message scope must match PostgreSQL's lowercase UUID on read.
+	conversation = strings.ToLower(conversation)
 	profile := mainProfile
 	created := false
 	out, err := withTx(ctx, s.pool, func(tx pgx.Tx) (Accepted, error) {
@@ -337,6 +339,7 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor,
 	if !isID(conversation) {
 		return nil, fault.NotFound
 	}
+	conversation = strings.ToLower(conversation)
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err
@@ -409,6 +412,7 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor,
             'disputed',action.disputed,'result_provenance',action.result_provenance),
           'task_id',t.id) END, action.arguments
         FROM conversation_runs cr JOIN runs r ON r.id=cr.run_id LEFT JOIN prepared_outputs o ON o.run_id=r.id
+        JOIN user_control u ON u.user_id=cr.user_id
         LEFT JOIN messages input ON input.id=cr.input_message_id AND input.user_id=cr.user_id
           AND input.conversation_id=cr.conversation_id AND input.body IS NOT NULL AND input.seq>$3 AND input.seq<=$4
         LEFT JOIN LATERAL (SELECT op.* FROM run_waits w JOIN tool_operations op ON op.wait_id=w.id
@@ -535,6 +539,7 @@ func (s *Service) Events(ctx context.Context, p Session, conversation string, af
 	if !isID(conversation) {
 		return nil, fault.NotFound
 	}
+	conversation = strings.ToLower(conversation)
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err

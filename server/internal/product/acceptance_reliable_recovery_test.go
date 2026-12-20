@@ -3,6 +3,7 @@ package product
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -149,7 +150,7 @@ func TestAcceptanceReplyRetryRetainsOriginalMessageAndResult(t *testing.T) {
 	check(t, err)
 	_, err = s.pool.Exec(ctx, "UPDATE jobs SET state='failed' WHERE user_id=$1 AND dedupe_key=$2", user.UserID, "publish:"+newRun.RunID)
 	check(t, err)
-	publication, err := s.RetryReply(ctx, user, conversation.ID, newRun.RunID)
+	publication, err := s.RetryReply(ctx, user, conversation.ID, strings.ToUpper(newRun.RunID))
 	check(t, err)
 	if publication != newRun {
 		t.Fatal("publication retry created a different run")

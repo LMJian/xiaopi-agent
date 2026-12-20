@@ -32,6 +32,7 @@ struct AccountView: View {
     @State private var error: String?
     @State private var loading = false
     @State private var restoring = true
+    @State private var signingOut = false
     @State private var logoutPending = false
     @State private var confirmAccountDelete = false
     @State private var confirmDisconnect = false
@@ -39,9 +40,11 @@ struct AccountView: View {
 
     var body: some View {
         Group {
-            if let account, let chatStore {
+            if signingOut {
+                ProgressView("正在退出登录")
+            } else if let account, let chatStore {
                 MainAppTabs(chat: chatStore, probe: probe, identity: identity, account: account,
-                            logout: { signOut() }, deleteAccount: { confirmAccountDelete = true })
+                            syncingAccount: loading, logout: signOut, deleteAccount: { confirmAccountDelete = true })
             } else {
                 NavigationStack { loginPage }
             }
@@ -55,6 +58,7 @@ struct AccountView: View {
                     probe.stopNotifications()
                 }
             }
+            .disabled(loading)
         } message: { Text("系统日历里已写入的日程会保留。") }
         .alert("断开旧服务连接？", isPresented: $confirmDisconnect) {
             Button("清除本机登录并继续", role: .destructive, action: disconnectOldService)
@@ -71,7 +75,7 @@ struct AccountView: View {
             run { try await restoreIdentity() }
         }
         .onReceive(NotificationCenter.default.publisher(for: ASAuthorizationAppleIDProvider.credentialRevokedNotification)) { _ in
-            if account != nil { signOut() }
+            if account != nil || identity.hasStoredSession { signOut() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active && !restoring && !loading && (storedSession || logoutPending) {
@@ -119,7 +123,7 @@ struct AccountView: View {
                     .frame(height: 52)
                     .disabled(loading || restoring || address.isEmpty)
                     Text("首次通过 Apple 继续会自动创建账号。登录凭证保存在此设备的 Keychain 中。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(AppStyle.secondaryText)
                 }
                 if let error { InlineNotice(text: error, symbol: "exclamationmark.circle") }
                 NavigationLink("端侧能力测试") { CapabilityView(probe: probe) }
@@ -133,22 +137,20 @@ struct AccountView: View {
 
     private func restoreIdentity() async throws {
         try await identity.restore()
-        guard identity.snapshot != nil else { return }
+        guard !signingOut, identity.snapshot != nil else { return }
         let profile = try await identity.accountProfile()
-        if try await !appleFlow.isAuthorized(userID: profile.appleUserId) {
-            probe.deviceRules.deactivate()
-            probe.stopNotifications()
-            try await identity.logout()
-        }
+        guard !signingOut else { return }
+        if try await !appleFlow.isAuthorized(userID: profile.appleUserId) { signOut() }
     }
 
     private func signOut() {
+        guard !signingOut else { return }
+        signingOut = true
         try? MemoryExportFiles.shared.purgeAll()
-        run {
-            probe.deviceRules.deactivate()
-            probe.stopNotifications()
-            try await identity.logout()
-        }
+        probe.deviceRules.deactivate()
+        probe.stopNotifications()
+        // If a foreground check is in flight, it will sign out before publishing its result.
+        if !loading { run() }
     }
 
     private func disconnectOldService() {
@@ -160,7 +162,7 @@ struct AccountView: View {
         }
     }
 
-    private func run(_ operation: @escaping @MainActor () async throws -> Void) {
+    private func run(_ operation: @escaping @MainActor () async throws -> Void = {}) {
         guard !loading else { return }
         loading = true
         error = nil
@@ -172,6 +174,15 @@ struct AccountView: View {
                 self.error = nil
             } catch {
                 self.error = display(error)
+            }
+            if signingOut {
+                do {
+                    try await identity.logout()
+                    error = nil
+                } catch {
+                    self.error = display(error)
+                }
+                signingOut = false
             }
             let current = identity.snapshot
             if current?.userID != account?.userID { try? MemoryExportFiles.shared.purgeAll() }

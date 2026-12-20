@@ -55,6 +55,45 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("active_apple_identities", minimum: 1, maximum: 1)
     }
 
+    func testLogoutDuringForegroundCheck() throws {
+        tab("我的")
+        tap("账号与连接")
+        XCTAssertTrue(app.staticTexts["已连接 Apple 账号"].appears(within: 10))
+        let prior = try fixtureCount("held_accounts")
+        try control("/network", body: ["state": "hold-account"])
+        defer { try? control("/network", body: ["state": "online"]) }
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        try waitForCount("held_accounts", minimum: prior + 1)
+        XCTAssertFalse(app.buttons["删除账号与数据"].isEnabled)
+        tap("退出登录")
+        tap("退出登录")
+        XCTAssertTrue(app.tabBars.buttons["我的"].waitForNonExistence(timeout: 5))
+        try control("/network", body: ["state": "online"])
+        XCTAssertTrue(app.buttons["login.apple"].appears(within: 12))
+        XCTAssertFalse(app.tabBars.buttons["对话"].exists)
+    }
+
+    func testClearHistoryRemovesQueuedMessageBeforeReconnect() throws {
+        send("Synthetic history for local deletion.")
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].appears(within: 15))
+        let before = try fixtureCount("user_messages")
+        try control("/network", body: ["state": "block-messages"])
+        defer { try? control("/network", body: ["state": "online"]) }
+        let queued = "Do not send after clearing this history."
+        send(queued)
+        XCTAssertTrue(app.staticTexts["待同步"].appears(within: 5))
+        tap("对话选项")
+        tap("清除对话历史")
+        tap("清除历史")
+        XCTAssertTrue(app.staticTexts["小皮在这里"].appears(within: 8))
+        try control("/network", body: ["state": "online"])
+        send("Synthetic message in the new context.")
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].appears(within: 15))
+        XCTAssertFalse(app.staticTexts[queued].exists)
+        XCTAssertEqual(try fixtureCount("user_messages"), before + 1)
+    }
+
     func testFirstMessageValidationKeepsDraft() throws {
         let conversationCount = try fixtureCount("conversations")
         app.terminate()
@@ -1068,9 +1107,7 @@ final class PersonalAgentUITests: XCTestCase {
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let prompt = system.alerts.containing(NSPredicate(format: "label CONTAINS[c] 'Notifications' OR label CONTAINS '通知'")).firstMatch
         if prompt.appears(within: 3) {
-            let allow = prompt.buttons.matching(NSPredicate(format: "label == 'Allow' OR label == '允许'")).firstMatch
-            XCTAssertTrue(allow.isHittable)
-            allow.tap()
+            acceptPermission(prompt, matching: NSPredicate(format: "label == 'Allow' OR label == '允许'"))
         }
         let notice = app.staticTexts.matching(NSPredicate(
             format: "identifier == 'approval.followupStatus' AND label CONTAINS '已设置'")).firstMatch
@@ -1130,7 +1167,15 @@ final class PersonalAgentUITests: XCTestCase {
         tap("task.schedule.recurrence")
         tap("每周自选")
         XCTAssertFalse(app.buttons["task.create"].isEnabled)
-        for day in [1, 3, 5] { tap("task.schedule.day.\(day)") }
+        for day in [1, 3, 5] {
+            let button = app.buttons["task.schedule.day.\(day)"]
+            XCTAssertFalse(button.isSelected)
+            tap("task.schedule.day.\(day)")
+            XCTAssertTrue(button.isSelected)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+        }
+        capture("每周多选与选中标识")
         // The form defaults to one hour from now, which may fall outside Monday/Wednesday/Friday.
         if !app.buttons["task.create"].isEnabled {
             let weekday = Calendar.current.component(.weekday, from: Date.now.addingTimeInterval(3600))
@@ -1512,14 +1557,19 @@ final class PersonalAgentUITests: XCTestCase {
         let positive = fullAccess
             ? NSPredicate(format: "label CONTAINS[c] 'Full Access' OR label CONTAINS '完全访问' OR label CONTAINS '完整访问'")
             : NSPredicate(format: "label == 'Allow' OR label == 'Add Events Only' OR label == '允许' OR label == '仅添加日程'")
+        acceptPermission(alert, matching: positive)
+    }
+
+    private func acceptPermission(_ alert: XCUIElement, matching positive: NSPredicate) {
+        // SpringBoard can expose the button while the prompt is still animating.
         let allow = alert.buttons.matching(positive).firstMatch
-        // Verify the system prompt actually closed rather than just that a tap was dispatched.
         for _ in 0..<2 {
+            guard alert.exists else { return }
             XCTAssertTrue(allow.exists && allow.isHittable && allow.isEnabled)
             allow.tap()
             if alert.waitForNonExistence(timeout: 3) { return }
         }
-        XCTFail("Calendar permission alert did not dismiss")
+        XCTFail("Permission alert did not dismiss")
     }
     private func switchOn(_ label: String) {
         let control = app.switches[label]

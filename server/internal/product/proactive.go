@@ -749,7 +749,11 @@ func (s *Service) selectTopicEvidence(ctx context.Context, tx pgx.Tx, owner stri
 	result := topicEvidenceSet{facts: []string{}, references: [][3]any{}}
 	remaining := 16000
 	if slices.Contains(scopes, "tasks.completed") {
-		rows, err := tx.Query(ctx, `SELECT id::text,version,instruction FROM tasks WHERE user_id=$1 AND lifecycle_state='completed' AND instruction IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 5`, owner)
+		rows, err := tx.Query(ctx, `SELECT id::text,version,instruction FROM tasks
+		    WHERE user_id=$1 AND lifecycle_state='completed' AND instruction IS NOT NULL
+		      AND (goal_kind<>'action' OR NOT EXISTS(SELECT 1 FROM tool_operations op
+		        WHERE op.id=`+latestTaskOperation+` AND op.user_id=tasks.user_id AND op.disputed))
+		    ORDER BY created_at DESC,id DESC LIMIT 5`, owner)
 		if err != nil {
 			return result, err
 		}
