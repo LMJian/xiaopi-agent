@@ -36,6 +36,9 @@ private struct WeeklyGoalWindow: Decodable, Identifiable {
     let resultMessageId: UUID?
     let progressCount: Int?
     let progressEntries: [ProgressSource]?
+    let checkpointTarget: Int?
+    var manualCount: Int { progressEntries?.filter { $0.source == "manual" }.count ?? 0 }
+    var editable: Bool { state == "scheduled" && endsAtMs > Date.now.timeIntervalSince1970.milliseconds }
     var id: Int { weekNo }
     var status: String {
         ["scheduled": startsAtMs > Date.now.timeIntervalSince1970.milliseconds ? "尚未开始" : "等待本期检查", "running": "正在检查", "prepared": "总结待发布", "reported": "总结已发布",
@@ -211,6 +214,12 @@ private struct GoalCreation: View {
     }
 }
 
+private struct CheckpointDraft: Identifiable {
+    let id: Int
+    let version: Int64
+    let target: Int
+}
+
 private struct GoalDetail: View {
     let identity: IdentityStore
     @ObservedObject var chat: ConversationStore
@@ -220,6 +229,9 @@ private struct GoalDetail: View {
     @State private var command: String?
     @State private var saving = false
     @State private var editLinks = false
+    @State private var checkpoint: CheckpointDraft?
+    @State private var checkpointTarget = 1
+    @State private var checkpointKey = UUID()
     @State private var draft: GoalReminderDraft?
     @State private var reminderSaved = false
     @State private var sourceTask: ProductTask?
@@ -243,15 +255,28 @@ private struct GoalDetail: View {
                     AppCard {
                         if let week = currentWeek {
                             let entries = week.progressEntries ?? []
-                            let manual = entries.filter { $0.source == "manual" }.count
+                            let manual = week.manualCount
                             let reminders = entries.filter { $0.taskResultKind == "reminder_published" }.count
                             let calendar = entries.filter { $0.taskResultKind == "calendar_succeeded" }.count
-                            Text("本周 \(week.progressCount ?? 0) / \(progress.weeklyTarget) 次").font(.headline)
+                            if week.checkpointTarget != nil {
+                                Text("本周进展共 \(week.progressCount ?? 0) 条").font(.headline)
+                            } else {
+                                Text("本周 \(week.progressCount ?? 0) / \(progress.weeklyTarget) 次").font(.headline)
+                            }
                             Text("手动记录 \(manual) 次 · 提醒发布 \(reminders) 次 · 日历写入 \(calendar) 次")
                                 .font(.subheadline)
                             if reminders > 0 {
                                 Text("提醒发布会计入进展，不代表你已完成目标。")
                                     .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if calendar > 0 || reminders > 0 {
+                                Text(calendar > 0 ? "日历写入计入进展。检查点是否达标只看手动记录。" : "检查点是否达标只看手动记录。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if manual < (week.checkpointTarget ?? progress.weeklyTarget), goal.state == "active",
+                               let next = goal.windows?.first(where: { $0.weekNo == week.weekNo + 1 && $0.editable }) {
+                                Button("调整下周检查点") { beginCheckpoint(next, progress) }
+                                    .disabled(saving).accessibilityIdentifier("goal.nextCheckpoint")
                             }
                             if goal.state == "active" {
                                 Button(recordAttempt == nil ? "记一次进展" : "重试记录") {
@@ -293,6 +318,19 @@ private struct GoalDetail: View {
                     AppCard {
                         Text("第 \(window.weekNo) 期 · \(window.status)").font(.headline)
                         Text("\(date(window.startsAtMs)) 至 \(date(window.endsAtMs))").font(.subheadline)
+                        if let progress = goal.progress {
+                            let target = window.checkpointTarget ?? progress.weeklyTarget
+                            let reached = window.manualCount >= target
+                            let status = reached ? "已达标" : window.editable ? "待达标" : "未达标"
+                            Label("检查点 · 手动记录 \(window.manualCount) / \(target) 次 · \(status)",
+                                  systemImage: reached ? "checkmark.circle.fill" : "flag")
+                                .font(.subheadline).accessibilityElement(children: .combine)
+                                .accessibilityIdentifier("goal.checkpoint.\(window.weekNo)")
+                            if window.editable && (goal.state == "active" || goal.state == "paused") {
+                                Button("设置第 \(window.weekNo) 周检查点") { beginCheckpoint(window, progress) }
+                                    .disabled(saving).accessibilityIdentifier("goal.editCheckpoint.\(window.weekNo)")
+                            }
+                        }
                         Text("检查 \(date(window.dueAtMs))\n补做截止 \(date(window.deadlineMs))").font(.caption).foregroundStyle(.secondary)
                         if let entries = window.progressEntries, !entries.isEmpty {
                             DisclosureGroup("进展来源 · \(entries.count) 条") {
@@ -334,6 +372,32 @@ private struct GoalDetail: View {
         .task(id: scene) { if scene == .active { await load() } }
         .onChange(of: scene) { _, phase in if phase != .active { generation = UUID() } }
         .refreshable { await load() }
+        .sheet(item: $checkpoint) { item in
+            NavigationStack {
+                Form {
+                    Section("按手动记录判定达标") {
+                        Picker("目标次数", selection: $checkpointTarget) {
+                            ForEach(1...30, id: \.self) { count in Text("\(count) 次").tag(count) }
+                        }.pickerStyle(.wheel)
+                        Text("只调整第 \(item.id) 周。提醒发布和日历写入仍会显示在进展来源中。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let error { InlineNotice(text: error) }
+                    Button("保存检查点") {
+                        Task {
+                            let fields = ["week_no": item.id, "checkpoint_target": checkpointTarget]
+                            if await update("set_checkpoint", fields: fields, key: checkpointKey, version: item.version) {
+                                checkpoint = nil
+                            }
+                        }
+                    }.disabled(checkpointTarget == item.target || goal.version != item.version)
+                }
+                .disabled(saving)
+                .navigationTitle("第 \(item.id) 周检查点").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { checkpoint = nil }.disabled(saving) } }
+                .onChange(of: checkpointTarget) { checkpointKey = UUID() }
+            }.interactiveDismissDisabled(saving)
+        }
         .sheet(item: $draft, onDismiss: { Task { await load() } }) { suggestion in
             ReminderForm(identity: identity, chat: chat, conversation: goal.conversationId, suggestedBy: suggestion) {
                 reminderSaved = true
@@ -356,6 +420,12 @@ private struct GoalDetail: View {
         .confirmationDialog("确认更改目标？", isPresented: Binding(get: { command != nil }, set: { if !$0 { command = nil } })) {
             if let command { Button(command == "cancel" ? "确认撤销授权" : "确认更改", role: command == "cancel" ? .destructive : nil) { Task { await update(command) } } }
         } message: { Text("暂停会终止在途检查并跳过已到期周期。恢复从之后符合条件的周期继续。取消会结束全部剩余周期。") }
+    }
+    private func beginCheckpoint(_ week: WeeklyGoalWindow, _ progress: GoalProgress) {
+        error = nil
+        checkpointKey = UUID()
+        checkpointTarget = week.checkpointTarget ?? progress.weeklyTarget
+        checkpoint = CheckpointDraft(id: week.weekNo, version: goal.version, target: checkpointTarget)
     }
     private func reasonText(_ reason: String) -> String {
         ["no_updates": "本期没有符合范围的新结果。", "window_deadline": "已超过48小时补做期限。", "run_deadline": "本次检查超过固定处理期限。", "source_changed": "来源或执行事实已变化，本期未发布。", "authorization_changed": "本期授权已暂停或撤销。", "job_exhausted": "本次处理已结束，请查看后续周期。"][reason] ?? "本期状态已记录。"
@@ -385,7 +455,7 @@ private struct GoalDetail: View {
     }
 
     @discardableResult
-    private func update(_ action: String, fields: [String: Any] = [:], key: UUID = UUID()) async -> Bool {
+    private func update(_ action: String, fields: [String: Any] = [:], key: UUID = UUID(), version: Int64? = nil) async -> Bool {
         guard !saving else { return false }
         command = nil
         generation = UUID()
@@ -393,7 +463,7 @@ private struct GoalDetail: View {
         defer { saving = false }
         do {
             var body = fields
-            body["expected_version"] = goal.version
+            body["expected_version"] = version ?? goal.version
             body["command"] = action
             body["idempotency_key"] = key.uuidString.lowercased()
             let data = try await identity.productRequest("PATCH", "v1/goals/" + goal.id.uuidString.lowercased(),

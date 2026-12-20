@@ -1,4 +1,11 @@
 {
+  "UpdateGoal": {
+    "command": "set_checkpoint",
+    "week_no": 2,
+    "checkpoint_target": 4,
+    "expected_version": 1,
+    "idempotency_key": "00000000-0000-4000-8000-000000000002"
+  },
   "PostMessage": {
     "client_message_id": "00000000-0000-4000-8000-000000000001",
     "content": "Synthetic M0 message"

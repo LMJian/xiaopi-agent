@@ -121,8 +121,9 @@ func (s *Service) ingestOne(ctx context.Context, p Session, in DeviceEvent) (eve
             AND (NOT $7::boolean OR NOT EXISTS(SELECT 1 FROM event_dispatches prior JOIN events e
                 ON e.device_id=prior.device_id AND e.id=prior.event_id WHERE prior.subscription_id=s.id
                 AND prior.created_at>now()-interval '24 hours' AND prior.state IN ('pending','dispatched')
-                AND e.window_key=$8))`, in.ID, p.DeviceID, p.UserID, in.Watch, in.Revision, occurred,
-			rule.Emit.New == "future_only", in.Window)
+                AND (e.window_key=$8 OR ($9::boolean AND e.occurred_at > $6::timestamptz - interval '10 minutes'
+                   AND e.occurred_at < $6::timestamptz + interval '10 minutes'))))`, in.ID, p.DeviceID, p.UserID, in.Watch, in.Revision, occurred,
+			rule.Emit.New == "future_only", in.Window, rule.isDeparture())
 		if e != nil {
 			return eventIngestReceipt{}, e
 		}

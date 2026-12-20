@@ -61,7 +61,7 @@ const taskReadBaseColumns = taskColumns + `,
     (SELECT o.state FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
     (SELECT (extract(epoch FROM o.deadline)*1000)::bigint FROM task_occurrences o WHERE o.task_id=tasks.id ORDER BY o.created_at DESC,o.id DESC LIMIT 1),
     (SELECT jsonb_build_object('time_zone',q.time_zone,'first_fire_at_ms',(extract(epoch FROM q.first_fire_at)*1000)::bigint,
-        'recurrence',q.recurrence,'next_fire_at_ms',CASE WHEN tasks.expires_at>now() THEN (extract(epoch FROM q.next_fire_at)*1000)::bigint END)
+        'recurrence',q.recurrence,'week_days',q.week_days,'next_fire_at_ms',CASE WHEN tasks.expires_at>now() THEN (extract(epoch FROM q.next_fire_at)*1000)::bigint END)
       FROM task_schedules q WHERE q.task_id=tasks.id AND q.user_id=tasks.user_id)` + taskFactsBase
 
 const taskReadColumns = taskReadBaseColumns + `),tasks.timeline_seq`

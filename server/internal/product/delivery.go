@@ -256,7 +256,11 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			return nil, err
 		}
 		var allowed bool
-		err = tx.QueryRow(ctx, `SELECT (cr.target_task_id IS NULL OR EXISTS(SELECT 1 FROM tasks target WHERE target.id=cr.target_task_id AND target.user_id=cr.user_id AND target.conversation_id=cr.conversation_id AND target.version=cr.task_version)) AND (cr.occurrence_id IS NULL OR EXISTS(
+		err = tx.QueryRow(ctx, `SELECT NOT EXISTS(
+            SELECT 1 FROM messages input WHERE input.id=cr.input_message_id AND input.reply_to IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM messages WHERE id=input.reply_to AND user_id=cr.user_id
+                AND conversation_id=cr.conversation_id AND `+visibleSuggestion+`))
+            AND (cr.target_task_id IS NULL OR EXISTS(SELECT 1 FROM tasks target WHERE target.id=cr.target_task_id AND target.user_id=cr.user_id AND target.conversation_id=cr.conversation_id AND target.version=cr.task_version)) AND (cr.occurrence_id IS NULL OR EXISTS(
             SELECT 1 FROM task_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.id=cr.occurrence_id AND
             t.version=cr.task_version AND t.intent_state='active'
               AND NOT EXISTS(SELECT 1 FROM tool_operations tool WHERE tool.run_id=cr.run_id AND tool.disputed)

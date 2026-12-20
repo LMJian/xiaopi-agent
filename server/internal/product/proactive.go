@@ -217,7 +217,7 @@ func (s *Service) SetTopic(ctx context.Context, p Session, key string, in TopicS
 			_, err = tx.Exec(ctx, `INSERT INTO topic_settings(task_id,user_id,grant_id,data_scopes,time_zone,cooldown_seconds,quiet_start,quiet_end,next_due)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+($6::integer * interval '1 second'))`, t.ID, p.UserID, id(), in.Scopes, in.Zone, in.Cooldown, in.QuietStart, in.QuietEnd)
 		} else {
-			if err = stopTaskWork(ctx, tx, p.UserID, t.ID); err != nil {
+			if err = stopTopicWork(ctx, tx, p.UserID, t.ID); err != nil {
 				return t, err
 			}
 			intent := "paused"
@@ -248,6 +248,34 @@ func (s *Service) SetTopic(ctx context.Context, p Session, key string, in TopicS
 		}
 		return loadTopic(ctx, tx, p.UserID)
 	})
+}
+
+func stopTopicWork(ctx context.Context, tx pgx.Tx, owner, task string) error {
+	if err := stopQuotedRuns(ctx, tx, owner, &task); err != nil {
+		return err
+	}
+	return stopTaskWork(ctx, tx, owner, task)
+}
+
+// The account lock serializes new questions with a topic or memory change.
+// A memory epoch change invalidates references across all of the user's topics.
+func stopQuotedRuns(ctx context.Context, tx pgx.Tx, owner string, task *string) error {
+	rows, err := tx.Query(ctx, `SELECT cr.run_id::text FROM candidates c
+        JOIN messages m ON m.user_id=c.user_id AND m.reply_to=c.message_id AND m.role='user'
+        JOIN conversation_runs cr ON cr.user_id=c.user_id AND cr.input_message_id=m.id
+        JOIN runs r ON r.id=cr.run_id AND r.user_id=cr.user_id
+        LEFT JOIN prepared_outputs po ON po.run_id=r.id
+        WHERE c.user_id=$1 AND ($2::uuid IS NULL OR c.task_id=$2) AND c.state='published'
+          AND (r.state NOT IN ('succeeded','failed','canceled') OR po.state IN ('pending','failed'))
+        ORDER BY cr.run_id`, owner, task)
+	if err != nil {
+		return err
+	}
+	runs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	return invalidateSourceRuns(ctx, tx, owner, runs, "source_changed")
 }
 
 func stopTaskWork(ctx context.Context, tx pgx.Tx, owner, task string) error {
@@ -321,7 +349,12 @@ func (s *Service) TopicFeedback(ctx context.Context, p Session, key string, in F
 			return nil, notFound(err)
 		}
 		if in.Kind == "stop_topic" || in.Kind == "too_frequent" {
-			if err = stopTaskWork(ctx, tx, p.UserID, task); err != nil {
+			// Reducing frequency leaves the grant and user-initiated questions intact.
+			stop := stopTaskWork
+			if in.Kind == "stop_topic" {
+				stop = stopTopicWork
+			}
+			if err = stop(ctx, tx, p.UserID, task); err != nil {
 				return nil, err
 			}
 			if _, err = tx.Exec(ctx, `UPDATE tasks SET version=version+1,intent_state=CASE WHEN $2='stop_topic' THEN 'paused' ELSE intent_state END,active_run_id=NULL WHERE id=$1`, task, in.Kind); err != nil {
@@ -383,7 +416,7 @@ func (s *Service) RevokeGrant(ctx context.Context, p Session, grant string, in D
 		if tag.RowsAffected() != 1 {
 			return nil, fault.Conflict
 		}
-		if err = stopTaskWork(ctx, tx, p.UserID, task); err != nil {
+		if err = stopTopicWork(ctx, tx, p.UserID, task); err != nil {
 			return nil, err
 		}
 		out := Object{"id": grant, "version": in.Version + 1}

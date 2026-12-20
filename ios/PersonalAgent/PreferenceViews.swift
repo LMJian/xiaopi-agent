@@ -45,6 +45,11 @@ struct SuggestionsHome: View {
                         .accessibilityIdentifier("suggestion.memoryReferences")
                         Divider()
                         CardActions {
+                            NavigationLink("接着问") {
+                                ChatDetail(store: chat, identity: identity, conversation: item.conversationId,
+                                    locator: MessageLocator(conversation: item.conversationId, message: item.id),
+                                    quotedMessage: item.id)
+                            }
                             NavigationLink("打开相关对话") {
                                 NotificationConversation(store: chat, identity: identity,
                                     target: MessageLocator(conversation: item.conversationId, message: item.id))

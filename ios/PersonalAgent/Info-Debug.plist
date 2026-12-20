@@ -26,13 +26,13 @@
 		<true/>
 	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>在你查看明日空档时，小皮只在本机读取日历时间，日程内容不会上传。</string>
+	<string>小皮可在本机查看今天的安排和今明两天空档，核对并按你的确认改期或撤销小皮创建的日程。读取的日历内容不会上传。</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>在你确认后将约定的日程写入系统日历。</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>你允许后，读取当天步数以在设备上判断提醒条件。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>你启用地点提醒后，观察进入你指定区域的事件。</string>
+	<string>你启用地点提醒后，在本机判断是否进入或离开指定区域。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>使用当前位置登记你主动设置的提醒地点。</string>
 	<key>UILaunchScreen</key>

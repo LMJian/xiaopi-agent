@@ -192,6 +192,9 @@
           "$ref": "#/$defs/ArrivalCondition"
         },
         {
+          "$ref": "#/$defs/DepartureCondition"
+        },
+        {
           "$ref": "#/$defs/WorkoutCondition"
         },
         {
@@ -533,13 +536,35 @@
         },
         "task_continuation": {
           "$ref": "#/$defs/TaskContinuation"
+        },
+        "suggestion_message_id": {
+          "type": "string",
+          "format": "uuid"
         }
       },
       "required": [
         "client_message_id",
         "content"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "dependentSchemas": {
+        "suggestion_message_id": {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "target_task_id"
+                ]
+              },
+              {
+                "required": [
+                  "task_continuation"
+                ]
+              }
+            ]
+          }
+        }
+      }
     },
     "AcceptedMessage": {
       "type": "object",
@@ -2900,6 +2925,11 @@
           "items": {
             "$ref": "#/$defs/GoalProgressEntry"
           }
+        },
+        "checkpoint_target": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
         }
       },
       "required": [
@@ -3035,7 +3065,8 @@
             "resume",
             "cancel",
             "set_tasks",
-            "record_progress"
+            "record_progress",
+            "set_checkpoint"
           ]
         },
         "idempotency_key": {
@@ -3054,6 +3085,16 @@
         "occurred_at_ms": {
           "type": "integer",
           "minimum": 1
+        },
+        "week_no": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "checkpoint_target": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
         }
       },
       "required": [
@@ -3088,6 +3129,16 @@
                 "required": [
                   "occurred_at_ms"
                 ]
+              },
+              {
+                "required": [
+                  "week_no"
+                ]
+              },
+              {
+                "required": [
+                  "checkpoint_target"
+                ]
               }
             ]
           }
@@ -3108,6 +3159,16 @@
                 "required": [
                   "occurred_at_ms"
                 ]
+              },
+              {
+                "required": [
+                  "week_no"
+                ]
+              },
+              {
+                "required": [
+                  "checkpoint_target"
+                ]
               }
             ]
           }
@@ -3127,6 +3188,42 @@
               {
                 "required": [
                   "task_ids"
+                ]
+              },
+              {
+                "required": [
+                  "week_no"
+                ]
+              },
+              {
+                "required": [
+                  "checkpoint_target"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "command": {
+              "const": "set_checkpoint"
+            }
+          },
+          "required": [
+            "command",
+            "week_no",
+            "checkpoint_target"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "task_ids"
+                ]
+              },
+              {
+                "required": [
+                  "occurred_at_ms"
                 ]
               }
             ]
@@ -3529,6 +3626,18 @@
         }
       ]
     },
+    "WeekDays": {
+      "description": "ISO weekday numbers in strictly ascending order. Monday is 1. Include the first scheduled weekday in the selected time zone.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 7,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 7
+      }
+    },
     "ReminderScheduleInput": {
       "type": "object",
       "properties": {
@@ -3546,7 +3655,30 @@
           "enum": [
             "once",
             "daily",
-            "weekdays"
+            "weekdays",
+            "weekly"
+          ]
+        },
+        "week_days": {
+          "$ref": "#/$defs/WeekDays"
+        }
+      },
+      "if": {
+        "properties": {
+          "recurrence": {
+            "const": "weekly"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "week_days"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "week_days"
           ]
         }
       },
@@ -3574,8 +3706,12 @@
           "enum": [
             "once",
             "daily",
-            "weekdays"
+            "weekdays",
+            "weekly"
           ]
+        },
+        "week_days": {
+          "$ref": "#/$defs/WeekDays"
         },
         "next_fire_at_ms": {
           "anyOf": [
@@ -3586,6 +3722,25 @@
             {
               "type": "null"
             }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "recurrence": {
+            "const": "weekly"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "week_days"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "week_days"
           ]
         }
       },
@@ -3709,7 +3864,14 @@
             },
             "conditions": {
               "items": {
-                "$ref": "#/$defs/WorkoutCondition"
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/WorkoutCondition"
+                  },
+                  {
+                    "$ref": "#/$defs/DepartureCondition"
+                  }
+                ]
               },
               "maxItems": 1
             }
@@ -3901,6 +4063,31 @@
         },
         "place_ref": {
           "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "place_ref"
+      ],
+      "additionalProperties": false
+    },
+    "DepartureCondition": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "kind": {
+          "const": "location.exited"
+        },
+        "place_ref": {
+          "enum": [
+            "home",
+            "work"
+          ]
         }
       },
       "required": [
@@ -4107,6 +4294,77 @@
         "user_message_id",
         "run_id",
         "client_message_id"
+      ],
+      "additionalProperties": false
+    },
+    "ActivityList": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "conversation_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "message_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "task_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "operation_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "created_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "run_id",
+              "conversation_id",
+              "message_id",
+              "task_id",
+              "operation_id",
+              "kind",
+              "state",
+              "created_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 32
+        },
+        "next_cursor": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "items"
       ],
       "additionalProperties": false
     }

@@ -3,6 +3,7 @@ package product
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -18,6 +19,7 @@ type ScheduleInput struct {
 	Zone       string `json:"time_zone"`
 	First      int64  `json:"first_fire_at_ms"`
 	Recurrence string `json:"recurrence"`
+	WeekDays   []int  `json:"week_days,omitempty"`
 }
 
 type Schedule struct {
@@ -34,15 +36,33 @@ func (in ScheduleInput) validate(now time.Time, expiresAt int64) error {
 	if !first.After(now) || in.First >= expiresAt {
 		return fault.Invalid
 	}
+	if in.Recurrence == "weekly" {
+		previous := 0
+		for _, day := range in.WeekDays {
+			if day <= previous || day > 7 {
+				return fault.Invalid
+			}
+			previous = day
+		}
+	} else if in.WeekDays != nil {
+		return fault.Invalid
+	}
+	if !in.includes(first.In(zone).Weekday()) {
+		return fault.Invalid
+	}
+	return nil
+}
+
+func (in ScheduleInput) includes(weekday time.Weekday) bool {
 	switch in.Recurrence {
 	case "once", "daily":
-		return nil
+		return true
 	case "weekdays":
-		if weekday := first.In(zone).Weekday(); weekday >= time.Monday && weekday <= time.Friday {
-			return nil
-		}
+		return weekday >= time.Monday && weekday <= time.Friday
+	case "weekly":
+		return slices.Contains(in.WeekDays, (int(weekday)+6)%7+1)
 	}
-	return fault.Invalid
+	return false
 }
 
 // nextScheduled returns the first eligible instant on or after the supplied bound.
@@ -57,8 +77,9 @@ func nextScheduled(in ScheduleInput, zone *time.Location, bound time.Time) time.
 	local := bound.In(zone)
 	date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
 	wall := first.In(zone)
-	for day := 0; day <= 7; day++ {
-		if weekday := date.Weekday(); in.Recurrence != "weekdays" || weekday >= time.Monday && weekday <= time.Friday {
+	// A once-a-week reminder can skip its next selected day during a DST gap.
+	for day := 0; day <= 14; day++ {
+		if in.includes(date.Weekday()) {
 			candidate := time.Date(date.Year(), date.Month(), date.Day(), wall.Hour(), wall.Minute(), wall.Second(), wall.Nanosecond(), time.UTC)
 			instant := firstWallInstant(candidate, zone)
 			if !instant.IsZero() && !instant.Before(bound) {
@@ -104,17 +125,17 @@ func putSchedule(ctx context.Context, tx pgx.Tx, owner, task, intent string, in 
 			next = &at
 		}
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO task_schedules(user_id,task_id,time_zone,first_fire_at,next_fire_at,recurrence)
-	    VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(task_id) DO UPDATE SET time_zone=EXCLUDED.time_zone,
-	    first_fire_at=EXCLUDED.first_fire_at,next_fire_at=EXCLUDED.next_fire_at,recurrence=EXCLUDED.recurrence`,
-		owner, task, in.Zone, time.UnixMilli(in.First), next, in.Recurrence)
+	_, err = tx.Exec(ctx, `INSERT INTO task_schedules(user_id,task_id,time_zone,first_fire_at,next_fire_at,recurrence,week_days)
+	    VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(task_id) DO UPDATE SET time_zone=EXCLUDED.time_zone,
+	    first_fire_at=EXCLUDED.first_fire_at,next_fire_at=EXCLUDED.next_fire_at,recurrence=EXCLUDED.recurrence,week_days=EXCLUDED.week_days`,
+		owner, task, in.Zone, time.UnixMilli(in.First), next, in.Recurrence, in.WeekDays)
 	return err
 }
 
 func readSchedule(ctx context.Context, tx pgx.Tx, owner, task string) (ScheduleInput, error) {
 	var in ScheduleInput
-	err := tx.QueryRow(ctx, `SELECT time_zone,(extract(epoch FROM first_fire_at)*1000)::bigint,recurrence
-	    FROM task_schedules WHERE user_id=$1 AND task_id=$2`, owner, task).Scan(&in.Zone, &in.First, &in.Recurrence)
+	err := tx.QueryRow(ctx, `SELECT time_zone,(extract(epoch FROM first_fire_at)*1000)::bigint,recurrence,week_days
+	    FROM task_schedules WHERE user_id=$1 AND task_id=$2`, owner, task).Scan(&in.Zone, &in.First, &in.Recurrence, &in.WeekDays)
 	return in, err
 }
 
@@ -157,12 +178,12 @@ func (s *Service) claimSchedule(ctx context.Context, owner, task string) error {
 		var due, expires, now time.Time
 		var conversation string
 		var delay, version int64
-		err = tx.QueryRow(ctx, `SELECT q.time_zone,(extract(epoch FROM q.first_fire_at)*1000)::bigint,q.recurrence,
+		err = tx.QueryRow(ctx, `SELECT q.time_zone,(extract(epoch FROM q.first_fire_at)*1000)::bigint,q.recurrence,q.week_days,
 		    q.next_fire_at,t.expires_at,now(),t.conversation_id::text,t.version,t.max_delay_ms
 		    FROM tasks t JOIN task_schedules q ON q.task_id=t.id AND q.user_id=t.user_id
 		    WHERE t.id=$1 AND t.user_id=$2 AND t.intent_state='active' AND t.lifecycle_state='open'
 		      AND t.expires_at>now() AND t.active_run_id IS NULL AND q.next_fire_at<=now() FOR UPDATE OF t,q`,
-			task, owner).Scan(&in.Zone, &in.First, &in.Recurrence, &due, &expires, &now, &conversation, &version, &delay)
+			task, owner).Scan(&in.Zone, &in.First, &in.Recurrence, &in.WeekDays, &due, &expires, &now, &conversation, &version, &delay)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return empty, nil
 		}

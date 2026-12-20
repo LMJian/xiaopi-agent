@@ -107,6 +107,18 @@ func updateGoalProgress(ctx context.Context, tx pgx.Tx, owner, goal string, in U
 	if !configured {
 		return fault.Conflict
 	}
+	if in.Command == "set_checkpoint" {
+		tag, err := tx.Exec(ctx, `UPDATE goal_review_windows SET checkpoint_target=$4
+		    WHERE user_id=$1 AND goal_id=$2 AND week_no=$3 AND state='scheduled' AND ends_at>clock_timestamp()`,
+			owner, goal, *in.WeekNo, *in.CheckpointTarget)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fault.Conflict
+		}
+		return nil
+	}
 	if in.Command == "set_tasks" {
 		ids := *in.TaskIDs
 		if ids == nil || len(ids) > goalTaskLimit {
@@ -178,15 +190,22 @@ func stampTaskProgress(ctx context.Context, tx pgx.Tx, owner, operation, run str
 }
 
 func goalProgressRecap(ctx context.Context, tx pgx.Tx, owner, goal string, week int) (string, error) {
-	var target, count int
-	err := tx.QueryRow(ctx, `SELECT c.weekly_target,(SELECT count(*) FROM goal_progress_entries e
-	    WHERE e.user_id=c.user_id AND e.goal_id=c.goal_id AND e.week_no=$3)
-	    FROM goal_progress_config c WHERE c.user_id=$1 AND c.goal_id=$2`, owner, goal, week).Scan(&target, &count)
+	var target, count, manual int
+	var checkpoint *int
+	err := tx.QueryRow(ctx, `SELECT c.weekly_target,w.checkpoint_target,count(e.id),count(e.id) FILTER (WHERE e.source='manual')
+	    FROM goal_progress_config c JOIN goal_review_windows w USING (user_id,goal_id)
+	    LEFT JOIN goal_progress_entries e ON e.user_id=w.user_id AND e.goal_id=w.goal_id AND e.week_no=w.week_no
+	    WHERE c.user_id=$1 AND c.goal_id=$2 AND w.week_no=$3 GROUP BY c.weekly_target,w.checkpoint_target`,
+		owner, goal, week).Scan(&target, &checkpoint, &count, &manual)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("本周目标进展 %d / %d", count, target), nil
+	// The original aggregate is part of the evidence digest for pending reviews.
+	if checkpoint == nil {
+		return fmt.Sprintf("本周目标进展 %d / %d", count, target), nil
+	}
+	return fmt.Sprintf("本周共 %d 条进展，检查点按手动记录计算，已记 %d / %d 次。", count, manual, *checkpoint), nil
 }

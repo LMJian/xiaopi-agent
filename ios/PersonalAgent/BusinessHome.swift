@@ -5,6 +5,8 @@ import SwiftUI
 
 struct ConversationItem: Decodable, Identifiable {
     let conversationId: UUID
+    let lastEventSeq: Int64
+    let contextVersion: Int64
     let digestSourceCount: Int?
     let title: String?
     let preview: String?
@@ -86,6 +88,7 @@ struct QueuedMessage: Codable, Identifiable {
     let id: UUID
     let text: String
     let taskContext: TaskChatContext?
+    var suggestionMessageId: UUID?
     var conflict: Bool?
 }
 
@@ -193,6 +196,7 @@ struct TaskPage: Decodable {
 @MainActor
 final class ConversationStore: ObservableObject {
     @Published private(set) var list: [ConversationItem] = []
+    @Published var searchTarget: MessageLocator?
     @Published private(set) var selected: UUID?
     @Published private(set) var state = LocalConversation()
     @Published private(set) var actionCards: [UUID: ConversationAction] = [:]
@@ -259,6 +263,14 @@ final class ConversationStore: ObservableObject {
               identity.snapshot?.userID == account else { throw IdentityError.response }
         select(result.conversationId)
         state.digestSourceCount = request.sources.count
+    }
+
+    func validateSearchResult(_ item: ConversationItem) async throws -> Bool {
+        let path = "v1/conversations/" + item.id.uuidString.lowercased() + query("after", String(item.lastEventSeq))
+        let data = try await identity.productRequest("GET", path)
+        let page = try productDecode(ConversationPage.self, from: data)
+        return identity.snapshot?.userID == account && page.contextVersion == item.contextVersion
+            && page.snapshotSeq == item.lastEventSeq
     }
 
     func loadMoreConversations() async { await loadConversations(more: true) }
@@ -360,7 +372,7 @@ final class ConversationStore: ObservableObject {
         if conversationListState.isLoading { conversationListState = list.isEmpty ? .idle : .loaded }
     }
 
-    func enqueue(_ text: String, in uuid: UUID, taskContext: TaskChatContext? = nil) -> Bool {
+    func enqueue(_ text: String, in uuid: UUID, taskContext: TaskChatContext? = nil, quote: UUID? = nil) -> Bool {
         guard selected == uuid, identity.snapshot?.userID == account, taskContext == nil || taskContext?.conversationId == uuid else { return false }
         guard let clean = validatedMessage(text) else { return false }
         guard !clearingDigest, state.digestSourceCount == nil || !state.messages.isEmpty else { return false }
@@ -373,7 +385,7 @@ final class ConversationStore: ObservableObject {
             return false
         }
         do {
-            state = try queuedState(clean, for: uuid, current: state, taskContext: taskContext)
+            state = try queuedState(clean, for: uuid, current: state, taskContext: taskContext, quote: quote)
             error = nil
             return true
         } catch {
@@ -393,9 +405,9 @@ final class ConversationStore: ObservableObject {
     }
 
     private func queuedState(_ text: String, for uuid: UUID, current: LocalConversation,
-                             taskContext: TaskChatContext? = nil) throws -> LocalConversation {
+                             taskContext: TaskChatContext? = nil, quote: UUID? = nil) throws -> LocalConversation {
         var next = current
-        next.pending.append(QueuedMessage(id: UUID(), text: text, taskContext: taskContext, conflict: nil))
+        next.pending.append(QueuedMessage(id: UUID(), text: text, taskContext: taskContext, suggestionMessageId: quote, conflict: nil))
         try persist(next, for: uuid)
         return next
     }
@@ -414,6 +426,9 @@ final class ConversationStore: ObservableObject {
                 guard selected == uuid else { return }
                 guard item.conflict != true else { continue }
                 var payload: [String: Any] = ["client_message_id": item.id.uuidString.lowercased(), "content": item.text]
+                if let quote = item.suggestionMessageId {
+                    payload["suggestion_message_id"] = quote.uuidString.lowercased()
+                }
                 if let context = item.taskContext {
                     payload["target_task_id"] = context.taskId.uuidString.lowercased()
                     payload["task_continuation"] = context.continuation.request
@@ -429,13 +444,18 @@ final class ConversationStore: ObservableObject {
                         self.error = "整理来源不可用。请从历史会话重新选择。"
                         return
                     }
-                    if (error as? IdentityError)?.status == 409, item.taskContext != nil,
+                    if let code = (error as? IdentityError)?.status,
+                       (code == 409 && item.taskContext != nil) || ([404, 409, 422].contains(code) && item.suggestionMessageId != nil),
                        selected == uuid, identity.snapshot?.userID == account,
                        let index = state.pending.firstIndex(where: { $0.id == item.id }) {
                         var next = state
                         next.pending[index].conflict = true
                         try persist(next, for: uuid)
                         state = next
+                        if item.suggestionMessageId != nil {
+                            self.error = "引用已失效。请检查建议和授权，或移除引用后重新发送。"
+                            continue
+                        }
                     }
                     throw error
                 }
@@ -606,21 +626,24 @@ final class ConversationStore: ObservableObject {
         return nil
     }
 
-    func supplement(_ locator: MessageLocator) async {
-        guard selected == locator.conversation else { return }
+    @discardableResult
+    func supplement(_ locator: MessageLocator) async -> Bool {
+        guard selected == locator.conversation, identity.snapshot?.userID == account else { return false }
         let contextVersion = state.contextVersion
         do {
             let data = try await identity.productRequest("GET",
                 "v1/conversations/" + locator.conversation.uuidString.lowercased() + "/messages/" + locator.message.uuidString.lowercased())
             let fromServer = try productDecode(ChatMessage.self, from: data)
-            guard selected == locator.conversation, state.contextVersion == contextVersion else { return }
+            guard !Task.isCancelled, selected == locator.conversation, state.contextVersion == contextVersion,
+                  identity.snapshot?.userID == account, fromServer.id == locator.message else { return false }
             var next = state
             next.messages.removeAll { $0.id == fromServer.id }
             next.messages.append(fromServer)
             next.messages.sort { $0.seq < $1.seq }
             try persist(next, for: locator.conversation)
             state = next
-            presentations.record([receipt(fromServer, stage: "stored")])
+            if fromServer.role == "assistant" { presentations.record([receipt(fromServer, stage: "stored")]) }
+            return true
         } catch {
             if (error as? IdentityError)?.status == 404, selected == locator.conversation,
                state.contextVersion == contextVersion {
@@ -632,6 +655,7 @@ final class ConversationStore: ObservableObject {
                 } catch { report(error) }
             }
             report(error)
+            return false
         }
     }
 
@@ -793,6 +817,11 @@ struct ChatHome: View {
                 Button("历史会话", systemImage: "text.bubble") { history = true }
                     .labelStyle(.iconOnly).disabled(creating)
             }
+            if chat.selected == nil {
+                ToolbarItem(placement: .topBarLeading) {
+                    TodayOverviewButton(identity: identity, draft: $draft).disabled(creating)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("待确认事项", systemImage: "checkmark.bubble") { actions = true }.labelStyle(.iconOnly)
             }
@@ -814,6 +843,19 @@ struct ChatHome: View {
 
 struct BusinessHome: View {
     @ObservedObject var chat: ConversationStore
+    @State private var search = ""
+    @State private var selection = UUID()
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var matches: [ConversationItem] {
+        guard !query.isEmpty else { return chat.list }
+        return chat.list.filter { item in
+            [item.title, item.preview].compactMap { $0 }.contains { $0.localizedStandardContains(query) }
+        }
+    }
+    private var hits: [ChatMessage] {
+        guard !query.isEmpty else { return [] }
+        return chat.state.messages.filter { $0.fallbackText.localizedStandardContains(query) }
+    }
     @Environment(\.scenePhase) private var scene
     @State private var creating = false
     @State private var creationError: String?
@@ -840,10 +882,58 @@ struct BusinessHome: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }.buttonStyle(.bordered).disabled(creating).accessibilityIdentifier("digest.open")
                 if let creationError { InlineNotice(text: creationError, symbol: "exclamationmark.circle") }
-                ForEach(chat.list) { conversation in
+                if !query.isEmpty {
+                    Text("搜索已加载的会话标题、预览和当前对话消息").font(.footnote).foregroundStyle(.secondary)
+                    if let selected = chat.selected, !hits.isEmpty {
+                        Text("当前对话").font(.headline)
+                        ForEach(hits) { hit in
+                            Button {
+                                let target = MessageLocator(conversation: selected, message: hit.id)
+                                let token = UUID()
+                                selection = token
+                                Task {
+                                    let found = await chat.supplement(target)
+                                    guard selection == token, chat.selected == selected else { return }
+                                    if found {
+                                        chat.searchTarget = target
+                                        dismiss()
+                                    } else { creationError = "无法打开原消息，请刷新后再试。" }
+                                }
+                            } label: {
+                                Label(hit.fallbackText, systemImage: "text.bubble")
+                                    .multilineTextAlignment(.leading).lineLimit(3).frame(minHeight: 44)
+                            }.accessibilityIdentifier("history.hit")
+                        }
+                    }
+                    if !matches.isEmpty { Text("相关会话").font(.headline) }
+                    if hits.isEmpty && matches.isEmpty {
+                        Text(chat.hasMoreConversations ? "暂未找到，可以加载更多对话。" : "已加载内容中没有匹配项。")
+                    }
+                }
+                ForEach(matches) { conversation in
                     Button {
-                        chat.select(conversation.id)
-                        dismiss()
+                        if query.isEmpty {
+                            chat.select(conversation.id)
+                            dismiss()
+                        } else {
+                            let token = UUID()
+                            selection = token
+                            Task {
+                                do {
+                                    let valid = try await chat.validateSearchResult(conversation)
+                                    guard selection == token else { return }
+                                    if valid {
+                                        chat.select(conversation.id)
+                                        dismiss()
+                                    } else {
+                                        creationError = "会话已变化，请重新选择。"
+                                        await chat.refreshList()
+                                    }
+                                } catch {
+                                    if selection == token { creationError = productErrorText(error) }
+                                }
+                            }
+                        }
                     } label: {
                         AppCard {
                             if let count = conversation.digestSourceCount {
@@ -875,12 +965,14 @@ struct BusinessHome: View {
         }
         .background(AppStyle.background)
         .navigationTitle("历史会话").navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "查找历史会话和消息")
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         .task(id: scene) {
             if scene == .active { await chat.refreshList() }
             else { chat.invalidateDigestPreviews() }
         }
-        .onDisappear { chat.invalidateDigestPreviews() }
+        .onChange(of: search) { selection = UUID(); creationError = nil }
+        .onDisappear { selection = UUID(); chat.invalidateDigestPreviews() }
         .refreshable { await chat.refreshList() }
     }
 }
@@ -901,6 +993,9 @@ struct ChatDetail: View {
     let identity: IdentityStore
     @State var conversation: UUID
     var locator: MessageLocator? = nil
+    @State var quotedMessage: UUID? = nil
+    @State private var jump: UUID?
+    @State private var highlighted: UUID?
     var taskContext: TaskChatContext? = nil
     var didChangeTasks: () -> Void = {}
     @State private var draft = ""
@@ -966,6 +1061,7 @@ struct ChatDetail: View {
                     ForEach(messages.dropFirst(start)) { message in
                         VStack(alignment: .leading, spacing: 20) {
                             MessageRow(message: message, store: store, identity: identity, conversation: conversation)
+                                .background(highlighted == message.id ? Color.accentColor.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 12))
                                 .onChatVisibilityChange { visible in
                                     if visible && scene == .active { store.displayed(message) }
                                 }
@@ -992,6 +1088,7 @@ struct ChatDetail: View {
                                 }
                             }
                         }
+                        .id(message.id)
                     }
                     ForEach(store.state.drafts, id: \.displayID) { item in
                         VStack(alignment: .leading, spacing: 9) {
@@ -1003,9 +1100,17 @@ struct ChatDetail: View {
                         VStack(alignment: .trailing, spacing: 5) {
                             Text(item.text).accessibilityValue(Text("你"))
                                 .padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
-                            Text(item.conflict == true ? "任务状态已变化，原请求已保留" : "待同步").font(.caption).foregroundStyle(.secondary)
+                            Text(item.conflict == true ? (item.suggestionMessageId == nil ? "任务状态已变化，原请求已保留" : "引用不可用，消息未发送") : "待同步").font(.caption).foregroundStyle(.secondary)
                             if item.conflict == true {
-                                Button("刷新任务状态") { Task { await prepareRetry(item) } }
+                                if item.suggestionMessageId != nil {
+                                    Button("去掉引用，重新编辑") {
+                                        draft = item.text
+                                        quotedMessage = nil
+                                        store.discardPending(item)
+                                    }.disabled(!draft.isEmpty)
+                                } else {
+                                    Button("刷新任务状态") { Task { await prepareRetry(item) } }
+                                }
                                 Button("移除待发送消息", role: .destructive) { store.discardPending(item) }
                             }
                         }
@@ -1026,6 +1131,20 @@ struct ChatDetail: View {
             .defaultScrollAnchor(.bottom)
             .onChange(of: messages.first?.id, initial: true) { _, _ in
                 historyStart = messages.isEmpty ? nil : pageStart(before: messages.count)
+            }
+            .onChange(of: store.searchTarget, initial: true) { _, value in
+                guard let value, value.conversation == conversation, store.selected == conversation else { return }
+                jump = value.message
+                store.searchTarget = nil
+            }
+            .task(id: jump) {
+                guard let target = jump, let index = messages.firstIndex(where: { $0.id == target }) else { return }
+                historyStart = min(start, index)
+                highlighted = target
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scroll.scrollTo(target, anchor: .center)
+                jump = nil
             }
             .onChange(of: messages.count) { previous, _ in
                 if previous == 0 || atBottom { scroll.scrollTo("latest", anchor: .bottom) }
@@ -1048,8 +1167,20 @@ struct ChatDetail: View {
                     taskControls(context).padding(.horizontal, 16)
                 }
                 if let taskError { InlineNotice(text: taskError) }
+                if let quotedMessage {
+                    HStack {
+                        Image(systemName: "quote.bubble")
+                        Text(messages.first(where: { $0.id == quotedMessage })?.fallbackText ?? "正在核对引用的建议…")
+                            .font(.subheadline).lineLimit(2)
+                        Spacer()
+                        Button("移除引用", systemImage: "xmark.circle.fill") { self.quotedMessage = nil }
+                            .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                    }
+                    .padding(.horizontal, 16).accessibilityIdentifier("suggestion.quote")
+                }
                 MessageComposer(text: $draft) {
-                    guard store.enqueue(draft, in: conversation, taskContext: currentTaskContext) else { return }
+                    guard store.enqueue(draft, in: conversation, taskContext: currentTaskContext, quote: quotedMessage) else { return }
+                    quotedMessage = nil
                     draft = ""
                     Task { await store.flush() }
                 }
@@ -1059,11 +1190,16 @@ struct ChatDetail: View {
         .background(AppStyle.background)
         .navigationTitle("小皮").navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if taskContext == nil && store.state.digestSourceCount == nil {
+                ToolbarItem(placement: .topBarLeading) {
+                    TodayOverviewButton(identity: identity, draft: $draft)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("新建对话", systemImage: "plus") {
                         Task {
-                            if let created = await store.create() { conversation = created }
+                            if let created = await store.create() { quotedMessage = nil; conversation = created }
                         }
                     }
                     if store.state.digestSourceCount == nil {
@@ -1125,8 +1261,10 @@ struct ChatDetail: View {
         .task(id: scene == .active ? conversation : nil) {
             guard scene == .active else { store.hideDigest(conversation); return }
             store.select(conversation)
-            if let locator { await store.supplement(locator) }
             await store.flush()
+            if let locator, locator.conversation == conversation, await store.supplement(locator) {
+                jump = locator.message
+            }
             await store.follow(conversation)
         }
         .onDisappear { store.hideDigest(conversation) }

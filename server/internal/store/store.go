@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const SchemaVersion = 14
+const SchemaVersion = 17
 
 //go:embed migrations/*.sql
 var migrations embed.FS

@@ -5,18 +5,27 @@ import Identity
 import SwiftUI
 import UIKit
 
+enum ReminderPlace: String {
+    case home, work
+    var title: String { self == .home ? "家" : "公司" }
+}
+
 struct RuleLeaf: Codable, Equatable {
     let id: String
     let kind: String
     let value: Int64?
     let placeRef: String?
     let activity: String?
+
+    var place: ReminderPlace? { placeRef.flatMap(ReminderPlace.init(rawValue:)) }
 }
 struct WatchRule: Codable, Equatable {
     struct Window: Codable, Equatable { let kind: String; let timeZone: String }
     let op: String
     let window: Window
     let conditions: [RuleLeaf]
+    var place: ReminderPlace? { conditions.first { $0.place != nil }?.place }
+    var isDeparture: Bool { conditions.first?.kind == "location.exited" }
 }
 struct WatchDefinition: Codable, Identifiable {
     let watchKey: String
@@ -100,6 +109,7 @@ struct RuleDiagnosis: Codable, Equatable {
     var eventID: UUID?
     var eventStatus: String?
     var lastEntry: Date?
+    var lastExit: Date?
 }
 private struct RuleReceipt: Codable {
     struct Item: Codable, Equatable { let watchInstanceId: UUID; let state: String; let reason: String? }
@@ -124,6 +134,8 @@ private struct LocalRules: Codable {
     }
     var homeLatitude: Double?
     var homeLongitude: Double?
+    var workLatitude: Double?
+    var workLongitude: Double?
 }
 
 @MainActor
@@ -139,7 +151,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     private var user: UUID?
     private var device: UUID?
     private var observers: [HealthSignal: HKObserverQuery] = [:]
-    private var locatingHome = false
+    private var locatingPlace: ReminderPlace?
     private var configuring = false
     private var receiptInFlight = false
     private var receiptDirty = false
@@ -298,11 +310,30 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         }
     }
 
-    var locationReady: Bool { location.authorizationStatus == .authorizedAlways }
-    var homeReady: Bool { locationReady && local.homeLatitude != nil && local.homeLongitude != nil }
-    var homeSetupStatus: String {
-        if !locationReady { return "到家提醒需要在后台判断是否进入家附近，请允许始终定位。" }
-        return homeReady ? "已设置家附近的位置。" : "到家后可以把当前位置设为家。"
+    var locationReady: Bool {
+        #if UI_TESTING
+        if departureFixture { return true }
+        #endif
+        return location.authorizationStatus == .authorizedAlways
+    }
+
+    private func center(for place: ReminderPlace) -> CLLocationCoordinate2D? {
+        #if UI_TESTING
+        if departureFixture && place == .work { return CLLocationCoordinate2D(latitude: 0, longitude: 0) }
+        #endif
+        guard let latitude = place == .home ? local.homeLatitude : local.workLatitude,
+              let longitude = place == .home ? local.homeLongitude : local.workLongitude else { return nil }
+        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    func hasLocation(for place: ReminderPlace) -> Bool {
+        locationReady && center(for: place) != nil
+    }
+
+    func setupStatus(for place: ReminderPlace) -> String {
+        if !locationReady { return "地点提醒需要在后台判断是否进出区域，请允许始终定位。" }
+        return hasLocation(for: place) ? "已设置\(place.title)附近的位置。更改会影响此地点的所有提醒。"
+            : "到\(place.title)后，将当前位置设为\(place.title)。位置仅保存在这台 iPhone 上。"
     }
 
     func stepPreview(timeZone: String) async -> String {
@@ -328,13 +359,14 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         uploadAttempts = 0
     }
 
-    func setHome() {
+    func setPlace(_ place: ReminderPlace) {
+        guard locatingPlace == nil else { return }
         guard user != nil, UIApplication.shared.applicationState == .active,
               location.authorizationStatus == .authorizedAlways else {
             status = "请先允许始终定位。"
             return
         }
-        locatingHome = true
+        locatingPlace = place
         location.desiredAccuracy = kCLLocationAccuracyHundredMeters
         location.requestLocation()
     }
@@ -342,7 +374,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     func deactivate() {
         activation = nil
         pauseRetries()
-        locatingHome = false
+        locatingPlace = nil
         for observer in observers.values { health.stop(observer) }
         observers.removeAll()
         for region in location.monitoredRegions where region.identifier.hasPrefix(prefix) {
@@ -374,6 +406,10 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
 
     private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
+    private func regionKey(_ watch: WatchDefinition) -> String {
+        prefix + watch.id.uuidString + (watch.rule.isDeparture ? "-\(watch.evaluationRevision)" : "")
+    }
+
     private func install() async throws {
         let valid = watches.filter { $0.expiresAtMs > nowMs }
         let signals = Set(valid.flatMap { $0.rule.conditions.compactMap { HealthSignal(rawValue: $0.kind) } })
@@ -399,26 +435,35 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 _ = try? await health.enableBackgroundDelivery(for: type, frequency: signal == .steps ? .hourly : .immediate)
             }
         }
-        let geofences = valid.filter { $0.rule.conditions.contains { $0.kind == "location.entered" } }
-        let allowed = Set(geofences.map { prefix + $0.id.uuidString })
+        let geofences = valid.filter { $0.rule.place != nil }
+        let allowed = Set(geofences.map(regionKey))
         for region in location.monitoredRegions where region.identifier.hasPrefix(prefix) && !allowed.contains(region.identifier) {
             location.stopMonitoring(for: region)
             startedRegions.remove(region.identifier)
         }
-        if location.authorizationStatus == .authorizedAlways, let latitude = local.homeLatitude,
-           let longitude = local.homeLongitude, CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) {
-            let center = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-            let installed = Set(location.monitoredRegions.map { $0.identifier })
-            startedRegions.formUnion(installed.intersection(allowed))
-            for watch in geofences {
-                let key = prefix + watch.id.uuidString
-                if !installed.contains(key) {
-                    let region = CLCircularRegion(center: center, radius: min(200, max(1, location.maximumRegionMonitoringDistance)),
-                                                  identifier: key)
-                    region.notifyOnExit = false
-                    location.startMonitoring(for: region)
-                }
+        startedRegions.formIntersection(allowed)
+        failedRegions.formIntersection(allowed)
+        guard locationReady else { return }
+        for watch in geofences {
+            guard let place = watch.rule.place, let center = center(for: place) else { continue }
+            let key = regionKey(watch)
+            #if UI_TESTING
+            if departureFixture && watch.rule.isDeparture {
+                startedRegions.insert(key)
+                continue
             }
+            #endif
+            guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { continue }
+            if let existing = location.monitoredRegions.first(where: { $0.identifier == key }) as? CLCircularRegion,
+               existing.center.latitude == center.latitude, existing.center.longitude == center.longitude {
+                startedRegions.insert(key)
+                continue
+            }
+            let region = CLCircularRegion(center: center, radius: min(200, max(1, location.maximumRegionMonitoringDistance)),
+                                         identifier: key)
+            region.notifyOnEntry = !watch.rule.isDeparture
+            region.notifyOnExit = watch.rule.isDeparture
+            location.startMonitoring(for: region)
         }
     }
 
@@ -426,10 +471,9 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         watches.map { watch in
             let healthSignals = watch.rule.conditions.compactMap { HealthSignal(rawValue: $0.kind) }
             let supportsHealth = healthSignals.allSatisfy { observers[$0] != nil || hasHealthFixture($0) }
-            let supportsLocation = !watch.rule.conditions.contains { $0.kind == "location.entered" } ||
-                (location.authorizationStatus == .authorizedAlways && startedRegions.contains(prefix + watch.id.uuidString))
+            let supportsLocation = watch.rule.place.map { hasLocation(for: $0) && startedRegions.contains(regionKey(watch)) } ?? true
             let running = supportsHealth && supportsLocation && watch.expiresAtMs > nowMs
-            let failed = failedRegions.contains(prefix + watch.id.uuidString)
+            let failed = failedRegions.contains(regionKey(watch))
             return RuleReceipt.Item(watchInstanceId: watch.id, state: running ? "running" : (failed ? "failed" : "blocked"),
                                     reason: running ? nil : "check_local_permission_or_configuration")
         }
@@ -669,10 +713,20 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             guard let calendar = localCalendar(watch) else { continue }
             let today = day(now, calendar: calendar)
             let key = watch.id.uuidString + ":" + String(watch.evaluationRevision)
-            let last = local.diagnoses[watch.id]
             var result = RuleDiagnosis(evaluationRevision: watch.evaluationRevision, checkedAt: now)
-            result.lastEntry = last?.lastEntry
             var met = true
+            if let place = watch.rule.place {
+                let region = regionKey(watch)
+                if !hasLocation(for: place) { result.locationStatus = setupStatus(for: place) }
+                else if failedRegions.contains(region) { result.locationStatus = "围栏注册失败" }
+                else if startedRegions.contains(region) { result.locationStatus = "围栏已注册" }
+                else { result.locationStatus = "等待围栏注册" }
+                if watch.rule.isDeparture {
+                    // Only a didExitRegion callback can create a departure, never a state refresh.
+                    checked[watch.id] = result
+                    continue
+                }
+            }
             if let cutoff = watch.effectiveFromMs, let leaf = watch.rule.conditions.first {
                 let after = Date(timeIntervalSince1970: Double(cutoff) / 1000)
                 var matches: [MatchedWindow] = []
@@ -696,12 +750,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
             }
             for leaf in watch.rule.conditions {
                 if leaf.kind == "location.entered" {
-                    let region = prefix + watch.id.uuidString
-                    if location.authorizationStatus != .authorizedAlways { result.locationStatus = "需要始终允许定位" }
-                    else if failedRegions.contains(region) { result.locationStatus = "围栏注册失败" }
-                    else if startedRegions.contains(region) { result.locationStatus = "围栏已注册" }
-                    else { result.locationStatus = "等待围栏注册" }
-                    if location.authorizationStatus != .authorizedAlways || local.locationDays[watch.id.uuidString] != today { met = false }
+                    if !hasLocation(for: .home) || local.locationDays[watch.id.uuidString] != today { met = false }
                 } else if leaf.kind == "health.daily_steps" {
                     let start = calendar.startOfDay(for: now)
                     let reading: StepReading
@@ -735,6 +784,7 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
                 remote.eventID = next.diagnoses[id]?.eventID
                 remote.eventStatus = next.diagnoses[id]?.eventStatus
                 remote.lastEntry = next.diagnoses[id]?.lastEntry
+                remote.lastExit = next.diagnoses[id]?.lastExit
                 next.diagnoses[id] = remote
             }
             next.outbox.removeAll { nowMs - $0.occurredAtMs > 86_400_000 }
@@ -765,13 +815,21 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
         } catch { status = "设备事件暂未保存，请重新同步。" }
     }
 
-    private func flushOutbox() async {
+    private func flushOutbox(excluding previous: Set<UUID> = []) async {
         guard !uploadInFlight, !receiptInFlight, let activeDevice = device, !local.outbox.isEmpty else { return }
         uploadInFlight = true
-        defer { uploadInFlight = false }
         let revision = local.revision
-        // Drain only entries present at the start. The next synchronization retries unconfirmed entries.
-        var remaining = Set(local.outbox.map(\.id))
+        let initial = Set(local.outbox.map(\.id))
+        defer {
+            uploadInFlight = false
+            // A second region can fire during a request. Drain only new arrivals,
+            // leaving unconfirmed entries to the existing bounded retry policy.
+            if device == activeDevice, local.revision == revision,
+               local.outbox.contains(where: { !initial.contains($0.id) }) {
+                Task { await flushOutbox(excluding: initial) }
+            }
+        }
+        var remaining = initial.subtracting(previous)
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         do {
@@ -855,24 +913,31 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard locatingHome else { return }
-        locatingHome = false
+        guard let place = locatingPlace else { return }
+        locatingPlace = nil
         guard let coordinate = locations.last?.coordinate, manager.authorizationStatus == .authorizedAlways else { return }
         do {
             var next = local
-            next.homeLatitude = coordinate.latitude
-            next.homeLongitude = coordinate.longitude
-            next.locationDays.removeAll()
-            for region in manager.monitoredRegions where region.identifier.hasPrefix(prefix) { manager.stopMonitoring(for: region) }
-            startedRegions.removeAll()
+            switch place {
+            case .home:
+                next.homeLatitude = coordinate.latitude
+                next.homeLongitude = coordinate.longitude
+                next.locationDays.removeAll()
+            case .work:
+                next.workLatitude = coordinate.latitude
+                next.workLongitude = coordinate.longitude
+            }
             try save(next)
+            let changed = Set(watches.filter { $0.rule.place == place }.map(regionKey))
+            for region in manager.monitoredRegions where changed.contains(region.identifier) { manager.stopMonitoring(for: region) }
+            startedRegions.subtract(changed)
             objectWillChange.send()
             Task { await activate() }
-        } catch { status = "未能保存家附近的围栏。" }
+        } catch { status = "未能保存\(place.title)附近的围栏。" }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        locatingHome = false
+        locatingPlace = nil
         status = "无法取得当前位置。"
     }
 
@@ -892,25 +957,78 @@ final class DeviceRules: NSObject, ObservableObject, @preconcurrency CLLocationM
     }
 
     func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) {
-        guard region.identifier.hasPrefix(prefix), manager.authorizationStatus == .authorizedAlways else { return }
+        handleRegion(region, departure: false)
+    }
+
+    func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
+        handleRegion(region, departure: true)
+    }
+
+    private func handleRegion(_ region: CLRegion, departure: Bool) {
+        guard region.identifier.hasPrefix(prefix), locationReady, let circle = region as? CLCircularRegion else { return }
         if user == nil, let cached = try? identity.cachedDeviceForLocalRules(), let registered = cached.deviceID {
             try? openLocalRules(account: cached.userID, deviceID: registered)
         }
-        guard
-              let uuid = UUID(uuidString: String(region.identifier.dropFirst(prefix.count))),
-              let watch = watches.first(where: { $0.id == uuid && $0.expiresAtMs > nowMs }),
+        guard let watch = watches.first(where: { regionKey($0) == region.identifier && $0.expiresAtMs > nowMs }),
+              watch.rule.isDeparture == departure,
+              let place = watch.rule.place, let center = center(for: place),
+              center.latitude == circle.center.latitude, center.longitude == circle.center.longitude,
               let calendar = localCalendar(watch) else { return }
+        let uuid = watch.id
+        startedRegions.insert(region.identifier)
         do {
             var next = local
             let now = Date()
-            next.locationDays[uuid.uuidString] = day(now, calendar: calendar)
             if next.diagnoses[uuid] == nil {
                 next.diagnoses[uuid] = RuleDiagnosis(evaluationRevision: watch.evaluationRevision, checkedAt: now)
             }
-            next.diagnoses[uuid]?.lastEntry = now
+            if departure {
+                guard let cutoff = watch.effectiveFromMs, now.timeIntervalSince1970.milliseconds >= cutoff else { return }
+                if let last = next.diagnoses[uuid]?.lastExit, now.timeIntervalSince(last) < 600 { return }
+                guard next.outbox.count < 128 else { status = "待上传事件已满，请立即检查同步状态。"; return }
+                let event = RuleEvent(eventId: UUID(), watchInstanceId: uuid, configRevision: next.revision,
+                                      occurredAtMs: now.timeIntervalSince1970.milliseconds,
+                                      windowKey: UUID().uuidString.lowercased(), data: ["matched": true])
+                next.outbox.append(event)
+                next.diagnoses[uuid]?.lastExit = now
+                next.diagnoses[uuid]?.eventID = event.id
+                next.diagnoses[uuid]?.eventStatus = "已命中，待上传"
+            } else {
+                next.locationDays[uuid.uuidString] = day(now, calendar: calendar)
+                next.diagnoses[uuid]?.lastEntry = now
+            }
             try save(next)
-            Task { await evaluate() }
+            if departure {
+                Task { await flushOutbox() }
+            } else {
+                Task { await evaluate() }
+            }
         } catch { status = "未能保存本次围栏事件。" }
+    }
+
+    #if UI_TESTING
+    var departureFixture: Bool { ProcessInfo.processInfo.environment["PERSONAL_AGENT_UI_DEPARTURE"] == "work" }
+
+    func simulateDeparture(_ watch: WatchDefinition) {
+        guard departureFixture, let center = center(for: .work) else { return }
+        let region = CLCircularRegion(center: center, radius: 200, identifier: regionKey(watch))
+        locationManager(location, didExitRegion: region)
+        locationManager(location, didExitRegion: region)
+    }
+    #endif
+}
+
+struct PlaceSetup: View {
+    @ObservedObject var deviceRules: DeviceRules
+    let place: ReminderPlace
+
+    var body: some View {
+        Text(deviceRules.setupStatus(for: place)).font(.footnote).foregroundStyle(.secondary)
+        if !deviceRules.locationReady {
+            Button("设置定位权限") { deviceRules.authorizeLocation() }
+        }
+        Button("将当前位置设为\(place.title)") { deviceRules.setPlace(place) }
+            .disabled(!deviceRules.locationReady)
     }
 }
 
@@ -921,7 +1039,8 @@ struct DeviceRulePanel: View {
             Section {
                 Button("允许读取步数") { Task { await deviceRules.authorizeHealth() } }
                 Button("设置定位权限") { deviceRules.authorizeLocation() }
-                Button("将当前位置设为家") { deviceRules.setHome() }
+                Button("将当前位置设为家") { deviceRules.setPlace(.home) }
+                Button("将当前位置设为公司") { deviceRules.setPlace(.work) }
                 Button("立即检查") { Task { await deviceRules.checkNow() } }
                     .accessibilityIdentifier("device-rules.check")
             }
@@ -930,7 +1049,7 @@ struct DeviceRulePanel: View {
                 Section {
                     RuleDiagnosisRows(watch: watch, deviceRules: deviceRules)
                 } header: {
-                    Text(watch.rule.conditions.map { $0.kind == "health.daily_steps" ? "当天步数" : "进入家附近" }.joined(separator: " 且 "))
+                    Text(watch.rule.descriptionText)
                 }
             }
         }
@@ -945,6 +1064,11 @@ struct RuleDiagnosisRows: View {
 
     var body: some View {
         Text(deviceRules.installationStatus(for: watch))
+        #if UI_TESTING
+        if deviceRules.departureFixture && watch.rule.isDeparture {
+            Button("模拟两次离开") { deviceRules.simulateDeparture(watch) }
+        }
+        #endif
         if let diagnosis = deviceRules.diagnoses[watch.id] {
             LabeledContent("最近检查", value: diagnosis.checkedAt.formatted(date: .omitted, time: .shortened))
             if let status = diagnosis.healthStatus {
@@ -956,6 +1080,9 @@ struct RuleDiagnosisRows: View {
             if let status = diagnosis.locationStatus { Text(status) }
             if let date = diagnosis.lastEntry {
                 LabeledContent("最近进入围栏", value: date.formatted(date: .abbreviated, time: .shortened))
+            }
+            if let date = diagnosis.lastExit {
+                LabeledContent("最近离开围栏", value: date.formatted(date: .abbreviated, time: .shortened))
             }
             if let status = diagnosis.eventStatus { Text(status).accessibilityIdentifier("device-rules.report-result") }
         }

@@ -10,16 +10,17 @@ import (
 )
 
 type GoalWindow struct {
-	Week            int                  `json:"week_no"`
-	Starts          int64                `json:"starts_at_ms"`
-	Ends            int64                `json:"ends_at_ms"`
-	Due             int64                `json:"due_at_ms"`
-	Deadline        int64                `json:"deadline_ms"`
-	State           string               `json:"state"`
-	Reason          *string              `json:"reason"`
-	Message         *string              `json:"result_message_id"`
-	ProgressCount   *int                 `json:"progress_count,omitempty"`
-	ProgressEntries *[]GoalProgressEntry `json:"progress_entries,omitempty"`
+	Week             int                  `json:"week_no"`
+	Starts           int64                `json:"starts_at_ms"`
+	Ends             int64                `json:"ends_at_ms"`
+	Due              int64                `json:"due_at_ms"`
+	Deadline         int64                `json:"deadline_ms"`
+	State            string               `json:"state"`
+	Reason           *string              `json:"reason"`
+	Message          *string              `json:"result_message_id"`
+	ProgressCount    *int                 `json:"progress_count,omitempty"`
+	CheckpointTarget *int                 `json:"checkpoint_target,omitempty"`
+	ProgressEntries  *[]GoalProgressEntry `json:"progress_entries,omitempty"`
 }
 type Goal struct {
 	ID           string        `json:"goal_id"`
@@ -40,11 +41,13 @@ type CreateGoal struct {
 	Progress *GoalProgressInput `json:"progress,omitempty"`
 }
 type UpdateGoal struct {
-	Version    int64     `json:"expected_version"`
-	Command    string    `json:"command"`
-	Key        string    `json:"idempotency_key"`
-	TaskIDs    *[]string `json:"task_ids,omitempty"`
-	OccurredAt *int64    `json:"occurred_at_ms,omitempty"`
+	Version          int64     `json:"expected_version"`
+	Command          string    `json:"command"`
+	Key              string    `json:"idempotency_key"`
+	TaskIDs          *[]string `json:"task_ids,omitempty"`
+	OccurredAt       *int64    `json:"occurred_at_ms,omitempty"`
+	WeekNo           *int      `json:"week_no,omitempty"`
+	CheckpointTarget *int      `json:"checkpoint_target,omitempty"`
 }
 
 // Calculate boundaries in the selected local calendar, then freeze UTC instants.
@@ -84,7 +87,7 @@ func (s *Service) readGoal(ctx context.Context, db goalReader, owner, goal strin
 	if err != nil {
 		return out, notFound(err)
 	}
-	rows, err := db.Query(ctx, `SELECT week_no,(extract(epoch FROM starts_at)*1000)::bigint,(extract(epoch FROM ends_at)*1000)::bigint,(extract(epoch FROM due_at)*1000)::bigint,(extract(epoch FROM deadline)*1000)::bigint,state,reason,message_id::text FROM goal_review_windows WHERE user_id=$1 AND goal_id=$2 ORDER BY week_no`, owner, goal)
+	rows, err := db.Query(ctx, `SELECT week_no,(extract(epoch FROM starts_at)*1000)::bigint,(extract(epoch FROM ends_at)*1000)::bigint,(extract(epoch FROM due_at)*1000)::bigint,(extract(epoch FROM deadline)*1000)::bigint,state,reason,message_id::text,checkpoint_target FROM goal_review_windows WHERE user_id=$1 AND goal_id=$2 ORDER BY week_no`, owner, goal)
 	if err != nil {
 		return out, err
 	}
@@ -92,7 +95,7 @@ func (s *Service) readGoal(ctx context.Context, db goalReader, owner, goal strin
 	out.Windows = []GoalWindow{}
 	for rows.Next() {
 		var w GoalWindow
-		if err = rows.Scan(&w.Week, &w.Starts, &w.Ends, &w.Due, &w.Deadline, &w.State, &w.Reason, &w.Message); err != nil {
+		if err = rows.Scan(&w.Week, &w.Starts, &w.Ends, &w.Due, &w.Deadline, &w.State, &w.Reason, &w.Message, &w.CheckpointTarget); err != nil {
 			return out, err
 		}
 		out.Windows = append(out.Windows, w)
@@ -218,8 +221,11 @@ func (s *Service) UpdateGoal(ctx context.Context, p Session, goal string, in Upd
 		return Goal{}, fault.Invalid
 	}
 	next := map[string]string{"pause": "paused", "resume": "active", "cancel": "canceled"}[in.Command]
-	progressCommand := in.Command == "set_tasks" || in.Command == "record_progress"
+	checkpoint := in.Command == "set_checkpoint"
+	progressCommand := in.Command == "set_tasks" || in.Command == "record_progress" || checkpoint
 	if (next == "" && !progressCommand) || (in.Command == "set_tasks") != (in.TaskIDs != nil) ||
+		checkpoint != (in.WeekNo != nil) || checkpoint != (in.CheckpointTarget != nil) ||
+		checkpoint && (*in.WeekNo < 1 || *in.WeekNo > 4 || *in.CheckpointTarget < 1 || *in.CheckpointTarget > goalProgressLimit) ||
 		(in.Command == "record_progress") != (in.OccurredAt != nil) || (in.OccurredAt != nil && *in.OccurredAt < 1) {
 		return Goal{}, fault.Invalid
 	}

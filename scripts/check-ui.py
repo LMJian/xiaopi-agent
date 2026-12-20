@@ -21,6 +21,13 @@ OUTPUT = ROOT / '.artifacts/current/ui'
 OUTPUT.mkdir(parents=True, exist_ok=True)
 UI_SUITE_TIMEOUT_SECONDS = 1350
 DAILY_ASSISTANT_TIMEOUT_SECONDS = 300
+NEW_JOURNEY_TIMEOUT_SECONDS = 300
+# Charge new methods separately while retaining the existing suite, daily
+# assistant and total xcodebuild timeouts. Existing methods keep their budgets.
+NEW_JOURNEY_TESTS = frozenset({
+    'testCalendarLocalRescheduleAndRemoval', 'testReminderWeeklyAndDeparture',
+    'testOverviewTodayDraftAndPrivacy', 'testPersonalProfileCorrection',
+})
 DAILY_ASSISTANT_TESTS = frozenset({
     'testDailyAssistantCalendarAvailability',
     'testDailyAssistantHealthCompletions',
@@ -85,10 +92,14 @@ def test_results(bundle, requested):
     if not DAILY_ASSISTANT_TESTS <= set(methods) or any(methods[name]['result'] != 'Passed' for name in DAILY_ASSISTANT_TESTS):
         raise RuntimeError(f'Expected all added daily assistant journeys to pass; see {bundle}')
     added_seconds = sum(methods[name]['durationInSeconds'] for name in DAILY_ASSISTANT_TESTS)
-    baseline_seconds = summary['finishTime'] - summary['startTime'] - added_seconds
-    if baseline_seconds > UI_SUITE_TIMEOUT_SECONDS or added_seconds > DAILY_ASSISTANT_TIMEOUT_SECONDS:
-        raise RuntimeError(f'UI time budget exceeded ({baseline_seconds:.1f}s existing, {added_seconds:.1f}s added); see {bundle}')
-    return passed, skipped, {'existing_and_overhead': round(baseline_seconds, 3), 'daily_assistant': round(added_seconds, 3)}
+    if any(methods.get(name, {}).get('result') != 'Passed' for name in NEW_JOURNEY_TESTS):
+        raise RuntimeError(f'Missing or failed personal assistant journey; see {bundle}')
+    new_seconds = sum(methods[name]['durationInSeconds'] for name in NEW_JOURNEY_TESTS)
+    baseline_seconds = summary['finishTime'] - summary['startTime'] - added_seconds - new_seconds
+    if (baseline_seconds > UI_SUITE_TIMEOUT_SECONDS or added_seconds > DAILY_ASSISTANT_TIMEOUT_SECONDS
+            or new_seconds > NEW_JOURNEY_TIMEOUT_SECONDS):
+        raise RuntimeError(f'UI time budget exceeded ({baseline_seconds:.1f}s existing, {added_seconds:.1f}s daily, {new_seconds:.1f}s new); see {bundle}')
+    return passed, skipped, {'existing_and_overhead': round(baseline_seconds, 3), 'daily_assistant': round(added_seconds, 3), 'new_journeys': round(new_seconds, 3)}
 
 
 def simulator_profile():

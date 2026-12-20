@@ -105,13 +105,15 @@ type reminderTool struct {
 }
 
 func (t *reminderTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: "condition_reminder", Desc: "Propose a timed or device-condition reminder for explicit confirmation. Specify exactly one of the timed, workout, sleep, or existing steps/home kinds.",
+	return &schema.ToolInfo{Name: "condition_reminder", Desc: "Propose a reminder for explicit confirmation. Specify exactly one of timed, workout, sleep, departure, or steps/home arrival.",
 		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
 			"instruction":      {Type: schema.String, Required: true, Desc: "Exact reminder text that will be shown to the user"},
 			"daily_steps":      {Type: schema.Integer, Desc: "Minimum daily steps. Omit unless requested."},
 			"enter_home":       {Type: schema.Boolean, Desc: "Require entering the user-configured home area. Combine with steps only if requested."},
+			"leave_place":      {Type: schema.String, Desc: "Only for departure from a configured area. Use home or work."},
 			"first_fire_at_ms": {Type: schema.Integer, Desc: "First scheduled date and time in Unix epoch milliseconds. Set only for timed reminders."},
-			"recurrence":       {Type: schema.String, Desc: "For timed reminders, once, daily or weekdays."},
+			"recurrence":       {Type: schema.String, Desc: "For timed reminders, once, daily, weekdays (Monday to Friday), or weekly (selected days)."},
+			"week_days":        {Type: schema.Array, ElemInfo: &schema.ParameterInfo{Type: schema.Integer}, Desc: "Only for weekly. Sorted unique weekdays, Monday 1 to Sunday 7. First scheduled date must be selected."},
 			"workout_activity": {Type: schema.String, Desc: "For a workout completion reminder, set any, running, walking or cycling."},
 			"sleep_completed":  {Type: schema.Boolean, Desc: "Set true for a completed main sleep reminder."},
 			"time_zone":        {Type: schema.String, Required: true, Desc: "Explicit IANA time zone"},
@@ -146,30 +148,40 @@ func (t *reminderTool) InvokableRun(ctx context.Context, raw string, _ ...tool.O
 		Text       string `json:"instruction"`
 		Steps      int64  `json:"daily_steps"`
 		Home       bool   `json:"enter_home"`
+		Leave      string `json:"leave_place"`
 		Zone       string `json:"time_zone"`
 		End        int64  `json:"expires_at_ms"`
 		First      int64  `json:"first_fire_at_ms"`
 		Recurrence string `json:"recurrence"`
+		WeekDays   []int  `json:"week_days"`
 		Workout    string `json:"workout_activity"`
 		Sleep      bool   `json:"sleep_completed"`
 	}
 	if json.Unmarshal([]byte(raw), &in) != nil {
 		return "Clarify the reminder and its expiry before proposing it.", nil
 	}
-	usesConditions := in.Steps != 0 || in.Home
-	if (in.First != 0 || in.Recurrence != "") && (usesConditions || in.Workout != "" || in.Sleep) ||
-		in.Workout != "" && (usesConditions || in.Sleep) || in.Sleep && usesConditions {
+	timed := in.First != 0 || in.Recurrence != "" || in.WeekDays != nil
+	triggers := 0
+	for _, active := range []bool{timed, in.Steps != 0 || in.Home, in.Leave != "", in.Workout != "", in.Sleep} {
+		if active {
+			triggers++
+		}
+	}
+	if triggers != 1 {
 		return "Ask which trigger the user wants for this reminder.", nil
 	}
 	spec := CreateTask{Kind: "event", Goal: "notify", Instruction: in.Text, Expires: in.End}
-	if in.First != 0 || in.Recurrence != "" {
+	if timed {
 		spec.Kind = "scheduled"
-		spec.Schedule = &ScheduleInput{Zone: in.Zone, First: in.First, Recurrence: in.Recurrence}
+		spec.Schedule = &ScheduleInput{Zone: in.Zone, First: in.First, Recurrence: in.Recurrence, WeekDays: in.WeekDays}
 	} else {
 		rule := &Rule{Op: "all"}
 		rule.Window.Kind, rule.Window.Zone = "local_day", in.Zone
 		rule.Emit.Kind, rule.Emit.New = "once_per_window", "recheck"
-		if in.Workout != "" {
+		if in.Leave != "" {
+			rule.Window.Kind, rule.Emit.New = "completion", "future_only"
+			rule.Conditions = []Condition{{ID: "leave", Kind: "location.exited", Place: in.Leave}}
+		} else if in.Workout != "" {
 			rule.Window.Kind, rule.Emit.New = "completion", "future_only"
 			rule.Conditions = []Condition{{ID: "workout", Kind: "health.workout.completed", Activity: in.Workout}}
 		} else if in.Sleep {

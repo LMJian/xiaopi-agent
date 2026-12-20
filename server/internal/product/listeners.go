@@ -37,6 +37,10 @@ type Rule struct {
 	} `json:"emit"`
 }
 
+func (r Rule) isDeparture() bool {
+	return len(r.Conditions) == 1 && r.Conditions[0].Kind == "location.exited"
+}
+
 func (r Rule) validate() error {
 	if r.Op != "all" || r.Emit.Kind != "once_per_window" ||
 		len(r.Conditions) < 1 || len(r.Conditions) > 8 {
@@ -53,10 +57,14 @@ func (r Rule) validate() error {
 			return fault.Invalid
 		}
 		c := r.Conditions[0]
-		if c.ID == "" || len(c.ID) > 40 || c.Operator != "" || c.Value != 0 || c.Place != "" {
+		if c.ID == "" || len(c.ID) > 40 || c.Operator != "" || c.Value != 0 || (c.Kind != "location.exited" && c.Place != "") {
 			return fault.Invalid
 		}
 		switch c.Kind {
+		case "location.exited":
+			if r.Window.Kind == "completion" && (c.Place == "home" || c.Place == "work") && c.Activity == "" {
+				return nil
+			}
 		case "health.workout.completed":
 			if r.Window.Kind == "completion" && slices.Contains([]string{"any", "running", "walking", "cycling"}, c.Activity) {
 				return nil
@@ -203,7 +211,7 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	delay := in.Delay
 	if delay == 0 {
 		delay = 900000
-		if in.Rule != nil && in.Rule.Emit.New == "future_only" {
+		if in.Rule != nil && in.Rule.Emit.New == "future_only" && !in.Rule.isDeparture() {
 			delay = 6 * 60 * 60 * 1000
 		}
 	}
@@ -242,7 +250,7 @@ func (s *Service) installEventWatch(ctx context.Context, tx pgx.Tx, owner, task 
 
 	watchKey := hex.EncodeToString(digest(in.Rule))
 	if in.Rule.Emit.New == "future_only" {
-		// Per-task cutoffs stay stable when another health reminder is added.
+		// Per-task cutoffs stay stable when another completion reminder is added.
 		watchKey = hex.EncodeToString(digest([]string{watchKey, task}))
 	}
 	var watch string

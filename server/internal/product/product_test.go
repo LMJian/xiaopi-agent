@@ -103,7 +103,17 @@ func fixture(t *testing.T) (context.Context, *Service, Session, Session) {
 					"finish_reason": "tool_calls"}
 			}
 			if len(in.Messages) > 1 && in.Messages[len(in.Messages)-1].Role == "user" && strings.Contains(in.Messages[len(in.Messages)-1].Content, "TEST_REMINDER") {
-				args, _ := json.Marshal(Object{"instruction": "合成步数提醒", "daily_steps": 5000, "time_zone": "UTC", "expires_at_ms": time.Now().Add(time.Hour).UnixMilli()})
+				spec := Object{"instruction": "合成提醒", "time_zone": "UTC", "expires_at_ms": time.Now().Add(48 * time.Hour).UnixMilli()}
+				switch in.Messages[len(in.Messages)-1].Content {
+				case "TEST_REMINDER_WEEKLY":
+					spec["recurrence"], spec["first_fire_at_ms"] = "weekly", time.Now().Add(time.Hour).UnixMilli()
+					spec["week_days"] = []int{1, 2, 3, 4, 5, 6, 7}
+				case "TEST_REMINDER_LEAVE":
+					spec["leave_place"] = "work"
+				default:
+					spec["instruction"], spec["daily_steps"], spec["expires_at_ms"] = "合成步数提醒", 5000, time.Now().Add(time.Hour).UnixMilli()
+				}
+				args, _ := json.Marshal(spec)
 				choice = Object{"message": Object{"tool_calls": []Object{{"id": "call_reminder", "type": "function",
 					"function": Object{"name": "condition_reminder", "arguments": string(args)}}}}, "finish_reason": "tool_calls"}
 			}

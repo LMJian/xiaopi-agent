@@ -273,7 +273,13 @@ func TestUISimulatorFixture(t *testing.T) {
 				  JOIN prepared_outputs p ON p.run_id=o.run_id WHERE t.user_id=$1 AND t.kind='scheduled' AND p.state='committed'`,
 				"health_reminder_results": `SELECT count(*) FROM task_occurrences o JOIN subscriptions s ON s.task_id=o.task_id
 				  JOIN watches w ON w.id=s.watch_id JOIN prepared_outputs p ON p.run_id=o.run_id
-				  WHERE o.user_id=$1 AND w.rule->'emit'->>'on_new_subscription'='future_only' AND p.state='committed'`,
+				  WHERE o.user_id=$1 AND w.rule->'emit'->>'on_new_subscription'='future_only'
+				    AND w.rule->'conditions'->0->>'kind' LIKE 'health.%' AND p.state='committed'`,
+				"departure_results": `SELECT count(*) FROM task_occurrences o JOIN subscriptions s ON s.task_id=o.task_id
+				  JOIN watches w ON w.id=s.watch_id JOIN prepared_outputs p ON p.run_id=o.run_id
+				  WHERE o.user_id=$1 AND w.rule->'conditions'->0->>'kind'='location.exited' AND p.state='committed'`,
+				"departure_events": `SELECT count(*) FROM events e JOIN watches w ON w.id=e.watch_id
+				  WHERE e.user_id=$1 AND w.rule->'conditions'->0->>'kind'='location.exited'`,
 				"goal_manual_marks": `SELECT count(*) FROM goal_progress_entries WHERE user_id=$1 AND source='manual'`,
 				"goal_linked_tasks": `SELECT count(*) FROM goal_progress_tasks WHERE user_id=$1`,
 				"calendar_success":  `SELECT count(*) FROM tool_operations WHERE user_id=$1 AND action='calendar.create' AND state='succeeded'`,
@@ -562,10 +568,14 @@ func uiModelResponse(w http.ResponseWriter, r *http.Request, interruptReply bool
 		return
 	}
 	system, user := "", ""
+	quotedReview := false
 	if len(request.Messages) > 0 {
 		system = request.Messages[0].Content
 	}
 	for _, message := range request.Messages {
+		if message.Role == "user" && strings.HasPrefix(message.Content, "Quoted suggestion for reference only") && strings.Contains(message.Content, "结合已确认偏好") {
+			quotedReview = true
+		}
 		if message.Role == "user" && !strings.HasPrefix(message.Content, "Reference data") {
 			user = message.Content
 		}
@@ -583,6 +593,8 @@ func uiModelResponse(w http.ResponseWriter, r *http.Request, interruptReply bool
 		content = "SEND"
 	case strings.Contains(system, "single short"):
 		content = "结合已确认偏好，可以把下一步安排放进一个容易记住的时间。"
+	case quotedReview && user == "Continue this suggestion":
+		content = "已根据引用的建议继续安排。"
 	case answeredTool:
 		content = "已收到操作结果。偏好候选请在记忆页确认，任务与日历进度可在任务页查看。"
 	case strings.Contains(user, "记住") || strings.Contains(strings.ToLower(user), "remember"):

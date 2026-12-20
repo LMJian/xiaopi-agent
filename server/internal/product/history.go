@@ -84,28 +84,39 @@ func (s *Service) cancelConversationRuns(ctx context.Context, tx pgx.Tx, owner s
 	if err != nil {
 		return err
 	}
-	if err = timelineInvalidation(ctx, tx, owner, runs, timelineCancellation{Reason: "source_changed", Approvals: true, OperationStates: []string{"proposed", "awaiting_approval", "ready"}}); err != nil {
+	return invalidateSourceRuns(ctx, tx, owner, runs, "history_cleared")
+}
+
+// The caller holds the account lock and selects the exact affected runs.
+// A changed suggestion grant must not stop unrelated work in its conversation.
+func invalidateSourceRuns(ctx context.Context, tx pgx.Tx, owner string, runs []string, reason string) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	if err := timelineInvalidation(ctx, tx, owner, runs, timelineCancellation{Reason: "source_changed", Approvals: true, OperationStates: []string{"proposed", "awaiting_approval", "ready"}}); err != nil {
 		return err
 	}
 
+	if _, err := tx.Exec(ctx, `UPDATE runs SET state='canceled',version=version+1,reason=$3,result=NULL,lease_token=NULL WHERE user_id=$1 AND id=ANY($2::uuid[]) AND state NOT IN ('succeeded','failed','canceled')`, owner, runs, reason); err != nil {
+		return err
+	}
 	for _, q := range []string{
-		`UPDATE runs SET state='canceled',version=version+1,reason='history_cleared',result=NULL,lease_token=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state NOT IN ('succeeded','failed','canceled')`,
-		`UPDATE jobs SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state IN ('queued','leased')`,
-		`UPDATE run_waits SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state IN ('preparing','ready')`,
+		`UPDATE jobs SET state='canceled' WHERE user_id=$1 AND run_id=ANY($2::uuid[]) AND state IN ('queued','leased')`,
+		`UPDATE run_waits SET state='canceled' WHERE user_id=$1 AND run_id=ANY($2::uuid[]) AND state IN ('preparing','ready')`,
 		`UPDATE approvals SET state='canceled',version=version+1 WHERE user_id=$1 AND state='pending' AND
-      operation_id IN (SELECT id FROM tool_operations WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])))`,
+      operation_id IN (SELECT id FROM tool_operations WHERE user_id=$1 AND run_id=ANY($2::uuid[]))`,
 		`UPDATE tool_operations SET state='canceled',version=version+1 WHERE user_id=$1 AND state IN ('proposed','awaiting_approval','ready')
-      AND run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
-		`DELETE FROM run_slots WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
-		`DELETE FROM run_drafts WHERE user_id=$1 AND run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
+      AND run_id=ANY($2::uuid[])`,
+		`DELETE FROM run_slots WHERE user_id=$1 AND run_id=ANY($2::uuid[])`,
+		`DELETE FROM run_drafts WHERE user_id=$1 AND run_id=ANY($2::uuid[])`,
 		`UPDATE candidates SET state='canceled',proposal=NULL WHERE user_id=$1 AND state IN ('pending_review','reviewing','deferred') AND
-          run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
-		`UPDATE prepared_outputs SET body=NULL,state='suppressed' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state IN ('pending','failed')`,
-		`UPDATE runs SET result=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
-		`UPDATE model_steps SET result=NULL WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
-		`DELETE FROM checkpoints WHERE user_id=$1::text AND run_id IN (SELECT run_id::text FROM conversation_runs WHERE user_id=$1::text::uuid AND conversation_id=ANY($2::uuid[]))`,
+          run_id=ANY($2::uuid[])`,
+		`UPDATE prepared_outputs SET body=NULL,state='suppressed' WHERE user_id=$1 AND run_id=ANY($2::uuid[]) AND state IN ('pending','failed')`,
+		`UPDATE runs SET result=NULL WHERE user_id=$1 AND id=ANY($2::uuid[])`,
+		`UPDATE model_steps SET result=NULL WHERE user_id=$1 AND run_id=ANY($2::uuid[])`,
+		`DELETE FROM checkpoints WHERE user_id=$1::text AND run_id=ANY($2::text[])`,
 	} {
-		if _, err := tx.Exec(ctx, q, owner, conversations); err != nil {
+		if _, err := tx.Exec(ctx, q, owner, runs); err != nil {
 			return err
 		}
 	}

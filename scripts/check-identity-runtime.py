@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
   observed['apple_provider']='signed_synthetic_upstream'
   env['DATABASE_URL']=admin
   command([binary,'migrate']);command([binary,'migrate'])
-  assert sql('SELECT count(*) FROM schema_migrations')=='14'
+  assert sql('SELECT count(*) FROM schema_migrations')=='17'
   sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE ON ALL TABLES IN SCHEMA public TO agent_runtime; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO agent_runtime;')
   env['DATABASE_URL']=runtime;env['TEST_DATABASE_URL']=runtime
   if args.next_capacity:
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    command([pg/'pg_restore','--exit-on-error','--dbname',restored,snapshot])
    def restored_sql(statement):
     return command([pg/'psql',restored,'-X','-A','-t','-v','ON_ERROR_STOP=1','-c',statement])
-   assert restored_sql('SELECT count(*) FROM schema_migrations')=='14'
+   assert restored_sql('SELECT count(*) FROM schema_migrations')=='17'
    assert restored_sql("SELECT count(*) FROM users WHERE email='snapshot@example.invalid'")=='1'
    assert restored_sql('SELECT name||checksum FROM schema_migrations ORDER BY name')==sql('SELECT name||checksum FROM schema_migrations ORDER BY name')
    restored_sql('GRANT USAGE ON SCHEMA public TO agent_runtime; GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO agent_runtime;')
@@ -130,6 +130,10 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    passed=[line.split()[2] for line in tests.splitlines() if line.startswith('--- PASS: Test')]
    expected={name for path in (source/'internal/product').glob('*_test.go') for name in re.findall(r'^func (Test\w+)\(',path.read_text(),re.MULTILINE) if re.search(args.test_filter,name)}
    assert expected and set(passed)==expected, 'missing next iteration product evidence'
+   # Keep named runtime evidence on stderr without changing the JSON result.
+   for line in tests.splitlines():
+    if line.startswith('--- PASS: TestNext'):
+     print(line, file=sys.stderr)
    if args.test_filter=='^TestNext':
     http_tests=command(['go','-C',source,'test','-race','-count=1','-timeout=30s','-v','./internal/app','-run=^TestNextMemoryExportHTTP$'],timeout=45)
     assert '--- PASS: TestNextMemoryExportHTTP' in http_tests
@@ -160,7 +164,8 @@ with tempfile.TemporaryDirectory(prefix='personal-agent-m0-') as tmp:
    product_log.write_text(product_tests+'\n')
    # Keep per-test evidence for the new storage path without changing the JSON on stdout.
    for line in product_tests.splitlines():
-    if line.startswith('--- PASS: TestConversationDigest'):
+    if line.startswith(('--- PASS: TestConversationDigest', '--- PASS: TestWeekly', '--- PASS: TestDeparture',
+                        '--- PASS: TestDailyAssistant', '--- PASS: TestSchedule')):
      print(line, file=sys.stderr)
    observed['mvp_product_passed']=[line.split()[2] for line in product_tests.splitlines() if line.startswith('--- PASS: TestMVP')]
    assert len(observed['mvp_product_passed'])==7, 'missing MVP product evidence'

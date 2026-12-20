@@ -43,7 +43,26 @@ private struct MemoryItem: Decodable, Identifiable {
     let status: String
     let sourceRefs: [String]
     var id: UUID { memoryId }
-    var canExport: Bool { status == "active" && origin == "user_explicit" }
+    var confirmed: Bool { status == "active" && origin == "user_explicit" }
+
+    func isAffected(by change: SourceInvalidation) -> Bool {
+        if change.memory == id { return true }
+        guard let conversation = change.conversation else { return false }
+        let prefix = "v1/conversations/\(conversation.uuidString.lowercased())/messages/"
+        return sourceRefs.contains { $0.hasPrefix(prefix) }
+    }
+
+    // Labels group the user's own words for display only.
+    var topic: String {
+        for (name, words) in Self.topics where words.contains(where: { content.localizedStandardContains($0) }) { return name }
+        return "其他偏好"
+    }
+    private static let topics = [
+        ("表达与沟通", ["回复", "语言", "简洁", "回答", "要点", "称呼", "reply", "answer"]),
+        ("运动与作息", ["健身", "跑步", "运动", "步数", "睡觉", "早起", "睡眠", "exercise", "sleep"]),
+        ("饮食", ["饮食", "口味", "早餐", "午餐", "晚餐", "咖啡", "coffee", "food"]),
+        ("日程与提醒", ["提醒", "日历", "日程", "工作日", "周末", "会议", "remind", "calendar"])
+    ]
 }
 private struct MemoryPage: Decodable { let items: [MemoryItem]; let nextCursor: String? }
 
@@ -51,6 +70,7 @@ struct MemoryPanel: View {
     let identity: IdentityStore
     var chat: ConversationStore? = nil
     @State private var items: [MemoryItem] = []
+    @State private var profile = false
     @State private var search = ""
     @State private var edit: MemoryItem?
     @State private var delete: MemoryItem?
@@ -68,7 +88,70 @@ struct MemoryPanel: View {
 
     private var matches: [MemoryItem] {
         let topic = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return topic.isEmpty ? items : items.filter { $0.content.localizedStandardContains(topic) }
+        let scope = profile ? items.filter(\.confirmed) : items
+        return topic.isEmpty ? scope : scope.filter {
+            $0.content.localizedStandardContains(topic) || (profile && $0.topic.localizedStandardContains(topic))
+        }
+    }
+
+    private func startEdit(_ item: MemoryItem) {
+        text = item.content
+        key = UUID()
+        editConflict = false
+        edit = item
+    }
+
+    private func profileTopics(_ visible: [MemoryItem]) -> some View {
+        let groups = Dictionary(grouping: visible, by: \.topic)
+        return ForEach(groups.keys.sorted(), id: \.self) { name in
+            AppCard {
+                Text(name).font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(groups[name] ?? []) { item in
+                    Divider()
+                    Text(item.content).textSelection(.enabled)
+                    CardActions {
+                        Button("纠正") { startEdit(item) }
+                            .accessibilityLabel("纠正，\(item.content.prefix(40))")
+                        if chat != nil {
+                            Button("查看来源") { source = item }
+                                .accessibilityLabel("查看来源，\(item.content.prefix(40))")
+                        }
+                    }.font(.subheadline)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func allMemories(_ visible: [MemoryItem]) -> some View {
+        if let account = identity.snapshot?.userID {
+            NavigationLink("导出全部已确认记忆") { MemoryExportView(identity: identity, account: account, memoryIDs: []) }
+            if !exportSelection.isEmpty {
+                NavigationLink("导出已选（\(exportSelection.count)条）") {
+                    MemoryExportView(identity: identity, account: account, memoryIDs: Array(exportSelection).sorted { $0.uuidString < $1.uuidString })
+                }
+            }
+        }
+        ForEach(visible) { item in
+            AppCard {
+                Text(item.content).foregroundStyle(.primary).textSelection(.enabled)
+                StatusPill(text: item.status == "candidate" ? "待你确认" : "已生效",
+                           symbol: item.status == "candidate" ? "questionmark.circle" : "checkmark.circle",
+                           tint: item.status == "candidate" ? .secondary : .green)
+                if item.confirmed {
+                    Toggle("选入导出", isOn: Binding(get: { exportSelection.contains(item.id) }, set: { selected in
+                        if selected { exportSelection.insert(item.id) } else { exportSelection.remove(item.id) }
+                    })).font(.caption)
+                }
+                Divider()
+                CardActions {
+                    Button(item.status == "candidate" ? "查看并确认" : "编辑") { startEdit(item) }
+                    if chat != nil { Button("查看来源") { source = item } }
+                    Button(role: .destructive) { key = UUID(); delete = item } label: {
+                        Label("删除", systemImage: "trash").foregroundStyle(Color.primary)
+                    }.tint(.red)
+                }.font(.subheadline)
+            }
+        }
     }
 
     var body: some View {
@@ -76,39 +159,16 @@ struct MemoryPanel: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 PageHeading(title: "小皮记住的事", subtitle: "只有你确认的偏好，才会用于之后的对话。")
-                if let account = identity.snapshot?.userID {
-                    NavigationLink("导出全部已确认记忆") { MemoryExportView(identity: identity, account: account, memoryIDs: []) }
-                    if !exportSelection.isEmpty {
-                        NavigationLink("导出已选（\(exportSelection.count)条）") {
-                            MemoryExportView(identity: identity, account: account, memoryIDs: Array(exportSelection).sorted { $0.uuidString < $1.uuidString })
-                        }
-                    }
-                }
-                ForEach(visible) { item in
-                    AppCard {
-                        Text(item.content).foregroundStyle(.primary).textSelection(.enabled)
-                        StatusPill(text: item.status == "candidate" ? "待你确认" : "已生效",
-                                   symbol: item.status == "candidate" ? "questionmark.circle" : "checkmark.circle",
-                                   tint: item.status == "candidate" ? .secondary : .green)
-                        if item.canExport {
-                            Toggle("选入导出", isOn: Binding(get: { exportSelection.contains(item.id) }, set: { selected in
-                                if selected { exportSelection.insert(item.id) } else { exportSelection.remove(item.id) }
-                            })).font(.caption)
-                        }
-                        Divider()
-                        CardActions {
-                            Button(item.status == "candidate" ? "查看并确认" : "编辑") {
-                                text = item.content
-                                key = UUID()
-                                editConflict = false
-                                edit = item
-                            }
-                            if chat != nil { Button("查看来源") { source = item } }
-                            Button(role: .destructive) { key = UUID(); delete = item } label: {
-                                Label("删除", systemImage: "trash").foregroundStyle(Color.primary)
-                            }.tint(.red)
-                        }.font(.subheadline)
-                    }
+                Picker("记忆视图", selection: $profile) {
+                    Text("全部记忆").tag(false)
+                    Text("个人画像").tag(true)
+                }.pickerStyle(.segmented)
+                if profile {
+                    Text("按主题整理你已确认的偏好。分组只在本机显示。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    profileTopics(visible)
+                } else {
+                    allMemories(visible)
                 }
                 if items.isEmpty && !loading && error == nil {
                     AppEmptyState(title: "从你的偏好开始", explanation: "告诉小皮你喜欢怎样的安排，候选偏好会在这里等你确认。", symbol: "brain")
@@ -127,14 +187,34 @@ struct MemoryPanel: View {
         .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "按主题查找已加载的偏好")
         .task(id: scene) { if scene == .active { await load() } }
         .onChange(of: scene) { _, phase in if phase != .active { generation = UUID(); loading = false } }
+        .onReceive(NotificationCenter.default.publisher(for: .xiaopiSourcesChanged)) { note in
+            guard let change = note.object as? SourceInvalidation, change.account == identity.snapshot?.userID,
+                  change.conversation != nil || (!saving && change.memory != nil) else { return }
+            generation = UUID()
+            loading = false
+            var invalid = Set(items.lazy.filter { $0.isAffected(by: change) }.map(\.id))
+            if let id = change.memory { invalid.insert(id) }
+            exportSelection.subtract(invalid)
+            items.removeAll { invalid.contains($0.id) }
+            if edit?.isAffected(by: change) == true {
+                edit = nil
+                text = ""
+            }
+            if delete?.isAffected(by: change) == true { delete = nil }
+            if scene == .active { Task { await load() } }
+        }
         .refreshable { await load() }
         .sheet(isPresented: Binding(get: { edit != nil }, set: { if !$0 { edit = nil } })) {
             if let item = edit {
                 NavigationStack {
                     Form {
-                        Section("偏好内容") {
+                        if item.confirmed {
+                            Section("修改前") { Text(item.content).foregroundStyle(.secondary) }
+                        }
+                        Section(item.confirmed ? "修改后" : "偏好内容") {
                             TextEditor(text: $text).frame(minHeight: 130)
                                 .accessibilityIdentifier("memory.content")
+                                .disabled(saving)
                         }
                         Section {
                             Button(item.status == "candidate" ? "确认并启用" : "保存修改") {
@@ -183,14 +263,14 @@ struct MemoryPanel: View {
             } else { items = page.items }
             cursor = page.nextCursor
             if cursor == nil {
-                exportSelection.formIntersection(items.lazy.filter(\.canExport).map(\.id))
+                exportSelection.formIntersection(items.lazy.filter(\.confirmed).map(\.id))
             }
             error = nil
         } catch { if generation == request { self.error = productErrorText(error) } }
     }
 
     private func mutate(_ item: MemoryItem, content: String?) async -> Bool {
-        guard !saving else { return false }
+        guard !saving, let account = identity.snapshot?.userID else { return false }
         saving = true
         defer { saving = false }
         do {
@@ -198,18 +278,20 @@ struct MemoryPanel: View {
             if let content { body["content"] = content }
             _ = try await identity.productRequest(content == nil ? "DELETE" : "PATCH", "v1/memories/" + item.id.uuidString.lowercased(),
                                                  payload: productBody(body), requestID: key)
+            guard identity.snapshot?.userID == account else { return false }
             if content == nil { exportSelection.remove(item.id) }
+            items.removeAll { $0.id == item.id }
             generation = UUID()
             loading = false
             source = nil
-            if let account = identity.snapshot?.userID {
-                NotificationCenter.default.post(name: .xiaopiSourcesChanged, object: SourceInvalidation(account: account, memory: item.id, conversation: nil))
-            }
+            NotificationCenter.default.post(name: .xiaopiSourcesChanged, object: SourceInvalidation(account: account, memory: item.id, conversation: nil))
             await load()
             return true
         } catch {
+            guard identity.snapshot?.userID == account else { return false }
             let message = productErrorText(error)
             if (error as? IdentityError)?.status == 409 {
+                items.removeAll { $0.id == item.id }
                 generation = UUID(); loading = false
                 editConflict = true
                 await load()
@@ -259,7 +341,7 @@ private struct MemorySourcePanel: View {
         .onDisappear { clear() }
         .onReceive(NotificationCenter.default.publisher(for: .xiaopiSourcesChanged)) { notice in
             guard let change = notice.object as? SourceInvalidation, change.account == account,
-                  change.memory == memory.id || change.conversation != nil && snapshot?.items.contains(where: { $0.conversationId == change.conversation }) == true else { return }
+                  memory.isAffected(by: change) else { return }
             clear()
             Task { await load() }
         }
@@ -545,6 +627,8 @@ struct ScheduleFields: View {
     @Binding var first: Date
     @Binding var zone: String
     @Binding var recurrence: ReminderRecurrence
+    @Binding var weekDays: Set<Int>
+    let expiry: Date
 
     var body: some View {
         DatePicker("首次提醒", selection: $first, in: Date()...)
@@ -553,16 +637,71 @@ struct ScheduleFields: View {
         Picker("重复", selection: $recurrence) {
             ForEach(ReminderRecurrence.allCases) { Text($0.title).tag($0) }
         }.accessibilityIdentifier("task.schedule.recurrence")
+        if recurrence == .weekly {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 70))]) {
+                ForEach(1...7, id: \.self) { day in
+                    Button {
+                        if !weekDays.insert(day).inserted { weekDays.remove(day) }
+                    } label: {
+                        Text("周" + ReminderSchedule.dayNames[day - 1]).frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(weekDays.contains(day) ? .accentColor : .secondary)
+                    .accessibilityAddTraits(weekDays.contains(day) ? .isSelected : [])
+                    .accessibilityIdentifier("task.schedule.day.\(day)")
+                }
+            }
+        }
         TextField("时区", text: $zone).textInputAutocapitalization(.never).autocorrectionDisabled()
             .accessibilityIdentifier("task.schedule.timeZone")
+        if recurrence == .weekly {
+            if !Self.valid(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays) {
+                Text("请至少选择一天，并让首次提醒落在选中的星期。").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text(preview).font(.subheadline).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("task.schedule.preview")
+            }
+        } else if recurrence == .weekdays && !Self.valid(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays) {
+            Text("首次提醒请选择未来的工作日。").font(.footnote).foregroundStyle(.secondary)
+        }
     }
 
-    static func valid(first: Date, zone: String, recurrence: ReminderRecurrence) -> Bool {
+    private static func weekday(_ date: Date, in calendar: Calendar) -> Int {
+        (calendar.component(.weekday, from: date) + 5) % 7 + 1
+    }
+
+    static func valid(first: Date, zone: String, recurrence: ReminderRecurrence, weekDays: Set<Int>) -> Bool {
         guard let timeZone = TimeZone(identifier: zone), first > .now else { return false }
-        guard recurrence == .weekdays else { return true }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        return (2...6).contains(calendar.component(.weekday, from: first))
+        let day = weekday(first, in: calendar)
+        switch recurrence {
+        case .weekly: return weekDays.contains(day)
+        case .weekdays: return day <= 5
+        default: return true
+        }
+    }
+
+    private var preview: String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone) ?? .current
+        let clock = calendar.dateComponents([.hour, .minute, .second], from: first)
+        guard first < expiry else { return "请将截止时间设在首次提醒之后。" }
+        let style = Date.FormatStyle(date: .abbreviated, time: .shortened, timeZone: calendar.timeZone)
+        // The first instant is explicit, including when the user chose the later hour in a DST overlap.
+        var dates = [first.formatted(style)]
+        let start = calendar.startOfDay(for: first)
+        // A missing local hour may skip a whole week for a single selected weekday.
+        for offset in 1...21 {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: start), day < expiry else { break }
+            guard weekDays.contains(Self.weekday(day, in: calendar)),
+                  let time = calendar.date(bySettingHour: clock.hour ?? 0, minute: clock.minute ?? 0, second: clock.second ?? 0,
+                                           of: day, matchingPolicy: .strict, repeatedTimePolicy: .first),
+                  calendar.isDate(time, inSameDayAs: day), time < expiry else { continue }
+            dates.append(time.formatted(style))
+            if dates.count == 3 { break }
+        }
+        return "接下来 \(dates.count) 次提醒\n" + dates.joined(separator: "\n")
     }
 }
 
@@ -602,12 +741,13 @@ private struct ReminderDestination: View {
 struct ReminderForm: View {
     private enum Field: Hashable { case instruction, steps, timeZone }
     private enum Trigger: String, CaseIterable, Identifiable {
-        case conditions, scheduled, workout, sleep
+        case conditions, scheduled, departure, workout, sleep
         var id: String { rawValue }
         var title: String {
             switch self {
             case .conditions: "步数或到家"
             case .scheduled: "按时间"
+            case .departure: "离开地点"
             case .workout: "训练结束"
             case .sleep: "主睡眠结束"
             }
@@ -636,6 +776,8 @@ struct ReminderForm: View {
     @State private var workout = "any"
     @State private var first = Date.now.addingTimeInterval(3600)
     @State private var recurrence = ReminderRecurrence.once
+    @State private var weekDays = Set<Int>()
+    @State private var departure = ReminderPlace.home
     @State private var useSteps = true
     @State private var steps = 8000
     @State private var useHome = false
@@ -682,6 +824,10 @@ struct ReminderForm: View {
             _trigger = State(initialValue: .scheduled)
             _first = State(initialValue: schedule.first)
             _recurrence = State(initialValue: schedule.recurrence)
+            _weekDays = State(initialValue: Set(schedule.weekDays ?? []))
+        } else if let leaf = conditions.first(where: { $0.kind == "location.exited" }), let place = leaf.place {
+            _trigger = State(initialValue: .departure)
+            _departure = State(initialValue: place)
         } else if let leaf = conditions.first(where: { $0.kind == "health.workout.completed" }) {
             _trigger = State(initialValue: .workout)
             _workout = State(initialValue: leaf.activity ?? "any")
@@ -694,10 +840,11 @@ struct ReminderForm: View {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name.utf8.count <= 8192,
               TimeZone(identifier: zone) != nil, expiry > .now else { return false }
         switch trigger {
-        case .scheduled: return first < expiry && ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence)
+        case .scheduled: return first < expiry && ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays)
+        case .departure: return deviceRules.hasLocation(for: departure)
         case .workout, .sleep: return true
         case .conditions:
-            return (useSteps || useHome) && (!useSteps || (1...100000).contains(steps)) && (!useHome || deviceRules.homeReady)
+            return (useSteps || useHome) && (!useSteps || (1...100000).contains(steps)) && (!useHome || deviceRules.hasLocation(for: .home))
         }
     }
 
@@ -715,10 +862,14 @@ struct ReminderForm: View {
                     }
                     switch trigger {
                     case .scheduled:
-                        ScheduleFields(first: $first, zone: $zone, recurrence: $recurrence)
-                        if recurrence == .weekdays && !ScheduleFields.valid(first: first, zone: zone, recurrence: recurrence) {
-                            Text("首次提醒请选择未来的工作日。").font(.footnote).foregroundStyle(.secondary)
-                        }
+                        ScheduleFields(first: $first, zone: $zone, recurrence: $recurrence, weekDays: $weekDays, expiry: expiry)
+                    case .departure:
+                        Picker("离开哪里", selection: $departure) {
+                            Text("家").tag(ReminderPlace.home)
+                            Text("公司").tag(ReminderPlace.work)
+                        }.accessibilityIdentifier("task.departure.place")
+                        Text("离开选定地点附近时提醒，同一条提醒在 10 分钟内只触发一次。")
+                            .font(.footnote).foregroundStyle(.secondary)
                     case .workout:
                         Picker("训练类型", selection: $workout) {
                             Text("所有训练").tag("any")
@@ -749,6 +900,11 @@ struct ReminderForm: View {
                         Button("设置健康读取权限") { Task { await deviceRules.authorizeHealth(kind: kind) } }
                     }
                 }
+                if trigger == .departure {
+                    Section("在这台 iPhone 上设置") {
+                        PlaceSetup(deviceRules: deviceRules, place: departure)
+                    }
+                }
                 if trigger == .conditions && (useSteps || useHome) {
                     Section("在这台 iPhone 上检查") {
                         if useSteps {
@@ -764,11 +920,7 @@ struct ReminderForm: View {
                             }.disabled(checking)
                         }
                         if useHome {
-                            Text(deviceRules.homeSetupStatus).font(.footnote).foregroundStyle(.secondary)
-                            if !deviceRules.locationReady {
-                                Button("设置定位权限") { deviceRules.authorizeLocation() }
-                            }
-                            Button("将当前位置设为家") { deviceRules.setHome() }.disabled(!deviceRules.locationReady)
+                            PlaceSetup(deviceRules: deviceRules, place: .home)
                         }
                     }
                 }
@@ -827,7 +979,7 @@ struct ReminderForm: View {
         defer { saving = false }
         var payload: [String: Any] = ["instruction": name, "expires_at_ms": expiry.timeIntervalSince1970.milliseconds]
         if trigger == .scheduled {
-            payload["schedule"] = ReminderSchedule.arguments(first: first, zone: zone, recurrence: recurrence)
+            payload["schedule"] = ReminderSchedule.arguments(first: first, zone: zone, recurrence: recurrence, weekDays: weekDays)
         } else {
             var conditions: [[String: Any]] = []
             switch trigger {
@@ -835,12 +987,14 @@ struct ReminderForm: View {
                 conditions = [["id": "workout", "kind": "health.workout.completed", "activity": workout]]
             case .sleep:
                 conditions = [["id": "sleep", "kind": "health.sleep.completed"]]
+            case .departure:
+                conditions = [["id": "leave", "kind": "location.exited", "place_ref": departure.rawValue]]
             case .conditions:
                 if useSteps { conditions.append(["id":"steps","kind":"health.daily_steps","operator":"gte","value":steps]) }
                 if useHome { conditions.append(["id":"home","kind":"location.entered","place_ref":"home"]) }
             case .scheduled: break
             }
-            payload["rule"] = ["op":"all","window":["kind":trigger == .workout ? "completion" : "local_day","time_zone":zone],
+            payload["rule"] = ["op":"all","window":["kind":trigger == .workout || trigger == .departure ? "completion" : "local_day","time_zone":zone],
                                "conditions":conditions,"emit":["kind":"once_per_window","on_new_subscription":trigger == .conditions ? "recheck" : "future_only"]]
         }
         if let approve {

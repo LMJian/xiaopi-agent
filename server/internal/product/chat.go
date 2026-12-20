@@ -56,6 +56,7 @@ type Accepted struct {
 	ClientMessageID string `json:"client_message_id"`
 }
 type PostMessage struct {
+	SuggestionID string            `json:"suggestion_message_id,omitempty"`
 	Continuation *TaskContinuation `json:"task_continuation,omitempty"`
 	ClientID     string            `json:"client_message_id"`
 	Content      string            `json:"content"`
@@ -206,6 +207,14 @@ func (s *Service) post(ctx context.Context, p Session, conversation string, in P
 				return Accepted{}, err
 			}
 		}
+		if in.SuggestionID != "" {
+			if isDigest || newDigest || in.Continuation != nil || in.TargetTask != "" || !isID(in.SuggestionID) {
+				return Accepted{}, fault.Invalid
+			}
+			if _, err = s.quotedSuggestion(ctx, tx, p.UserID, conversation, in.SuggestionID); err != nil {
+				return Accepted{}, err
+			}
+		}
 		if isDigest || newDigest {
 			if in.TargetTask != "" || in.Continuation != nil || utf8.RuneCountInString(in.Content) > 500 {
 				return Accepted{}, fault.Invalid
@@ -267,8 +276,8 @@ func (s *Service) post(ctx context.Context, p Session, conversation string, in P
 		if err != nil {
 			return Accepted{}, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO messages(id,user_id,conversation_id,client_message_id,role,source_run_id,seq,body,content_digest)
-            VALUES($1,$2,$3,$4,'user',$5,$6,$7,$8)`, out.UserMessageID, p.UserID, conversation, in.ClientID, out.RunID, seq, cipher, hash)
+		_, err = tx.Exec(ctx, `INSERT INTO messages(id,user_id,conversation_id,client_message_id,role,source_run_id,seq,body,content_digest,reply_to)
+            VALUES($1,$2,$3,$4,'user',$5,$6,$7,$8,NULLIF($9,'')::uuid)`, out.UserMessageID, p.UserID, conversation, in.ClientID, out.RunID, seq, cipher, hash, in.SuggestionID)
 		if err != nil {
 			return Accepted{}, err
 		}

@@ -137,6 +137,11 @@ func (s *Service) MutateMemory(ctx context.Context, p Session, mid string, in Up
 	})
 }
 func (s *Service) invalidateMemory(ctx context.Context, tx pgx.Tx, owner string) error {
+	// A user can quote a suggestion that used a preference even if the new
+	// question did not select that preference directly in its own manifest.
+	if err := stopQuotedRuns(ctx, tx, owner, nil); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT run_id::text FROM context_manifests WHERE user_id=$1`, owner)
 	if err != nil {
 		return err

@@ -68,6 +68,7 @@ func TestSharedContracts(t *testing.T) {
 	}
 	paths := api["paths"].(map[string]any)
 	for path, method := range map[string]string{
+		"/v1/activities":                                                 "get",
 		"/v1/conversation-digests":                                       "post",
 		"/v1/proactive-topics/task-review/preview":                       "get",
 		"/v1/conversations/{id}/messages/{message_id}/memory-references": "get",

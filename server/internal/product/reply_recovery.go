@@ -23,6 +23,8 @@ const replyRecovery = `CASE
     OR EXISTS(SELECT 1 FROM messages newer WHERE newer.user_id=cr.user_id AND newer.conversation_id=cr.conversation_id
        AND newer.role='user' AND newer.seq>(SELECT seq FROM messages WHERE id=cr.input_message_id))) THEN 'none'
  WHEN EXISTS(SELECT 1 FROM tool_operations op WHERE op.run_id=r.id AND op.user_id=cr.user_id AND (op.state='unknown' OR op.disputed)) THEN 'review_operation'
+ WHEN input.reply_to IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE id=input.reply_to
+     AND user_id=cr.user_id AND conversation_id=cr.conversation_id AND ` + visibleSuggestion + `) THEN 'none'
  WHEN o.state='failed' AND o.body IS NOT NULL AND o.deadline>now() AND cr.occurrence_id IS NULL
   AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=cr.user_id AND j.dedupe_key='reply-publish:'||r.id::text) THEN 'retry_publication'
  WHEN (r.state='failed' OR o.state='failed') AND EXISTS(SELECT 1 FROM tool_operations op WHERE op.run_id=r.id AND op.user_id=cr.user_id) THEN 'review_operation'
@@ -48,9 +50,9 @@ func (s *Service) RetryReply(ctx context.Context, p Session, conversation, previ
 		}
 		var input, recovery string
 		var isDigest bool
-		err = tx.QueryRow(ctx, `SELECT m.id::text,cr.digest_session_hash IS NOT NULL,`+replyRecovery+`
+		err = tx.QueryRow(ctx, `SELECT input.id::text,cr.digest_session_hash IS NOT NULL,`+replyRecovery+`
    FROM conversation_runs cr JOIN runs r ON r.id=cr.run_id
-   JOIN messages m ON m.id=cr.input_message_id AND m.user_id=cr.user_id AND m.conversation_id=cr.conversation_id AND m.body IS NOT NULL
+   JOIN messages input ON input.id=cr.input_message_id AND input.user_id=cr.user_id AND input.conversation_id=cr.conversation_id AND input.body IS NOT NULL
    JOIN user_control u ON u.user_id=cr.user_id AND (cr.digest_session_hash IS NOT NULL OR u.memory_epoch=cr.memory_epoch)
    LEFT JOIN prepared_outputs o ON o.run_id=r.id
    WHERE cr.user_id=$1 AND cr.conversation_id=$2 AND cr.run_id=$3`, p.UserID, conversation, previous).Scan(&input, &isDigest, &recovery)
