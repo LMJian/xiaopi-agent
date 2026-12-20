@@ -40,6 +40,7 @@ func Serve(ctx context.Context, addr string, pool *pgxpool.Pool, key []byte, app
 	business := product.New(pool, a, rt, key)
 	workers := &jobs.Workers{Backend: rt, Handlers: map[string]jobs.Handler{
 		"run/main":             business.Main,
+		"run/digest-v1":        business.Digest,
 		"run/event-v1":         business.EventRun,
 		"run/proactive-v1":     business.Proactive,
 		"run/weekly-review-v1": business.GoalReview,

@@ -138,6 +138,10 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	if answer == "" || len(answer) > 8192 {
 		return nil, errors.New("empty or oversized model result")
 	}
+	return s.prepareReply(ctx, l, conversation, mid, answer, wait)
+}
+
+func (s *Service) prepareReply(ctx context.Context, l jobs.Lease, conversation, mid, answer, wait string) ([]byte, error) {
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	encrypted, err := s.seal(l.UserID, conversation, "prepared:"+l.RunID, []byte(answer))
@@ -145,12 +149,19 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		return nil, err
 	}
 	err = s.runtime.FinishWith(stopCtx, l, nil, nil, func(tx pgx.Tx) error {
-		var current bool
-		if e := tx.QueryRow(stopCtx, `SELECT cr.memory_epoch=u.memory_epoch FROM conversation_runs cr JOIN user_control u ON u.user_id=cr.user_id WHERE cr.run_id=$1`, l.RunID).Scan(&current); e != nil {
-			return e
-		}
-		if !current {
-			return fault.Conflict
+		if l.Profile == digestProfile {
+			if err := checkDigestRun(stopCtx, tx, l.UserID, l.RunID); err != nil {
+				return err
+			}
+		} else {
+			var current bool
+			if e := tx.QueryRow(stopCtx, `SELECT cr.memory_epoch=u.memory_epoch FROM conversation_runs cr JOIN user_control u ON u.user_id=cr.user_id WHERE cr.run_id=$1`, l.RunID).Scan(&current); e != nil {
+				return e
+			}
+			if !current {
+				return fault.Conflict
+			}
+
 		}
 		var inputVisible bool
 		e := tx.QueryRow(stopCtx, `SELECT body IS NOT NULL FROM messages WHERE id=$1 AND user_id=$2 AND conversation_id=$3`, mid, l.UserID, conversation).Scan(&inputVisible)
@@ -160,9 +171,11 @@ func (s *Service) Main(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if !inputVisible {
 			return agent.ErrStale
 		}
-		_, e = tx.Exec(stopCtx, `UPDATE run_waits SET state='canceled' WHERE id=$1 AND state IN ('preparing','ready')`, wait)
-		if e != nil {
-			return e
+		if wait != "" {
+			_, e = tx.Exec(stopCtx, `UPDATE run_waits SET state='canceled' WHERE id=$1 AND state IN ('preparing','ready')`, wait)
+			if e != nil {
+				return e
+			}
 		}
 		expiry := time.Now().Add(24 * time.Hour)
 		_, e = tx.Exec(stopCtx, `INSERT INTO prepared_outputs(run_id,user_id,body,state,deadline) VALUES($1,$2,$3,'pending',$4)`, l.RunID, l.UserID, encrypted, expiry)
@@ -208,12 +221,13 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 			return nil, agent.ErrStale
 		}
 		var state, conv string
+		var isDigest bool
 		var input *string
 		var body []byte
 		var deadline time.Time
-		err = tx.QueryRow(ctx, `SELECT o.state,cr.conversation_id::text,cr.input_message_id::text,o.body,o.deadline
+		err = tx.QueryRow(ctx, `SELECT o.state,cr.conversation_id::text,cr.input_message_id::text,o.body,o.deadline,cr.digest_session_hash IS NOT NULL
             FROM prepared_outputs o JOIN conversation_runs cr ON cr.run_id=o.run_id
-            WHERE o.user_id=$1 AND o.run_id=$2 FOR UPDATE OF o`, l.UserID, args.Run).Scan(&state, &conv, &input, &body, &deadline)
+            WHERE o.user_id=$1 AND o.run_id=$2 FOR UPDATE OF o`, l.UserID, args.Run).Scan(&state, &conv, &input, &body, &deadline, &isDigest)
 		if err != nil {
 			return nil, notFound(err)
 		}
@@ -223,6 +237,14 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		goalAllowed, err := s.goalPublication(ctx, tx, l.UserID, args.Run)
 		if err != nil {
 			return nil, err
+		}
+		if isDigest {
+			if err = checkDigestRun(ctx, tx, l.UserID, args.Run); err != nil {
+				if !errors.Is(err, fault.Conflict) {
+					return nil, err
+				}
+				goalAllowed = false
+			}
 		}
 		if !goalAllowed {
 			publication = "suppressed"
@@ -371,8 +393,10 @@ func (s *Service) Publish(ctx context.Context, l jobs.Lease) ([]byte, error) {
 		if err = appendRunTaskEvent(ctx, tx, l.UserID, args.Run, taskEvent{Key: "message:" + mid + ":1", Kind: "message_committed", Message: mid}); err != nil {
 			return nil, err
 		}
-		if err = queueNotifications(ctx, tx, l.UserID, mid); err != nil {
-			return nil, err
+		if !isDigest {
+			if err = queueNotifications(ctx, tx, l.UserID, mid); err != nil {
+				return nil, err
+			}
 		}
 		publication = "committed"
 		messageID = mid

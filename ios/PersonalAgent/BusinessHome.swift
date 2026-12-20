@@ -5,6 +5,7 @@ import SwiftUI
 
 struct ConversationItem: Decodable, Identifiable {
     let conversationId: UUID
+    let digestSourceCount: Int?
     let title: String?
     let preview: String?
     let updatedAtMs: Int64?
@@ -67,6 +68,7 @@ private struct ConversationRunSnapshot: Decodable {
 }
 
 private struct ConversationPage: Decodable {
+    let digestSourceCount: Int?
     let snapshotSeq: Int64
     let contextVersion: Int64
     let messages: [ChatMessage]
@@ -145,6 +147,7 @@ struct TaskChatContext: Codable {
 }
 
 struct LocalConversation: Codable {
+    var digestSourceCount: Int?
     var messages: [ChatMessage] = []
     var pending: [QueuedMessage] = []
     var runs: [RunStatus] = []
@@ -202,6 +205,8 @@ final class ConversationStore: ObservableObject {
     private var conversationCursor: String?
     private var conversationListRequest = UUID()
     private var sending = false
+    private var clearingDigest = false
+    private var digestVisibility = UUID()
     private let identity: IdentityStore
     private let account: UUID
     private let directory: URL
@@ -230,7 +235,9 @@ final class ConversationStore: ObservableObject {
 
     private func persist(_ value: LocalConversation, for uuid: UUID) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(value)
+        // A source can be cleared from a different device. Re-fetch derived content on open.
+        let saved = value.digestSourceCount.map { LocalConversation(digestSourceCount: $0, pending: value.pending) } ?? value
+        let data = try JSONEncoder().encode(saved)
         try data.write(to: url(uuid), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
@@ -241,6 +248,18 @@ final class ConversationStore: ObservableObject {
     }
 
     func refreshList() async { await loadConversations(more: false) }
+
+    func startDigest(_ request: DigestRequest) async throws {
+        struct Accepted: Decodable { let conversationId: UUID; let clientMessageId: UUID }
+        guard identity.snapshot?.userID == account else { throw IdentityError.response }
+        let data = try await identity.productRequest("POST", "v1/conversation-digests",
+            payload: productBody(request.payload), requestID: request.message)
+        let result = try productDecode(Accepted.self, from: data)
+        guard result.conversationId == request.conversation, result.clientMessageId == request.message,
+              identity.snapshot?.userID == account else { throw IdentityError.response }
+        select(result.conversationId)
+        state.digestSourceCount = request.sources.count
+    }
 
     func loadMoreConversations() async { await loadConversations(more: true) }
 
@@ -313,20 +332,42 @@ final class ConversationStore: ObservableObject {
 
     func select(_ uuid: UUID) {
         if selected == uuid { return }
+        digestVisibility = UUID()
         selected = uuid
         actionCards = [:]
         calendarDraft = nil
         do {
             state = try cached(uuid)
+            if let count = list.first(where: { $0.id == uuid })?.digestSourceCount {
+                state.digestSourceCount = count
+            }
         } catch {
             state = LocalConversation()
             report(error)
         }
     }
 
+    // Never restore a derived reply from memory without rechecking its sources.
+    func hideDigest(_ uuid: UUID) {
+        guard selected == uuid, let count = state.digestSourceCount else { return }
+        digestVisibility = UUID()
+        state = LocalConversation(digestSourceCount: count, pending: state.pending)
+    }
+
+    func invalidateDigestPreviews() {
+        conversationListRequest = UUID()
+        list.removeAll { $0.digestSourceCount != nil }
+        if conversationListState.isLoading { conversationListState = list.isEmpty ? .idle : .loaded }
+    }
+
     func enqueue(_ text: String, in uuid: UUID, taskContext: TaskChatContext? = nil) -> Bool {
         guard selected == uuid, identity.snapshot?.userID == account, taskContext == nil || taskContext?.conversationId == uuid else { return false }
         guard let clean = validatedMessage(text) else { return false }
+        guard !clearingDigest, state.digestSourceCount == nil || !state.messages.isEmpty else { return false }
+        if state.digestSourceCount != nil && clean.unicodeScalars.count > 500 {
+            error = "补充要求最多 500 字。"
+            return false
+        }
         guard state.pending.count < 32 else {
             error = "待同步队列已满，请先同步再发送。"
             return false
@@ -360,9 +401,13 @@ final class ConversationStore: ObservableObject {
     }
 
     func flush() async {
-        guard !sending, let uuid = selected else { return }
+        guard !sending, !clearingDigest, let uuid = selected else { return }
         sending = true
         defer { sending = false }
+        if state.digestSourceCount != nil && state.cursor == 0 {
+            await refresh()
+            guard selected == uuid, !state.messages.isEmpty, !Task.isCancelled, !state.pending.isEmpty else { return }
+        }
         let path = "v1/conversations/" + uuid.uuidString.lowercased() + "/messages"
         do {
             for item in state.pending {
@@ -376,6 +421,14 @@ final class ConversationStore: ObservableObject {
                 do {
                     _ = try await identity.productRequest("POST", path, payload: productBody(payload), requestID: item.id)
                 } catch {
+                    if selected == uuid, state.digestSourceCount != nil,
+                       let status = (error as? IdentityError)?.status, [404, 409, 422].contains(status) {
+                        state.pending.removeAll { $0.id == item.id }
+                        try persist(state, for: uuid)
+                        await refresh()
+                        self.error = "整理来源不可用。请从历史会话重新选择。"
+                        return
+                    }
                     if (error as? IdentityError)?.status == 409, item.taskContext != nil,
                        selected == uuid, identity.snapshot?.userID == account,
                        let index = state.pending.firstIndex(where: { $0.id == item.id }) {
@@ -444,6 +497,7 @@ final class ConversationStore: ObservableObject {
 
     func refresh() async {
         guard let uuid = selected else { return }
+        let visibility = digestVisibility
         let currentVersion = state.contextVersion
         var after = state.cursor > 0 ? state.cursor : nil
         do {
@@ -454,14 +508,20 @@ final class ConversationStore: ObservableObject {
             }
             guard selected == uuid, saved.snapshotSeq >= state.cursor,
                   saved.contextVersion >= state.contextVersion else { return }
+            if saved.digestSourceCount != nil && visibility != digestVisibility { return }
             if after != nil, saved.contextVersion != state.contextVersion { return }
             let committed = Set(messages.compactMap { $0.clientMessageId })
             let sameContext = state.contextVersion == saved.contextVersion
             let newerSupplements = sameContext ? state.messages.filter { $0.seq > saved.snapshotSeq } : []
             var next = state
             let retained = after.map { offset in state.messages.prefix { $0.seq <= offset } } ?? []
+            next.digestSourceCount = saved.digestSourceCount
             next.messages = Array(retained) + messages + newerSupplements
             next.pending.removeAll { committed.contains($0.id) }
+            if after == nil, next.digestSourceCount != nil, saved.snapshotSeq > 0, messages.isEmpty {
+                // A lost acknowledgement can replay 202 even after the source was erased.
+                next.pending.removeAll()
+            }
             next.runs = saved.runs.map(\.run).map { newer in
                 let older = state.runs.first(where: { $0.id == newer.id })
                 return (older?.runVersion ?? 0) > newer.runVersion ? older ?? newer : newer
@@ -601,13 +661,22 @@ final class ConversationStore: ObservableObject {
         do {
             _ = try await identity.productRequest("POST", "v1/runs/" + run.id.uuidString.lowercased() + "/cancel",
                                                    payload: productBody(["expected_version":run.runVersion]))
+            if let id = actionCards[run.id]?.approval.id { ApprovalFollowup.remove(id, identity: identity) }
             approvalListRevision += 1
             await refresh()
         } catch { report(error) }
     }
 
     func clearHistory() async {
-        guard let uuid = selected else { return }
+        guard let uuid = selected, !clearingDigest else { return }
+        if state.digestSourceCount != nil {
+            guard !sending else {
+                error = "正在同步整理内容，请稍后再清除。"
+                return
+            }
+            clearingDigest = true
+        }
+        defer { clearingDigest = false }
         let through = state.cursor
         let version = state.contextVersion
         do {
@@ -618,8 +687,11 @@ final class ConversationStore: ObservableObject {
             let cleared = try productDecode(HistoryClearResult.self, from: data)
             guard cleared.version > version else { throw IdentityError.response }
             let isSelected = selected == uuid
+            invalidateDigestPreviews()
+            list.removeAll { $0.id == uuid }
             var next = isSelected ? state : try cached(uuid)
             if next.contextVersion < cleared.version {
+                if next.digestSourceCount != nil { next.pending.removeAll() }
                 next.messages.removeAll { $0.seq <= through }
                 next.runs = []
                 next.drafts = []
@@ -742,6 +814,7 @@ struct ChatHome: View {
 
 struct BusinessHome: View {
     @ObservedObject var chat: ConversationStore
+    @Environment(\.scenePhase) private var scene
     @State private var creating = false
     @State private var creationError: String?
     @Environment(\.dismiss) private var dismiss
@@ -760,6 +833,12 @@ struct BusinessHome: View {
                     }
                 } label: { Label("新建对话", systemImage: "plus").frame(maxWidth: .infinity).padding(.vertical, 7) }
                     .buttonStyle(.borderedProminent).tint(.blue).disabled(creating)
+                NavigationLink {
+                    ConversationDigest(chat: chat) { dismiss() }
+                } label: {
+                    Label("整理对话", systemImage: "text.badge.checkmark")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }.buttonStyle(.bordered).disabled(creating).accessibilityIdentifier("digest.open")
                 if let creationError { InlineNotice(text: creationError, symbol: "exclamationmark.circle") }
                 ForEach(chat.list) { conversation in
                     Button {
@@ -767,6 +846,10 @@ struct BusinessHome: View {
                         dismiss()
                     } label: {
                         AppCard {
+                            if let count = conversation.digestSourceCount {
+                                Label("整理 · \(count) 个来源", systemImage: "list.bullet.rectangle")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(conversation.title ?? "新对话").font(.headline).foregroundStyle(.primary).lineLimit(2)
                             if let preview = conversation.preview, !preview.isEmpty {
                                 Text(preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
@@ -793,7 +876,11 @@ struct BusinessHome: View {
         .background(AppStyle.background)
         .navigationTitle("历史会话").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-        .task { await chat.refreshList() }
+        .task(id: scene) {
+            if scene == .active { await chat.refreshList() }
+            else { chat.invalidateDigestPreviews() }
+        }
+        .onDisappear { chat.invalidateDigestPreviews() }
         .refreshable { await chat.refreshList() }
     }
 }
@@ -860,7 +947,13 @@ struct ChatDetail: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    if store.state.messages.isEmpty && store.state.pending.isEmpty {
+                    if let count = store.state.digestSourceCount {
+                        Label("整理自 \(count) 个对话 · 仅使用选取时的内容", systemImage: "text.badge.checkmark")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        if store.state.cursor > 0 && messages.isEmpty {
+                            Text("整理历史已清除，请从历史会话重新选择来源。").foregroundStyle(.secondary)
+                        }
+                    } else if store.state.messages.isEmpty && store.state.pending.isEmpty {
                         AppEmptyState(title: "小皮在这里", explanation: "告诉我你想做的事。", symbol: "sparkles")
                     }
                     if start > 0, let first = messages.dropFirst(start).first {
@@ -872,7 +965,7 @@ struct ChatDetail: View {
                     }
                     ForEach(messages.dropFirst(start)) { message in
                         VStack(alignment: .leading, spacing: 20) {
-                            MessageRow(message: message, store: store)
+                            MessageRow(message: message, store: store, identity: identity, conversation: conversation)
                                 .onChatVisibilityChange { visible in
                                     if visible && scene == .active { store.displayed(message) }
                                 }
@@ -906,7 +999,7 @@ struct ChatDetail: View {
                             Label("正在生成", systemImage: "ellipsis").font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    ForEach(store.state.pending) { item in
+                    ForEach(store.state.digestSourceCount != nil && store.state.cursor == 0 ? [] : store.state.pending) { item in
                         VStack(alignment: .trailing, spacing: 5) {
                             Text(item.text).accessibilityValue(Text("你"))
                                 .padding(14).background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
@@ -960,6 +1053,7 @@ struct ChatDetail: View {
                     draft = ""
                     Task { await store.flush() }
                 }
+                .disabled(store.state.digestSourceCount != nil && messages.isEmpty)
             }
         }
         .background(AppStyle.background)
@@ -972,8 +1066,10 @@ struct ChatDetail: View {
                             if let created = await store.create() { conversation = created }
                         }
                     }
-                    Button("创建提醒", systemImage: "checkmark.square") { newTask = true }
-                    if taskContext == nil {
+                    if store.state.digestSourceCount == nil {
+                        Button("创建提醒", systemImage: "checkmark.square") { newTask = true }
+                    }
+                    if taskContext == nil && store.state.digestSourceCount == nil {
                         Button("查看明日空档", systemImage: "calendar.badge.clock") { lookingUpCalendar = true }
                     }
                     Button("重新同步", systemImage: "arrow.clockwise") { Task { await store.flush(); await store.refresh() } }
@@ -1025,14 +1121,15 @@ struct ChatDetail: View {
         }
         .confirmationDialog("清除对话历史？", isPresented: $confirmDelete) {
             Button("清除历史", role: .destructive) { Task { await store.clearHistory() } }
-        } message: { Text("相关来源记忆与旧上下文会失效，已独立确认的任务会保留。") }
+        } message: { Text("使用此对话的整理历史也会清除。相关来源记忆与旧上下文会失效，已独立确认的任务会保留。") }
         .task(id: scene == .active ? conversation : nil) {
-            guard scene == .active else { return }
+            guard scene == .active else { store.hideDigest(conversation); return }
             store.select(conversation)
             if let locator { await store.supplement(locator) }
             await store.flush()
             await store.follow(conversation)
         }
+        .onDisappear { store.hideDigest(conversation) }
     }
     private func taskControls(_ context: TaskChatContext) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1184,6 +1281,8 @@ private struct MessageComposer: View {
 private struct MessageRow: View {
     let message: ChatMessage
     @ObservedObject var store: ConversationStore
+    let identity: IdentityStore
+    let conversation: UUID
 
     var body: some View {
         VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 9) {
@@ -1194,6 +1293,14 @@ private struct MessageRow: View {
                     .padding(.leading, 35)
             } else {
                 MessageText(text: message.fallbackText, sender: "小皮")
+                if message.role == "assistant", store.state.digestSourceCount == nil {
+                    NavigationLink {
+                        MemoryReferencesView(identity: identity, chat: store, conversation: conversation, message: message.id)
+                    } label: {
+                        Label("本次提供的偏好", systemImage: "person.text.rectangle")
+                            .font(.subheadline).frame(minHeight: 44)
+                    }.accessibilityIdentifier("message.memoryReferences")
+                }
                 if message.candidateId != nil {
                     Menu {
                         Button("有用") { Task { await store.feedback(message, kind: "useful") } }

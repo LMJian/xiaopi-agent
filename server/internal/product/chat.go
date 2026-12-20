@@ -27,12 +27,13 @@ const snapshotCursorReserve = 96
 const mainProfile = "main"
 
 type Conversation struct {
-	ID      string `json:"conversation_id"`
-	Seq     int64  `json:"last_event_seq"`
-	Context int64  `json:"context_version"`
-	Title   string `json:"title,omitempty"`
-	Preview string `json:"preview,omitempty"`
-	Updated int64  `json:"updated_at_ms,omitempty"`
+	DigestSourceCount int    `json:"digest_source_count,omitempty"`
+	ID                string `json:"conversation_id"`
+	Seq               int64  `json:"last_event_seq"`
+	Context           int64  `json:"context_version"`
+	Title             string `json:"title,omitempty"`
+	Preview           string `json:"preview,omitempty"`
+	Updated           int64  `json:"updated_at_ms,omitempty"`
 }
 type Message struct {
 	SchemaVersion int       `json:"schema_version"`
@@ -98,7 +99,8 @@ func (s *Service) Conversations(ctx context.Context, p Session, cursor string) (
     )
     SELECT c.id::text,c.event_seq,c.context_version,
         first_message.id::text,first_message.body,last_message.id::text,last_message.body,
-        COALESCE(last_message.created_at,c.created_at)
+        COALESCE(last_message.created_at,c.created_at),
+        (SELECT count(*) FROM conversation_digest_sources d WHERE d.conversation_id=c.id AND d.user_id=c.user_id)
         FROM numbered c
         LEFT JOIN LATERAL (SELECT m.id,m.body FROM messages m WHERE m.user_id=c.user_id AND m.conversation_id=c.id
             AND c.ordinal<$3 AND m.role='user' AND m.body IS NOT NULL ORDER BY m.seq LIMIT 1) first_message ON true
@@ -115,7 +117,7 @@ func (s *Service) Conversations(ctx context.Context, p Session, cursor string) (
 		var firstID, lastID *string
 		var firstBody, lastBody []byte
 		var updated time.Time
-		if err = rows.Scan(&item.ID, &item.Seq, &item.Context, &firstID, &firstBody, &lastID, &lastBody, &updated); err != nil {
+		if err = rows.Scan(&item.ID, &item.Seq, &item.Context, &firstID, &firstBody, &lastID, &lastBody, &updated, &item.DigestSourceCount); err != nil {
 			return nil, err
 		}
 		item.Title = "新对话"
@@ -149,6 +151,10 @@ func (s *Service) Conversations(ctx context.Context, p Session, cursor string) (
 }
 
 func (s *Service) Post(ctx context.Context, p Session, conversation string, in PostMessage) (Accepted, error) {
+	return s.post(ctx, p, conversation, in, nil)
+}
+
+func (s *Service) post(ctx context.Context, p Session, conversation string, in PostMessage, sources []string) (Accepted, error) {
 	content := strings.TrimSpace(in.Content)
 	if !isID(conversation) || !isID(in.ClientID) || len(content) == 0 || utf8.RuneCountInString(content) > 8192 ||
 		(in.TargetTask != "" && !isID(in.TargetTask)) {
@@ -161,14 +167,27 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		if err != nil {
 			return Accepted{}, err
 		}
+		newDigest := false
+		if sources != nil {
+			tag, err := tx.Exec(ctx, `INSERT INTO conversations(id,user_id) VALUES($1,$2) ON CONFLICT(id) DO NOTHING`, conversation, p.UserID)
+			if err != nil {
+				return Accepted{}, err
+			}
+			newDigest = tag.RowsAffected() == 1
+		}
 		var contextVersion int64
-		err = tx.QueryRow(ctx, `SELECT context_version FROM conversations WHERE user_id=$1 AND id=$2 FOR UPDATE`, p.UserID, conversation).Scan(&contextVersion)
+		var isDigest bool
+		err = tx.QueryRow(ctx, `SELECT context_version,EXISTS(SELECT 1 FROM conversation_digest_sources WHERE user_id=$1 AND conversation_id=$2)
+             FROM conversations WHERE user_id=$1 AND id=$2 FOR UPDATE`, p.UserID, conversation).Scan(&contextVersion, &isDigest)
 		if err != nil {
 			return Accepted{}, notFound(err)
 		}
 		out := Accepted{ClientMessageID: in.ClientID}
 		var existing []byte
 		hash := digest(in)
+		if sources != nil {
+			hash = digest([]any{in, sources})
+		}
 		err = tx.QueryRow(ctx, `SELECT id::text,source_run_id::text,content_digest FROM messages WHERE user_id=$1 AND conversation_id=$2 AND client_message_id=$3`, p.UserID, conversation, in.ClientID).Scan(&out.UserMessageID, &out.RunID, &existing)
 		if err == nil {
 			if !bytes.Equal(existing, hash) {
@@ -178,6 +197,25 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return Accepted{}, err
+		}
+		if sources != nil {
+			if !newDigest {
+				return Accepted{}, fault.Conflict
+			}
+			if err := bindDigestSources(ctx, tx, p.UserID, conversation, sources); err != nil {
+				return Accepted{}, err
+			}
+		}
+		if isDigest || newDigest {
+			if in.TargetTask != "" || in.Continuation != nil || utf8.RuneCountInString(in.Content) > 500 {
+				return Accepted{}, fault.Invalid
+			}
+			profile = digestProfile
+			if !newDigest {
+				if err := replaceDigest(ctx, tx, p.UserID, conversation); err != nil {
+					return Accepted{}, err
+				}
+			}
 		}
 		if in.TargetTask != "" {
 			var exists bool
@@ -206,9 +244,13 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		if binding.mode == "revise" {
 			aggregate = "task:" + binding.task
 		}
-		out.RunID, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, agent.Spec{
-			Aggregate: aggregate, Profile: profile, MaxSteps: 8, MaxCost: s.model.maxCost, Deadline: binding.deadline,
-		})
+		spec := agent.Spec{Aggregate: aggregate, Profile: profile, MaxSteps: 8, MaxCost: s.model.maxCost, Deadline: binding.deadline}
+		var digestSession []byte
+		if profile == digestProfile {
+			spec = digestSpec(conversation, s.model.maxCost)
+			digestSession = p.TokenHash
+		}
+		out.RunID, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, spec)
 		if err != nil {
 			return Accepted{}, err
 		}
@@ -234,8 +276,8 @@ func (s *Service) Post(ctx context.Context, p Session, conversation string, in P
 		if err != nil {
 			return Accepted{}, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch,target_task_id,task_continuation_mode,occurrence_id,task_version)
-            VALUES($1,$2,$3,$4,$5,(SELECT memory_epoch FROM user_control WHERE user_id=$2),NULLIF($6,'')::uuid,NULLIF($7,''),NULLIF($8,'')::uuid,NULLIF($9::bigint,0))`, out.RunID, p.UserID, conversation, out.UserMessageID, contextVersion+1, binding.task, binding.mode, binding.occurrence, binding.version)
+		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch,target_task_id,task_continuation_mode,occurrence_id,task_version,digest_session_hash)
+            VALUES($1,$2,$3,$4,$5,(SELECT memory_epoch FROM user_control WHERE user_id=$2),NULLIF($6,'')::uuid,NULLIF($7,''),NULLIF($8,'')::uuid,NULLIF($9::bigint,0),$10)`, out.RunID, p.UserID, conversation, out.UserMessageID, contextVersion+1, binding.task, binding.mode, binding.occurrence, binding.version, digestSession)
 		if err != nil {
 			return Accepted{}, err
 		}
@@ -292,7 +334,10 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor,
 	}
 	defer tx.Rollback(ctx)
 	var seq, version, floor int64
-	err = tx.QueryRow(ctx, `SELECT event_seq,context_version,history_floor FROM conversations WHERE user_id=$1 AND id=$2`, p.UserID, conversation).Scan(&seq, &version, &floor)
+	var digestCount int
+	err = tx.QueryRow(ctx, `SELECT event_seq,context_version,history_floor,
+        (SELECT count(*) FROM conversation_digest_sources WHERE user_id=$1 AND conversation_id=$2)
+        FROM conversations WHERE user_id=$1 AND id=$2`, p.UserID, conversation).Scan(&seq, &version, &floor, &digestCount)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -421,6 +466,9 @@ func (s *Service) Snapshot(ctx context.Context, p Session, conversation, cursor,
 	}
 	out := Object{"conversation_id": conversation, "snapshot_seq": seq, "context_version": version,
 		"runs": runs, "draft_snapshots": drafts[:0], "messages": messages[:0]}
+	if digestCount > 0 {
+		out["digest_source_count"] = digestCount
+	}
 	if cursor == "" {
 		draft, err := s.visibleCalendarDraft(ctx, tx, p.UserID, conversation, floor, seq)
 		if err != nil {

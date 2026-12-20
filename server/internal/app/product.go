@@ -72,6 +72,9 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 	h.GET("/v1/suggestions", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.Object, error) {
 		return s.Suggestions(ctx, p, c.Query("cursor"))
 	}))
+	h.POST("/v1/conversation-digests", write(a, false, 202, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.CreateDigest) (product.Object, error) {
+		return s.CreateDigest(jobs.WithRequestID(ctx, c.GetString("request_id")), p, in)
+	}))
 	h.POST("/v1/conversations", write(a, false, 201, func(ctx context.Context, _ *hertz.RequestContext, p auth.Principal, in struct {
 		ID string `json:"client_conversation_id"`
 	}) (product.Conversation, error) {
@@ -213,6 +216,14 @@ func productRoutes(h *server.Hertz, a *auth.Service, s *product.Service) {
 
 	h.POST("/v1/operations/:id/resolution", write(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal, in product.Resolution) (product.Operation, error) {
 		return s.Resolve(ctx, p, c.Param("id"), in)
+	}))
+	h.GET("/v1/conversations/:id/messages/:message_id/memory-references", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.MemoryReferences, error) {
+		c.Response.Header.Set("Cache-Control", "no-store")
+		return s.MessageMemoryReferences(ctx, p, c.Param("id"), c.Param("message_id"))
+	}))
+	h.GET("/v1/proactive-topics/task-review/preview", read(a, false, 200, func(ctx context.Context, c *hertz.RequestContext, p auth.Principal) (product.TopicPreview, error) {
+		c.Response.Header.Set("Cache-Control", "no-store")
+		return s.PreviewTopic(ctx, p)
 	}))
 	h.GET("/v1/proactive-topics", read(a, false, 200, func(ctx context.Context, _ *hertz.RequestContext, p auth.Principal) (product.Object, error) {
 		return s.Topics(ctx, p)

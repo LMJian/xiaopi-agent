@@ -13,7 +13,16 @@ private struct ProgressSource: Decodable, Identifiable {
     let source: String
     let occurredAtMs: Int64
     let taskId: UUID?
+    let taskResultKind: String?
     var id: UUID { entryId }
+    var label: String {
+        if source == "manual" { return "手动记录" }
+        switch taskResultKind {
+        case "reminder_published": return "提醒已发布"
+        case "calendar_succeeded": return "日历已写入"
+        default: return "任务结果"
+        }
+    }
 }
 
 private struct WeeklyGoalWindow: Decodable, Identifiable {
@@ -211,6 +220,8 @@ private struct GoalDetail: View {
     @State private var command: String?
     @State private var saving = false
     @State private var editLinks = false
+    @State private var draft: GoalReminderDraft?
+    @State private var reminderSaved = false
     @State private var sourceTask: ProductTask?
     @State private var recordAttempt: (key: UUID, at: Int64)?
     @State private var linkAttempt: (key: UUID, tasks: Set<UUID>)?
@@ -231,7 +242,17 @@ private struct GoalDetail: View {
                 if let progress = goal.progress {
                     AppCard {
                         if let week = currentWeek {
+                            let entries = week.progressEntries ?? []
+                            let manual = entries.filter { $0.source == "manual" }.count
+                            let reminders = entries.filter { $0.taskResultKind == "reminder_published" }.count
+                            let calendar = entries.filter { $0.taskResultKind == "calendar_succeeded" }.count
                             Text("本周 \(week.progressCount ?? 0) / \(progress.weeklyTarget) 次").font(.headline)
+                            Text("手动记录 \(manual) 次 · 提醒发布 \(reminders) 次 · 日历写入 \(calendar) 次")
+                                .font(.subheadline)
+                            if reminders > 0 {
+                                Text("提醒发布会计入进展，不代表你已完成目标。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
                             if goal.state == "active" {
                                 Button(recordAttempt == nil ? "记一次进展" : "重试记录") {
                                     let attempt = recordAttempt ?? (UUID(), Date.now.timeIntervalSince1970.milliseconds)
@@ -241,7 +262,7 @@ private struct GoalDetail: View {
                                             recordAttempt = nil
                                         }
                                     }
-                                }.disabled(saving || (week.progressEntries ?? []).filter { $0.source == "manual" }.count >= 30)
+                                }.disabled(saving || manual >= 30)
                                     .accessibilityIdentifier("goal.recordProgress")
                             }
                         } else {
@@ -253,6 +274,16 @@ private struct GoalDetail: View {
                         if goal.state == "active" || goal.state == "paused" {
                             Button("关联任务（已选 \(progress.linkedTaskIds.count)）") { editLinks = true }
                                 .disabled(saving).accessibilityIdentifier("goal.linkTasks")
+                        }
+                        if goal.state == "active" {
+                            Button("为下一步设置提醒") {
+                                reminderSaved = false
+                                draft = GoalReminderDraft(id: goal.id, version: goal.version, title: progress.title)
+                            }
+                            .disabled(saving).accessibilityIdentifier("goal.nextReminder")
+                            if reminderSaved {
+                                Text("提醒已创建。如需计入进展，请手动关联任务。").font(.footnote)
+                            }
                         }
                     }
                 }
@@ -267,11 +298,11 @@ private struct GoalDetail: View {
                             DisclosureGroup("进展来源 · \(entries.count) 条") {
                                 ForEach(entries) { entry in
                                     if let id = entry.taskId {
-                                        Button("任务完成 · " + date(entry.occurredAtMs)) {
+                                        Button(entry.label + " · " + date(entry.occurredAtMs)) {
                                             Task { await openSource(id) }
                                         }
                                     } else {
-                                        Text("手动记录 · " + date(entry.occurredAtMs)).foregroundStyle(.secondary)
+                                        Text(entry.label + " · " + date(entry.occurredAtMs)).foregroundStyle(.secondary)
                                     }
                                 }
                             }.accessibilityIdentifier("goal.progressSources.\(window.weekNo)")
@@ -303,6 +334,11 @@ private struct GoalDetail: View {
         .task(id: scene) { if scene == .active { await load() } }
         .onChange(of: scene) { _, phase in if phase != .active { generation = UUID() } }
         .refreshable { await load() }
+        .sheet(item: $draft, onDismiss: { Task { await load() } }) { suggestion in
+            ReminderForm(identity: identity, chat: chat, conversation: goal.conversationId, suggestedBy: suggestion) {
+                reminderSaved = true
+            }
+        }
         .sheet(isPresented: $editLinks) {
             if let progress = goal.progress {
                 GoalTaskPicker(identity: identity, initial: Set(progress.linkedTaskIds)) { tasks in

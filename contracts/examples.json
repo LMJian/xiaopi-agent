@@ -68,5 +68,30 @@
   },
   "AppleNotification": {
     "payload": "synthetic.signed.event"
+  },
+  "CreateConversationDigest": {
+    "client_conversation_id": "00000000-0000-4000-8000-000000000001",
+    "client_message_id": "00000000-0000-4000-8000-000000000002",
+    "source_conversation_ids": [
+      "00000000-0000-4000-8000-000000000003"
+    ],
+    "content": "列出本周阅读计划"
+  },
+  "AcceptedDigest": {
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "client_message_id": "00000000-0000-4000-8000-000000000002",
+    "user_message_id": "00000000-0000-4000-8000-000000000003",
+    "run_id": "00000000-0000-4000-8000-000000000004"
+  },
+  "TaskReviewPreview": {
+    "topic_key": "task-review",
+    "version": 0,
+    "reason": "disabled",
+    "completed_task_count": 0,
+    "preference_count": 0
+  },
+  "MemoryReferences": {
+    "items": [],
+    "has_unavailable": true
   }
 }

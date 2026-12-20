@@ -1,4 +1,5 @@
 import CoreLocation
+import CryptoKit
 import EventKit
 import HealthKit
 import Identity
@@ -10,7 +11,7 @@ import UserNotifications
 final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CLLocationManagerDelegate, @preconcurrency UNUserNotificationCenterDelegate, ObservableObject {
     let identity = IdentityStore()
     lazy var deviceRules = DeviceRules(identity: identity)
-    @Published var notificationTarget: MessageLocator?
+    @Published var notificationTarget: NotificationTarget?
     @Published private(set) var businessNotifications = false
     private var pendingPushToken: Data?
     private var pushAccount: UUID?
@@ -295,6 +296,21 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
             if pushAccount != nil { notificationTarget = nil }
         }
         pushAccount = user
+        if user != nil {
+            Task {
+                await ApprovalFollowup.reconcile(identity)
+                #if UI_TESTING
+                if ProcessInfo.processInfo.arguments.contains("--ui-open-pending-approval") {
+                    let pending = await UNUserNotificationCenter.current().pendingNotificationRequests().filter {
+                        $0.identifier.hasPrefix(ApprovalFollowup.prefix)
+                    }
+                    if pending.count == 1, let request = pending.first { receiveNotification(request) }
+                }
+                #endif
+            }
+        } else if !identity.hasStoredSession {
+            Task { await ApprovalFollowup.clear() }
+        }
         businessNotifications = user.map { defaults.bool(forKey: notificationPreference($0)) } ?? false
         guard let user else { return }
         if !businessNotifications && defaults.object(forKey: notificationPreference(user)) != nil {
@@ -311,6 +327,7 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
     }
 
     func stopNotifications() {
+        Task { await ApprovalFollowup.clear() }
         pendingPushToken = nil
         notificationTarget = nil
         pushAccount = nil
@@ -323,6 +340,7 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
     }
 
     func disableResultNotifications() async {
+        await ApprovalFollowup.clear()
         if let pushAccount { defaults.set(false, forKey: notificationPreference(pushAccount)) }
         businessNotifications = false
         pendingPushToken = nil
@@ -357,13 +375,183 @@ final class CapabilityProbe: NSObject, UIApplicationDelegate, @preconcurrency CL
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let info = response.notification.request.content.userInfo
+        receiveNotification(response.notification.request)
+    }
+
+    private func receiveNotification(_ request: UNNotificationRequest) {
+        if let followup = ApprovalFollowup(request: request) {
+            notificationTarget = .approval(followup)
+            return
+        }
+        let info = request.content.userInfo
         guard let conversationValue = info["conversation_id"] as? String, let conversation = UUID(uuidString: conversationValue),
               let messageValue = info["message_id"] as? String, let message = UUID(uuidString: messageValue) else { return }
-        notificationTarget = MessageLocator(conversation: conversation, message: message)
+        notificationTarget = .message(MessageLocator(conversation: conversation, message: message))
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        guard let reminder = ApprovalFollowup(request: notification.request),
+              let items = try? await ApprovalFollowup.current([reminder], identity: identity),
+              items[reminder.approval] != nil,
+              let quiet = try? await ApprovalFollowup.quietHours(identity), !quiet.contains(.now) else { return [] }
+        return [.banner, .sound]
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
         record("APNs 注册失败（\(describe(error))）")
+    }
+}
+
+enum NotificationTarget: Identifiable {
+    case message(MessageLocator)
+    case approval(ApprovalFollowup)
+
+    var id: String {
+        switch self {
+        case .message(let value): value.message.uuidString
+        case .approval(let value): value.identifier
+        }
+    }
+}
+
+// The system notification queue is the only durable copy of this locator.
+// No title, proposed instruction, calendar content or host URL goes on the lock screen.
+struct ApprovalFollowup: Codable {
+    static let prefix = "xiaopi.approval."
+    let scope: String
+    let approval: UUID
+    let operation: UUID
+    let version: Int64
+    let expiresAtMs: Int64
+    var identifier: String { Self.prefix + scope + "." + approval.uuidString }
+
+    @MainActor private static func scope(_ identity: IdentityStore) -> String? {
+        guard let owner = identity.snapshot, let device = owner.deviceID,
+              let stored = try? identity.cachedDeviceForLocalRules(), stored.userID == owner.userID,
+              stored.deviceID == device else { return nil }
+        let namespace = identity.localProductDirectory(owner.userID).lastPathComponent + device.uuidString
+        return SHA256.hash(data: Data(namespace.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @MainActor init?(_ item: PendingApproval, identity: IdentityStore) {
+        guard let scope = Self.scope(identity), item.originDeviceId == identity.snapshot?.deviceID,
+              item.state == "pending", item.supported else { return nil }
+        self.scope = scope
+        approval = item.id
+        operation = item.operationId
+        version = item.version
+        expiresAtMs = item.expiresAtMs
+    }
+
+    init?(request: UNNotificationRequest) {
+        guard request.identifier.hasPrefix(Self.prefix), request.trigger is UNTimeIntervalNotificationTrigger,
+              let data = request.content.userInfo["approval"] as? Data,
+              let item = try? JSONDecoder().decode(Self.self, from: data), request.identifier == item.identifier else { return nil }
+        self = item
+    }
+
+    @MainActor static func quietHours(_ identity: IdentityStore) async throws -> NotificationQuietHours {
+        struct Page: Decodable { let items: [NotificationQuietHours] }
+        let data = try await identity.productRequest("GET", "v1/proactive-topics")
+        guard let settings = try productDecode(Page.self, from: data).items.first else { throw IdentityError.response }
+        return settings
+    }
+
+    // One paginated scan for all scheduled approvals, including those past the first page.
+    @MainActor static func current(_ targets: [Self], identity: IdentityStore) async throws -> [UUID: PendingApproval] {
+        guard let owner = scope(identity) else { return [:] }
+        let live = targets.filter { $0.scope == owner && $0.expiresAtMs > Date.now.timeIntervalSince1970.milliseconds }
+        guard !live.isEmpty else { return [:] }
+        var found: [UUID: PendingApproval] = [:]
+        var cursor: String?
+        repeat {
+            try Task.checkCancellation()
+            let path = "v1/approvals?state=pending" + (cursor.map { "&cursor=" + $0 } ?? "")
+            let data = try await identity.productRequest("GET", path)
+            let page = try productDecode(PermissionPage.self, from: data)
+            for item in page.items where item.state == "pending" && item.supported && item.originDeviceId == identity.snapshot?.deviceID {
+                if live.contains(where: { $0.approval == item.id && $0.operation == item.operationId &&
+                                           $0.version == item.version && $0.expiresAtMs == item.expiresAtMs }) {
+                    found[item.id] = item
+                }
+            }
+            if let next = page.nextCursor, next == cursor { throw IdentityError.response }
+            cursor = page.nextCursor
+        } while cursor != nil && found.count < live.count
+        return scope(identity) == owner ? found : [:]
+    }
+
+    @MainActor func schedule(_ identity: IdentityStore) async throws -> String {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        if settings.authorizationStatus == .notDetermined {
+            _ = try await center.requestAuthorization(options: [.alert, .sound])
+        }
+        let granted = await center.notificationSettings()
+        guard granted.authorizationStatus == .authorized && granted.alertSetting == .enabled else {
+            return "无法显示提醒。请在系统设置中允许小皮发送通知并显示提醒。"
+        }
+        let quiet = try await Self.quietHours(identity)
+        guard try await Self.current([self], identity: identity)[approval] != nil else { return "审批已处理、已失效或所属设备已变化。请刷新。" }
+        let fire = Date.now.addingTimeInterval(60)
+        guard fire.timeIntervalSince1970.milliseconds < expiresAtMs else { return "距审批截止不足一分钟，请现在处理。" }
+        guard !quiet.contains(fire) else { return "提醒时间位于静默时段，本次未设置提醒。审批截止时间不变。" }
+        let content = UNMutableNotificationContent()
+        content.title = "小皮"
+        content.body = "有一项操作等你确认，请打开小皮查看。"
+        content.sound = .default
+        content.userInfo = ["approval": try JSONEncoder().encode(self)]
+        let request = UNNotificationRequest(identifier: identifier, content: content,
+            trigger: UNTimeIntervalNotificationTrigger(timeInterval: 60, repeats: false))
+        try await center.add(request)
+        guard Self.scope(identity) == scope else {
+            Self.removeIdentifiers([identifier])
+            return "账号已变化，提醒已取消。"
+        }
+        return "已设置 1 分钟后提醒，审批截止时间不变。"
+    }
+
+    private static func removeIdentifiers(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+    }
+
+    @MainActor static func remove(_ approval: UUID, identity: IdentityStore) {
+        guard let owner = scope(identity) else { return }
+        removeIdentifiers([prefix + owner + "." + approval.uuidString])
+    }
+
+    private static func notifications() async -> [UNNotificationRequest] {
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests()
+        let delivered = await center.deliveredNotifications().map(\.request)
+        return (pending + delivered).filter { $0.identifier.hasPrefix(prefix) }
+    }
+
+    static func clear() async {
+        removeIdentifiers(await notifications().map(\.identifier))
+    }
+
+    @MainActor static func reconcile(_ identity: IdentityStore) async {
+        let requests = await notifications()
+        guard !requests.isEmpty, let owner = scope(identity) else { return }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        guard settings.authorizationStatus == .authorized && settings.alertSetting == .enabled else {
+            removeIdentifiers(requests.map(\.identifier))
+            return
+        }
+        let candidates = requests.compactMap { ApprovalFollowup(request: $0) }
+        let live = candidates.filter { $0.scope == owner && $0.expiresAtMs > Date.now.timeIntervalSince1970.milliseconds }
+        removeIdentifiers(candidates.filter { $0.scope != owner || $0.expiresAtMs <= Date.now.timeIntervalSince1970.milliseconds }.map(\.identifier))
+        guard !live.isEmpty, let fresh = try? await current(live, identity: identity), scope(identity) == owner else { return }
+        removeIdentifiers(live.filter { fresh[$0.approval] == nil }.map(\.identifier))
+        if let quiet = try? await quietHours(identity) {
+            removeIdentifiers(requests.filter { request in
+                guard let date = (request.trigger as? UNTimeIntervalNotificationTrigger)?.nextTriggerDate() else { return false }
+                return quiet.contains(date)
+            }.map(\.identifier))
+        }
     }
 }

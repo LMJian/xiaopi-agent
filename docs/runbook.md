@@ -1,8 +1,10 @@
 # 小皮个人部署与恢复
 
-运行一个 Hertz 进程。HTTP、Eino、任务队列、订阅和投递由该进程负责。PostgreSQL 保存运行、消息、设备和任务状态。外部依赖包括 Apple 身份验证、个人 DeepSeek 和可选的 APNs。Main 流式回复使用模型返回的增量，并在末尾收到 usage 后结算；中断流按未知用量保留预留。 iOS 使用自有 HTTPS 域名访问服务。可由系统的 TLS 反向代理终止 HTTPS，Go 只监听本地端口。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
+小皮按单服务部署。默认运行一个 Go 进程，负责 HTTP、Eino、任务队列、订阅和投递。交互、共享和控制队列独立领取任务，后台整理使用共享队列的后台工作类别。持久作业、租约和幂等记录由数据库协调。若要增加进程，先在隔离环境验证跨进程取消、作业恢复和维护任务并发。PostgreSQL 保存运行、消息、设备和任务状态。外部依赖包括 Apple 身份验证、个人 DeepSeek 和可选的 APNs。Main 流式回复使用模型返回的增量，并在末尾收到 usage 后结算；中断流按未知用量保留预留。 iOS 使用自有 HTTPS 域名访问服务。可由系统的 TLS 反向代理终止 HTTPS，Go 只监听本地端口。 [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/)
 
 ## 安装与升级
+
+升级至迁移 014 前先备份并停止旧版本写入。迁移增加整理来源边界和运行的会话摘要，原对话无需回填。先升级服务端，再更新客户端。启动时会严格检查迁移清单，回退需恢复配套数据库快照与旧程序。
 
 1. 用 `scripts/go-public -C server build -o bin/personal-agent ./cmd/personal-agent` 构建。安装环境将 `server/bin/personal-agent` 作为同一个服务的入口。
 2. 用迁移角色执行 `personal-agent migrate`。运行角色需要读取 `schema_migrations`，以及对业务表的 DML、对业务序列的 USAGE。测试夹具额外使用的 TRUNCATE 权限只授予测试角色。

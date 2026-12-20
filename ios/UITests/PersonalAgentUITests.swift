@@ -411,14 +411,32 @@ final class PersonalAgentUITests: XCTestCase {
         switchOn("任务回顾")
         switchOn("已完成的任务")
         switchOn("我确认的记忆")
+        let published = try fixtureCount("published_suggestions")
+        tap("试运行已保存的规则")
+        XCTAssertTrue(app.staticTexts["topic.preview.example"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.staticTexts["topic.preview.reason"].exists)
+        back()
         tap("确认并保存授权")
         XCTAssertTrue(app.staticTexts["已保存。"].waitForExistence(timeout: 8))
+        tap("试运行已保存的规则")
+        XCTAssertTrue(app.staticTexts["topic.preview.reason"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "已完成任务 [1-5] 项")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "已确认偏好 [1-4] 条")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["topic.preview.example"].exists)
+        XCTAssertEqual(try fixtureCount("published_suggestions"), published)
+        capture("已保存规则的只读试运行")
+        back()
         back()
         try control("/topic-due")
-        try waitForCount("published_suggestions", minimum: 1)
+        try waitForCount("published_suggestions", minimum: published + 1)
         tap("刷新建议")
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "结合已确认偏好")).firstMatch.waitForExistence(timeout: 10))
         capture("持久建议与反馈入口")
+        tap("本次提供的偏好")
+        XCTAssertTrue(app.staticTexts["Start with three points."].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["管理偏好"].exists)
+        capture("本次建议实际提供的偏好")
+        back()
         tap("反馈")
         tap("有用")
 
@@ -428,6 +446,12 @@ final class PersonalAgentUITests: XCTestCase {
         tap("确认撤回")
         XCTAssertTrue(app.staticTexts["当前没有启用的主动授权"].waitForExistence(timeout: 8))
         capture("授权撤回")
+        tab("建议")
+        tap("本次提供的偏好")
+        XCTAssertTrue(app.staticTexts["memory.references.unavailable"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.staticTexts["Start with three points."].exists)
+        back()
+        tab("我的")
         back()
         tap("小皮记住的事")
         tap("查看来源")
@@ -662,6 +686,44 @@ final class PersonalAgentUITests: XCTestCase {
         capture("任务时间线区分续办审批与实际结果")
     }
 
+    func testConversationDigestCanResumeAndLosesClearedSource() throws {
+        let source = "Reading notes for the winter plan"
+        send(source)
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
+        tap("历史会话")
+        tap("digest.open")
+        let first = app.buttons["digest.source"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 8))
+        XCTAssertTrue(first.label.contains(source))
+        XCTAssertFalse(app.buttons["digest.start"].isEnabled)
+        first.tap()
+        capture("选择整理来源")
+        tap("digest.start")
+        let result = app.staticTexts["本次整理完成，已列出合成阅读计划。"]
+        XCTAssertTrue(result.waitForExistence(timeout: 15))
+        tab("任务")
+        tab("对话")
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
+        tap("历史会话")
+        tap("整理 · 1 个来源")
+        send("仅列书名")
+        let followup = app.staticTexts["补充整理完成，保留三本书名。"]
+        XCTAssertTrue(followup.waitForExistence(timeout: 15))
+        capture("同一整理会话补问")
+        tap("历史会话")
+        tap(source)
+        XCTAssertTrue(app.staticTexts[source].waitForExistence(timeout: 8))
+        tap("对话选项")
+        tap("清除对话历史")
+        tap("清除历史")
+        XCTAssertTrue(app.staticTexts[source].waitForNonExistence(timeout: 10))
+        tap("历史会话")
+        tap("整理 · 1 个来源")
+        XCTAssertTrue(app.staticTexts["整理历史已清除，请从历史会话重新选择来源。"].waitForExistence(timeout: 10))
+        XCTAssertFalse(result.exists)
+        XCTAssertFalse(followup.exists)
+    }
+
     func testNextMemorySourcesReadAndUnavailable() throws {
         let original = "Please remember this source boundary preference."
         send(original)
@@ -674,6 +736,16 @@ final class PersonalAgentUITests: XCTestCase {
         replace(text, with: "Confirmed source boundary preference.")
         tap("确认并启用")
         XCTAssertTrue(app.staticTexts["已生效"].waitForExistence(timeout: 8))
+        tab("对话")
+        tap("对话选项")
+        tap("新建对话")
+        send("Apply my confirmed source boundary preference.")
+        XCTAssertTrue(app.staticTexts["从轻松的安排开始"].waitForExistence(timeout: 15))
+        tap("message.memoryReferences")
+        XCTAssertTrue(app.staticTexts["Confirmed source boundary preference."].waitForExistence(timeout: 8))
+        capture("回复的偏好依据")
+        back()
+        tab("我的")
         tap("查看来源")
         XCTAssertTrue(app.staticTexts["当前确认内容"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["Confirmed source boundary preference."].exists)
@@ -816,7 +888,15 @@ final class PersonalAgentUITests: XCTestCase {
         try waitForCount("failed_reminders", minimum: 1)
         try waitForCount("independent_event_completed", minimum: 1)
         back()
+        let attention = app.staticTexts["需要你处理"]
+        XCTAssertTrue(attention.waitForExistence(timeout: 8))
+        let retryRows = app.buttons.matching(identifier: "tasks.row." + taskID.lowercased())
+        XCTAssertTrue(retryRows.firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(retryRows.count, 1, "A retryable task must appear only once")
         tap("UI retry reminder edited")
+        let retryCheck = app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'task.checkExplanation' AND label CONTAINS '可在下方重新执行'")).firstMatch
+        XCTAssertTrue(retryCheck.waitForExistence(timeout: 8))
         tap("重新执行失败的提醒")
         tap("重新执行")
         try waitForCount("retried_reminders", minimum: 1)
@@ -871,6 +951,34 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["需要你处理"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["合成聊天提醒"].exists)
         tab("对话")
+        let pending = try fixtureCount("pending_approvals")
+        tap("1 分钟后提醒我")
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let prompt = system.alerts.containing(NSPredicate(format: "label CONTAINS[c] 'Notifications' OR label CONTAINS '通知'")).firstMatch
+        if prompt.waitForExistence(timeout: 3) {
+            let allow = prompt.buttons.matching(NSPredicate(format: "label == 'Allow' OR label == '允许'")).firstMatch
+            XCTAssertTrue(allow.isHittable)
+            allow.tap()
+        }
+        let notice = app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'approval.followupStatus' AND label CONTAINS '已设置'")).firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 8))
+        tap("1 分钟后提醒我")
+        XCTAssertTrue(notice.waitForExistence(timeout: 8))
+        XCTAssertEqual(try fixtureCount("pending_approvals"), pending)
+        // Cold launch reuses a real queued request to exercise the same routing as a notification tap.
+        // It does not wait for delivery or claim a physical lock-screen interaction.
+        app.terminate()
+        app.launchArguments.append("--ui-open-pending-approval")
+        app.launch()
+        XCTAssertTrue(app.navigationBars["待确认事项"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["确认或编辑提醒"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["合成聊天提醒"].exists)
+        XCTAssertEqual(try fixtureCount("pending_approvals"), pending)
+        capture("本机审批提醒冷启动核对原请求")
+        tap("关闭")
+        tap("历史会话")
+        tap("请创建聊天提醒")
         tap("确认或编辑提醒")
         replace(field("task.instruction"), with: "用户编辑后的聊天提醒")
         dismissKeyboard()
@@ -933,6 +1041,16 @@ final class PersonalAgentUITests: XCTestCase {
         try control("/goal-current-week")
         tap("连续四周做周回顾")
         XCTAssertTrue(app.staticTexts["Synthetic activity goal"].waitForExistence(timeout: 10))
+        let beforeDraft = try fixtureCount("timed_reminders")
+        tap("为下一步设置提醒")
+        XCTAssertTrue(app.descendants(matching: .any)["task.schedule.first"].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertEqual(field("task.instruction").value as? String, "继续推进「Synthetic activity goal」")
+        XCTAssertTrue(app.buttons["task.create"].isEnabled)
+        capture("目标提醒草稿等待确认")
+        tap("关闭")
+        XCTAssertTrue(app.buttons["goal.linkTasks"].waitForExistence(timeout: 6))
+        XCTAssertEqual(try fixtureCount("timed_reminders"), beforeDraft)
+        XCTAssertEqual(try fixtureCount("goal_linked_tasks"), linked)
         tap("goal.linkTasks")
         switchOn(title)
         tap("保存")
@@ -945,9 +1063,11 @@ final class PersonalAgentUITests: XCTestCase {
         back()
         tap("连续四周做周回顾")
         XCTAssertTrue(app.staticTexts["本周 2 / 3 次"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["手动记录 1 次 · 提醒发布 1 次 · 日历写入 0 次"].exists)
+        XCTAssertTrue(app.staticTexts["提醒发布会计入进展，不代表你已完成目标。"].exists)
         tap("进展来源")
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "手动记录")).firstMatch.waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "任务完成")).firstMatch.exists)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "提醒已发布")).firstMatch.exists)
         capture("定时提醒及两类目标进展来源")
         tap("取消并撤销授权")
         tap("确认撤销授权")
@@ -1075,6 +1195,9 @@ final class PersonalAgentUITests: XCTestCase {
         tap("task.checkDeviceRule")
         tap("设备诊断")
         XCTAssertTrue(app.staticTexts["暂无可读步数"].waitForExistence(timeout: 12))
+        let unavailable = app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'task.checkExplanation' AND label CONTAINS '可能没有样本或未授权'")).firstMatch
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 8))
         capture("没有可读样本时单独展示健康状态")
 
         launchWithSteps("1000")
@@ -1095,6 +1218,8 @@ final class PersonalAgentUITests: XCTestCase {
         tap(title)
         let published = app.staticTexts.matching(NSPredicate(format: "identifier == 'task.deviceTrigger' AND label CONTAINS %@", "提醒消息已发布")).firstMatch
         XCTAssertTrue(published.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'task.checkExplanation' AND label CONTAINS '尚未确认设备展示'")).firstMatch.exists)
         let previouslyDisplayed = try fixtureCount("displayed_event_messages")
         tap("查看原始结果")
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "提醒条件已满足")).firstMatch.waitForExistence(timeout: 12))
@@ -1102,6 +1227,8 @@ final class PersonalAgentUITests: XCTestCase {
         back()
         let displayed = app.staticTexts.matching(NSPredicate(format: "identifier == 'task.deviceTrigger' AND label CONTAINS %@", "提醒已在设备展示")).firstMatch
         XCTAssertTrue(displayed.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(
+            format: "identifier == 'task.checkExplanation' AND label CONTAINS '已回报展示'")).firstMatch.exists)
         capture("同一事件重试后可查到已发布的提醒")
     }
 

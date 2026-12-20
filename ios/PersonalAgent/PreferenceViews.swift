@@ -38,6 +38,11 @@ struct SuggestionsHome: View {
                         Label("任务回顾", systemImage: "sparkles").font(.caption).foregroundStyle(AppStyle.secondaryText)
                         MessageText(text: item.fallbackText)
                         Text(item.createdAt, style: .date).font(.caption).foregroundStyle(AppStyle.secondaryText)
+                        NavigationLink("本次提供的偏好") {
+                            MemoryReferencesView(identity: identity, chat: chat, conversation: item.conversationId, message: item.id)
+                        }
+                        .font(.subheadline).frame(minHeight: 44)
+                        .accessibilityIdentifier("suggestion.memoryReferences")
                         Divider()
                         CardActions {
                             NavigationLink("打开相关对话") {

@@ -67,6 +67,16 @@ func TestSharedContracts(t *testing.T) {
 		t.Fatal(e)
 	}
 	paths := api["paths"].(map[string]any)
+	for path, method := range map[string]string{
+		"/v1/conversation-digests":                                       "post",
+		"/v1/proactive-topics/task-review/preview":                       "get",
+		"/v1/conversations/{id}/messages/{message_id}/memory-references": "get",
+	} {
+		operations, _ := paths[path].(map[string]any)
+		if operations[method] == nil {
+			t.Errorf("missing %s %s", method, path)
+		}
+	}
 	if paths["/v1/auth/sessions"] != nil {
 		t.Fatal("the removed email/password endpoint must not be documented")
 	}

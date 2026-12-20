@@ -93,7 +93,13 @@ func (r Rule) validate() error {
 	return nil
 }
 
+type ReminderGoal struct {
+	ID      string `json:"goal_id"`
+	Version int64  `json:"expected_version"`
+}
+
 type CreateTask struct {
+	SuggestedBy  *ReminderGoal  `json:"suggested_by_goal,omitempty"`
 	Kind         string         `json:"kind"`
 	Goal         string         `json:"goal_kind"`
 	Instruction  string         `json:"instruction"`
@@ -142,6 +148,22 @@ func (s *Service) CreateTask(ctx context.Context, p Session, in CreateTask) (Obj
 		if err = in.validate(); err != nil {
 			return nil, err
 		}
+		// A draft is independent once accepted. Reject stale suggestions before any write.
+		if goal := in.SuggestedBy; goal != nil {
+			if !isID(goal.ID) || goal.Version <= 0 {
+				return nil, fault.Invalid
+			}
+			var eligible bool
+			err := tx.QueryRow(ctx, `SELECT g.state='active' AND g.version=$3
+                FROM goals g JOIN goal_progress_config c ON c.user_id=g.user_id AND c.goal_id=g.id
+                WHERE g.user_id=$1 AND g.id=$2 FOR UPDATE OF g`, p.UserID, goal.ID, goal.Version).Scan(&eligible)
+			if err != nil {
+				return nil, notFound(err)
+			}
+			if !eligible {
+				return nil, fault.Conflict
+			}
+		}
 		operation := id()
 		hash := hex.EncodeToString(digest(in))
 		if _, err = tx.Exec(ctx, `INSERT INTO tool_operations(id,user_id,auth_epoch,action,arguments_digest,state,result_provenance,expires_at)
@@ -165,6 +187,7 @@ func (s *Service) createTaskTx(ctx context.Context, tx pgx.Tx, owner, op string,
 	task := id()
 	var ok bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations WHERE id=$1 AND user_id=$2) AND
+            NOT EXISTS(SELECT 1 FROM conversation_digest_sources WHERE conversation_id=$1 AND user_id=$2) AND
             EXISTS(SELECT 1 FROM devices WHERE id=$3 AND user_id=$2 AND active)`, in.Conversation, owner, in.Device).Scan(&ok)
 	if err != nil {
 		return nil, err

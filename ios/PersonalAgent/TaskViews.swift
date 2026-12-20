@@ -52,7 +52,7 @@ extension ProductTask {
     }
     var canRetryCompute: Bool { allows("retry_compute") }
     var needsAttention: Bool {
-        ["awaiting_approval", "waiting_device", "needs_reconciliation", "publication_failed", "blocked"].contains(detail.stage)
+        canRetryCompute || ["awaiting_approval", "waiting_device", "needs_reconciliation", "publication_failed", "blocked", "needs_input"].contains(detail.stage)
     }
 }
 
@@ -72,21 +72,55 @@ private final class TaskListStore: ObservableObject {
 
     init(identity: IdentityStore) { self.identity = identity }
 
-    func loadPending() async {
-        guard status == .active else { return }
-        do {
-            let data = try await identity.productRequest("GET", "v1/approvals?state=pending")
-            try Task.checkCancellation()
-            struct Page: Decodable { let items: [PendingApproval] }
-            pending = try productDecode(Page.self, from: data).items.filter { $0.reminder != nil }
-        } catch {
-            if !Task.isCancelled { pending = [] }
+    @Published private(set) var attention: [ProductTask] = []
+    @Published private(set) var attentionLoading = false
+    @Published private(set) var attentionFailure: String?
+    private var attentionCursor: String?
+    private var pendingCursor: String?
+    private var attentionRequest = UUID()
+
+    var moreAttention: Bool { attentionCursor != nil || pendingCursor != nil }
+
+    // The two feeds use independent cursors. Even an empty task page may have a successor.
+    func loadPending(more: Bool = false) async {
+        guard status == .active, !Task.isCancelled, !more || (!attentionLoading && moreAttention) else { return }
+        let request = UUID()
+        attentionRequest = request
+        attentionLoading = true
+        defer { if request == attentionRequest { attentionLoading = false } }
+        var failures: [String] = []
+        if !more || attentionCursor != nil {
+            do {
+                let suffix = more ? attentionCursor.map { "&cursor=" + $0 } ?? "" : ""
+                let data = try await identity.productRequest("GET", "v1/tasks?status=attention" + suffix)
+                let page = try productDecode(TaskPage.self, from: data)
+                guard request == attentionRequest, !Task.isCancelled else { return }
+                let existing = Set(attention.map(\.id))
+                attention = more ? attention + page.items.filter { !existing.contains($0.id) } : page.items
+                attentionCursor = page.nextCursor
+            } catch { failures.append("待处理任务") }
         }
+        guard request == attentionRequest, !Task.isCancelled else { return }
+        if !more || pendingCursor != nil {
+            do {
+                let suffix = more ? pendingCursor.map { "&cursor=" + $0 } ?? "" : ""
+                let data = try await identity.productRequest("GET", "v1/approvals?state=pending" + suffix)
+                let page = try productDecode(PermissionPage.self, from: data)
+                guard request == attentionRequest, !Task.isCancelled else { return }
+                let existing = Set(pending.map(\.id))
+                pending = more ? pending + page.items.filter { !existing.contains($0.id) } : page.items
+                pendingCursor = page.nextCursor
+            } catch { failures.append("审批") }
+        }
+        guard request == attentionRequest, !Task.isCancelled else { return }
+        attentionFailure = failures.isEmpty ? nil : failures.joined(separator: "和") + "未能更新。"
     }
 
     func select(_ status: TaskListStatus) {
         guard self.status != status else { return }
         generation = UUID()
+        attentionRequest = UUID()
+        attentionLoading = false
         items = []
         cursor = nil
         listState = .idle
@@ -126,7 +160,8 @@ struct TasksHome: View {
     @StateObject private var store: TaskListStore
     @State private var create = false
     @State private var actions = false
-    @State private var approval: PendingApproval?
+    @State private var selectedOperation: UUID?
+    @ObservedObject private var inbox: CalendarInbox
     @EnvironmentObject private var deviceRules: DeviceRules
     @Environment(\.scenePhase) private var scene
 
@@ -135,6 +170,7 @@ struct TasksHome: View {
         self.chat = chat
         self.account = account
         self.didChangeTasks = didChangeTasks
+        self.inbox = chat.calendarInbox
         _store = StateObject(wrappedValue: TaskListStore(identity: identity))
     }
 
@@ -146,31 +182,70 @@ struct TasksHome: View {
         }
     }
 
+    private var attentionTasks: [ProductTask] {
+        let known = Set(store.attention.map(\.id))
+        // A write can still be "working" on the server while this device waits to upload its result.
+        let operations = Set(store.pending.map(\.operationId) + uploads.map { $0.command.operationId })
+        return store.attention + store.items.filter {
+            !known.contains($0.id) && ($0.needsAttention || $0.operationId.map(operations.contains) == true)
+        }
+    }
+
+    private var uploads: [CalendarRecord] {
+        inbox.records.filter { $0.canRetryUpload && $0.command.originDeviceId == identity.snapshot?.deviceID }
+    }
+
+    @ViewBuilder private var attentionSection: some View {
+        let tasks = attentionTasks
+        let operations = Set(tasks.compactMap(\.operationId))
+        let standalone = store.pending.filter { !operations.contains($0.operationId) }
+        let represented = operations.union(standalone.map(\.operationId))
+        let unreported = uploads.filter { !represented.contains($0.command.operationId) }
+        if !tasks.isEmpty || !standalone.isEmpty || !unreported.isEmpty || store.moreAttention || store.attentionFailure != nil {
+            Text("需要你处理").font(.headline).accessibilityAddTraits(.isHeader)
+            ForEach(tasks) { task in taskRow(task) }
+            ForEach(standalone) { item in
+                Button { selectedOperation = item.operationId } label: {
+                    AppCard { FeatureLabel(title: item.title, subtitle: "等你确认", symbol: "checkmark.bubble") }
+                }.buttonStyle(.plain)
+            }
+            ForEach(unreported) { record in
+                Button { selectedOperation = record.command.operationId } label: {
+                    AppCard { FeatureLabel(title: record.command.arguments.title, subtitle: "日历结果待回传", symbol: "arrow.up.circle") }
+                }.buttonStyle(.plain)
+            }
+            if let failure = store.attentionFailure {
+                InlineNotice(text: failure)
+                Button("重试待处理事项") { Task { await store.loadPending() } }.disabled(store.attentionLoading)
+            }
+            if store.moreAttention {
+                Button("加载更多待处理事项") { Task { await store.loadPending(more: true) } }
+                    .disabled(store.attentionLoading)
+            }
+        }
+    }
+
+    private var isEmpty: Bool {
+        store.items.isEmpty && (store.status != .active ||
+            (store.pending.isEmpty && store.attention.isEmpty && uploads.isEmpty && !store.moreAttention
+                && !store.attentionLoading && store.attentionFailure == nil))
+    }
+
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                if store.status == .active {
-                    let attention = store.items.filter(\.needsAttention)
-                    if !attention.isEmpty || !store.pending.isEmpty {
-                        Text("需要你处理").font(.headline)
-                        ForEach(attention) { task in taskRow(task) }
-                        ForEach(store.pending) { item in
-                            Button { approval = item } label: {
-                                AppCard { FeatureLabel(title: item.title, subtitle: "等你确认", symbol: "checkmark.bubble") }
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }
+                if store.status == .active { attentionSection }
                 Picker("任务状态", selection: Binding(get: { store.status }, set: { store.select($0) })) {
                     Text("进行中").tag(TaskListStatus.active)
                     Text("已暂停").tag(TaskListStatus.paused)
                     Text("已结束").tag(TaskListStatus.ended)
                 }.pickerStyle(.segmented)
-                ForEach(store.items.filter { store.status != .active || !$0.needsAttention }) { task in taskRow(task) }
+                let featured = Set(store.status == .active ? attentionTasks.map(\.id) : [])
+                ForEach(store.items.filter { !featured.contains($0.id) }) { task in taskRow(task) }
                 if store.cursor != nil && !store.listState.hasPageRetry {
                     Button("加载更多任务") { Task { await store.load(more: true) } }.disabled(store.listState.isLoading)
                 }
-                ListLoadFeedback(state: store.listState, isEmpty: store.items.isEmpty && (store.status != .active || store.pending.isEmpty),
+                ListLoadFeedback(state: store.listState, isEmpty: isEmpty,
                                  retry: { more in Task { await store.load(more: more) } }) {
                     AppEmptyState(title: emptyState.title, explanation: emptyState.explanation, symbol: "checkmark.square")
                 }
@@ -192,8 +267,9 @@ struct TasksHome: View {
             }
         }
         .sheet(isPresented: $actions, onDismiss: reload) { ActionCenter(chat: chat, didChangeTasks: didChangeTasks) }
-        .sheet(item: $approval, onDismiss: reload) { item in
-            ActionCenter(chat: chat, didChangeTasks: didChangeTasks, operationFilter: item.operationId)
+        .sheet(isPresented: Binding(get: { selectedOperation != nil }, set: { if !$0 { selectedOperation = nil } }), onDismiss: reload) {
+            ActionCenter(chat: chat, didChangeTasks: didChangeTasks, operationFilter: selectedOperation,
+                         findApproval: store.pending.contains(where: { $0.operationId == selectedOperation }))
         }
         .task(id: scene == .active ? store.status : nil) {
             if scene == .active {
@@ -223,6 +299,9 @@ struct TasksHome: View {
                     Text("\(next) · \(schedule.recurrence.title)").font(.subheadline).foregroundStyle(AppStyle.secondaryText)
                 }
                 StatusPill(text: task.statusText, symbol: task.ended ? "checkmark.circle" : "clock")
+                if let operation = task.operationId, uploads.contains(where: { $0.command.operationId == operation }) {
+                    Label("日历结果待回传", systemImage: "arrow.up.circle").font(.subheadline)
+                }
                 if !task.ended, task.intentState == "active", task.originDeviceId == identity.snapshot?.deviceID,
                    let rule = task.rule, let goal = rule.conditions.first(where: { $0.kind == "health.daily_steps" })?.value,
                    let watch = deviceRules.watches.first(where: { $0.rule == rule }), let steps = deviceRules.diagnoses[watch.id]?.steps {
@@ -289,6 +368,48 @@ struct TaskDetail: View {
     @Environment(\.scenePhase) private var scene
     @EnvironmentObject private var deviceRules: DeviceRules
 
+    private var reminderCheck: String {
+        if showingCache { return "当前仅有缓存。下拉刷新后再确认执行状态。" }
+        if task.intentState == "canceled" { return "已取消，后续不会触发。可以在时间线查看过去的执行记录。" }
+        if task.intentState == "paused" { return "已暂停。需要继续接收时，请在管理任务中恢复。" }
+        if task.detail.stage == "expired" { return "已到截止时间。仍需提醒时请新建任务。" }
+        if task.allows("retry_publication") { return "执行结果尚未发布。可在下方重试发布，无需重新执行。" }
+        if task.canRetryCompute { return "这次执行失败。可在下方重新执行失败的提醒。" }
+        if task.detail.deviceTrigger?.state == "displayed" { return "设备已回报展示提醒。可打开原始结果查看内容。" }
+        if task.detail.deviceTrigger?.state == "published" || task.publicationState == "committed" {
+            return "消息已发布，尚未确认设备展示。可查看原始结果与任务时间线。"
+        }
+        if task.detail.stage == "failed" || task.detail.deviceTrigger?.state == "skipped" {
+            return "本次提醒未送出。请在时间线查看原因，当前无法重试。"
+        }
+        if task.detail.stage == "working" || ["queued", "running"].contains(task.detail.deviceTrigger?.state ?? "") {
+            return "服务端正在处理。稍后下拉刷新查看结果。"
+        }
+        if task.ended { return "任务已结束。请在时间线查看最后一次执行记录。" }
+        if task.kind == "scheduled" {
+            guard let next = task.schedule?.nextDescription else { return "暂时查不到下次提醒时间。下拉刷新或检查截止时间。" }
+            return "下一次计划在 " + next + "，到时请在相关对话中查看。"
+        }
+        guard task.originDeviceId == identity.snapshot?.deviceID else { return "请在原 iPhone 检查权限和监听规则。这台设备无法读取原设备的状态。" }
+        guard let rule = task.rule, let watch = deviceRules.watches.first(where: { $0.rule == rule }) else {
+            return "此设备还没有对应规则。请点「立即检查」同步。"
+        }
+        if rule.conditions.contains(where: { $0.kind == "location.entered" }) && !deviceRules.homeReady {
+            return deviceRules.homeSetupStatus + "。请检查定位权限和家的位置。"
+        }
+        guard let diagnosis = deviceRules.diagnoses[watch.id] else { return "尚无本机检查记录。请点「立即检查」。" }
+        if let state = diagnosis.eventStatus, diagnosis.eventID != task.detail.deviceTrigger?.eventId {
+            return "本机规则最近记录为「" + state + "」。本次任务是否收到仍待确认，请检查网络后重新同步。"
+        }
+        if let health = diagnosis.healthStatus {
+            if rule.conditions.contains(where: { $0.kind == "health.daily_steps" }) && diagnosis.steps == nil {
+                return "暂时无法确认步数，可能没有样本或未授权。请检查健康 App 的读取权限。"
+            }
+            return "最近一次本机检查为「" + health + "」。请在设备诊断中核对全部条件。"
+        }
+        return "本机尚未确认条件满足。请查看设备诊断并核对权限。"
+    }
+
     private var taskStatus: String {
         guard task.goalKind == "action", let operation = task.operationId, task.disputed != true,
               task.operationState != "succeeded", task.operationState != "failed",
@@ -308,6 +429,12 @@ struct TaskDetail: View {
                 PageHeading(title: task.title, subtitle: task.rule?.descriptionText ?? (task.kind == "scheduled" ? "到时间后，提醒会发到相关对话。" : "查看这件事的实际进展。"))
                 StatusPill(text: taskStatus)
                     .accessibilityIdentifier(task.detail.deviceTrigger == nil ? "task.status" : "task.deviceTrigger")
+                if task.kind == "scheduled" || task.kind == "event" {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("提醒自查", systemImage: "checklist").font(.headline)
+                        Text(reminderCheck).font(.subheadline).accessibilityIdentifier("task.checkExplanation")
+                    }
+                }
                 if let schedule = task.schedule {
                     AppCard {
                         LabeledContent("提醒频率", value: schedule.recurrence.title)
@@ -405,7 +532,7 @@ struct TaskDetail: View {
                         Button("重试发布结果") { retry = "publish" }
                     }
                     if task.canRetryCompute { Button("重新执行失败的提醒") { retry = "compute" } }
-                    if task.operationId != nil || task.operationState != nil {
+                    if !task.allows("open_approval"), task.operationId != nil || task.operationState != nil {
                         Button("日历执行与结果核对") { actions = true }
                     }
                 }.font(.subheadline)
@@ -440,7 +567,10 @@ struct TaskDetail: View {
         .onDisappear { generation = UUID() }
         .refreshable { await reload() }
         .sheet(isPresented: $editing) { TaskEditForm(task: task, identity: identity) { Task { await reload() }; didChange() } }
-        .sheet(isPresented: $actions, onDismiss: { Task { await reload(); didChange() } }) { ActionCenter(chat: chat, didChangeTasks: didChange, operationFilter: task.detail.latestOccurrence?.operationId) }
+        .sheet(isPresented: $actions, onDismiss: { Task { await reload(); didChange() } }) {
+            ActionCenter(chat: chat, didChangeTasks: didChange, operationFilter: task.operationId ?? task.detail.latestOccurrence?.operationId,
+                         findApproval: task.allows("open_approval"))
+        }
         .confirmationDialog("取消这项任务？", isPresented: $confirmCancel) {
             Button("取消任务", role: .destructive) { Task { await command("cancel") } }
         } message: { Text("未开始的工作会按现有规则撤销，已开始的日历操作仍需核对实际结果。") }
@@ -523,6 +653,7 @@ struct TaskDetail: View {
             let key = UUID()
             _ = try await identity.productRequest("PATCH", "v1/tasks/" + task.id.uuidString.lowercased(),
                 payload: productBody(["expected_version":task.taskVersion,"command":command,"idempotency_key":key.uuidString.lowercased()]), requestID: key)
+            if let id = task.detail.latestOccurrence?.approvalId { ApprovalFollowup.remove(id, identity: identity) }
             await reload()
             didChange()
         } catch { let message = productErrorText(error); if (error as? IdentityError)?.status == 409 { await reload() }; self.error = message }

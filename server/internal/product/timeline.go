@@ -422,6 +422,9 @@ func timelineInvalidation(ctx context.Context, tx pgx.Tx, owner string, runs []s
 }
 
 func (s *Service) recordIdentityRevoked(ctx context.Context, tx pgx.Tx, owner string) error {
+	if err := retireDigests(ctx, tx, owner, "", "identity_revoked"); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `SELECT oc.task_id::text,oc.id::text,r.id::text FROM runs r JOIN conversation_runs cr ON cr.run_id=r.id JOIN task_occurrences oc ON oc.id=cr.occurrence_id WHERE r.user_id=$1 AND cr.user_id=$1 AND oc.user_id=$1 AND r.state NOT IN ('succeeded','failed','canceled') AND (NOT EXISTS(SELECT 1 FROM users u WHERE u.id=r.user_id AND u.active) OR (r.origin_device IS NOT NULL AND NOT EXISTS(SELECT 1 FROM devices d WHERE d.id=r.origin_device AND d.active AND d.registration_version=r.device_version))) ORDER BY oc.task_id,r.id`, owner)
 	if err != nil {
 		return err

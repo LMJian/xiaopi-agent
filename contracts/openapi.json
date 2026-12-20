@@ -1370,13 +1370,14 @@
             "name": "status",
             "in": "query",
             "required": false,
-            "description": "Filter before pagination. Ended tasks are canceled, expired, or no longer open. Omit status to list all tasks. Keep the same status when using the next cursor.",
+            "description": "Filter before pagination. Ended tasks are canceled, expired, or no longer open. Omit status to list all tasks. Keep the same status when using the next cursor. Attention includes actionable items across lifecycle states. Follow next_cursor even on a short or empty page.",
             "schema": {
               "type": "string",
               "enum": [
                 "active",
                 "paused",
-                "ended"
+                "ended",
+                "attention"
               ]
             }
           }
@@ -6622,6 +6623,389 @@
             }
           }
         }
+      }
+    },
+    "/v1/conversation-digests": {
+      "post": {
+        "operationId": "post_v1_conversation_digests",
+        "x-implementation": "implemented",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "See D01 normative success semantics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/AcceptedDigest"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./mvp-v1.schema.json#/$defs/CreateConversationDigest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/proactive-topics/task-review/preview": {
+      "get": {
+        "operationId": "get_v1_proactive_topics_task_review_preview",
+        "x-implementation": "partial",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "See D01 normative success semantics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/TaskReviewPreview"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/conversations/{id}/messages/{message_id}/memory-references": {
+      "get": {
+        "operationId": "get_v1_conversations_id_messages_message_id_memory_references",
+        "x-implementation": "implemented",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "See D01 normative success semantics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/MemoryReferences"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Stable error; see D01",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./mvp-v1.schema.json#/$defs/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     }
   },

@@ -18,6 +18,10 @@ type RetryReplyResult struct {
 // Keep the snapshot and the command's eligibility decision in sync.
 const replyRecovery = `CASE
  WHEN EXISTS(SELECT 1 FROM messages outcome WHERE outcome.source_run_id=r.id AND outcome.role='assistant' AND outcome.body IS NOT NULL) THEN 'sync'
+ WHEN cr.digest_session_hash IS NOT NULL AND (
+    NOT EXISTS(SELECT 1 FROM sessions ss WHERE ss.user_id=cr.user_id AND ss.token_hash=cr.digest_session_hash AND NOT ss.revoked AND ss.expires_at>now())
+    OR EXISTS(SELECT 1 FROM messages newer WHERE newer.user_id=cr.user_id AND newer.conversation_id=cr.conversation_id
+       AND newer.role='user' AND newer.seq>(SELECT seq FROM messages WHERE id=cr.input_message_id))) THEN 'none'
  WHEN EXISTS(SELECT 1 FROM tool_operations op WHERE op.run_id=r.id AND op.user_id=cr.user_id AND (op.state='unknown' OR op.disputed)) THEN 'review_operation'
  WHEN o.state='failed' AND o.body IS NOT NULL AND o.deadline>now() AND cr.occurrence_id IS NULL
   AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.user_id=cr.user_id AND j.dedupe_key='reply-publish:'||r.id::text) THEN 'retry_publication'
@@ -43,12 +47,13 @@ func (s *Service) RetryReply(ctx context.Context, p Session, conversation, previ
 			return RetryReplyResult{}, notFound(err)
 		}
 		var input, recovery string
-		err = tx.QueryRow(ctx, `SELECT m.id::text,`+replyRecovery+`
+		var isDigest bool
+		err = tx.QueryRow(ctx, `SELECT m.id::text,cr.digest_session_hash IS NOT NULL,`+replyRecovery+`
    FROM conversation_runs cr JOIN runs r ON r.id=cr.run_id
    JOIN messages m ON m.id=cr.input_message_id AND m.user_id=cr.user_id AND m.conversation_id=cr.conversation_id AND m.body IS NOT NULL
-   JOIN user_control u ON u.user_id=cr.user_id AND u.memory_epoch=cr.memory_epoch
+   JOIN user_control u ON u.user_id=cr.user_id AND (cr.digest_session_hash IS NOT NULL OR u.memory_epoch=cr.memory_epoch)
    LEFT JOIN prepared_outputs o ON o.run_id=r.id
-   WHERE cr.user_id=$1 AND cr.conversation_id=$2 AND cr.run_id=$3`, p.UserID, conversation, previous).Scan(&input, &recovery)
+   WHERE cr.user_id=$1 AND cr.conversation_id=$2 AND cr.run_id=$3`, p.UserID, conversation, previous).Scan(&input, &isDigest, &recovery)
 		if err != nil {
 			return RetryReplyResult{}, notFound(err)
 		}
@@ -64,6 +69,11 @@ func (s *Service) RetryReply(ctx context.Context, p Session, conversation, previ
 		}
 		if publicationRetried {
 			return RetryReplyResult{RunID: previous}, nil
+		}
+		if isDigest {
+			if err := checkDigestRun(ctx, tx, p.UserID, previous); err != nil {
+				return result, err
+			}
 		}
 		if recovery == "retry_publication" {
 			var deadline time.Time
@@ -82,14 +92,20 @@ func (s *Service) RetryReply(ctx context.Context, p Session, conversation, previ
 		if s.model == nil {
 			return result, ErrModelUnavailable
 		}
-		result.RunID, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, agent.Spec{
+		spec := agent.Spec{
 			Aggregate: "chat:" + input, Profile: mainProfile, MaxSteps: 8, MaxCost: s.model.maxCost, Deadline: time.Now().Add(mainRunTTL),
-		})
+		}
+		var digestSession []byte
+		if isDigest {
+			spec = digestSpec(conversation, s.model.maxCost)
+			digestSession = p.TokenHash
+		}
+		result.RunID, err = s.runtime.CreateTx(ctx, tx, p.UserID, epoch, spec)
 		if err != nil {
 			return result, err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch,retry_of_run_id)
-   SELECT $1,$2,$3,$4,$5,memory_epoch,$6 FROM user_control WHERE user_id=$2`, result.RunID, p.UserID, conversation, input, contextVersion, previous)
+		_, err = tx.Exec(ctx, `INSERT INTO conversation_runs(run_id,user_id,conversation_id,input_message_id,context_version,memory_epoch,retry_of_run_id,digest_session_hash)
+   SELECT $1,$2,$3,$4,$5,memory_epoch,$6,$7 FROM user_control WHERE user_id=$2`, result.RunID, p.UserID, conversation, input, contextVersion, previous, digestSession)
 		if err != nil {
 			return result, err
 		}

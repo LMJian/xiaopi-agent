@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -100,37 +101,58 @@ func scanTask(row pgx.Row) (Task, error) {
 	err := row.Scan(&t.ID, &t.Kind, &t.Goal, &t.Version, &t.Intent, &t.Lifecycle, &t.Device, &t.ExpiresAt, &t.MaxDelay)
 	return t, notFound(err)
 }
+
+func needsAttention(detail *TaskDetail) bool {
+	switch detail.Stage {
+	case "awaiting_approval", "waiting_device", "needs_reconciliation", "publication_failed", "blocked", "needs_input":
+		return true
+	}
+	return slices.Contains(detail.Actions, "retry_compute")
+}
+
 func (s *Service) Tasks(ctx context.Context, p Session, cursor, status string) (Object, error) {
 	if cursor != "" && !isID(cursor) {
 		return nil, fault.Invalid
 	}
+	scanLimit := pageSize
 	switch status {
 	case "", "active", "paused", "ended":
+	case "attention":
+		// Include ended calendar tasks with late results. Bound the extra projections
+		// even when few tasks need attention and continue from the last scanned ID.
+		scanLimit = 4 * pageSize
 	default:
 		return nil, fault.Invalid
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+taskWithDeviceColumns+` FROM tasks WHERE user_id=$1
       AND (NULLIF($2,'') IS NULL OR (created_at,id)<(SELECT created_at,id FROM tasks WHERE user_id=$1 AND id=NULLIF($2,'')::uuid))
-      AND ($4='' OR $4=CASE WHEN lifecycle_state<>'open' OR expires_at<=now() OR intent_state='canceled'
+      AND ($4='' OR ($4='attention' AND (goal_kind='action' OR
+        (goal_kind='notify' AND intent_state='active' AND lifecycle_state='open' AND expires_at>now())))
+        OR $4=CASE WHEN lifecycle_state<>'open' OR expires_at<=now() OR intent_state='canceled'
         THEN 'ended' ELSE intent_state END)
-      ORDER BY tasks.created_at DESC,tasks.id DESC LIMIT $3`, p.UserID, cursor, pageSize+1, status)
+      ORDER BY tasks.created_at DESC,tasks.id DESC LIMIT $3`, p.UserID, cursor, scanLimit+1, status)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := make([]Task, 0, pageSize)
+	scanned := 0
 	for rows.Next() {
+		if scanned == scanLimit || len(items) == pageSize {
+			return Object{"items": items, "next_cursor": cursor}, nil
+		}
 		t, e := s.scanTaskDetails(rows, p.UserID)
 		if e != nil {
 			return nil, e
 		}
-		items = append(items, t)
+		scanned++
+		cursor = t.ID
+		if status != "attention" || needsAttention(t.Detail) {
+			items = append(items, t)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
-	}
-	if len(items) > pageSize {
-		return Object{"items": items[:pageSize], "next_cursor": items[pageSize-1].ID}, nil
 	}
 	return Object{"items": items}, nil
 }

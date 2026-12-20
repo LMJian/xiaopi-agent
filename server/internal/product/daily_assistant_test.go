@@ -244,7 +244,7 @@ func TestNextGoalProgressTracksLinkedAndManualSources(t *testing.T) {
 	first := goal.Windows[0]
 	if first.ProgressCount == nil || *first.ProgressCount != 2 ||
 		(*first.ProgressEntries)[0].Source != "manual" || (*first.ProgressEntries)[1].Task == nil ||
-		*(*first.ProgressEntries)[1].Task != task {
+		*(*first.ProgressEntries)[1].Task != task || (*first.ProgressEntries)[1].TaskResultKind != "reminder_published" {
 		t.Fatalf("unexpected goal sources: %+v", first.ProgressEntries)
 	}
 	address := id() + "@example.invalid"
@@ -391,5 +391,31 @@ func TestDailyAssistantTriggerProjectionFollowsRetriedOccurrence(t *testing.T) {
 	if trigger == nil || trigger.State != "published" || trigger.EventID != match.ID ||
 		trigger.DispatchID != first.Detail.DeviceTrigger.DispatchID || recovered.Lifecycle != "completed" {
 		t.Fatalf("original trigger did not reflect its recovered run: %+v", trigger)
+	}
+}
+
+func TestNextGoalReminderDraftRespectsWithdrawal(t *testing.T) {
+	ctx, s, user, device := fixture(t)
+	goal, err := s.CreateGoal(ctx, user, CreateGoal{Kind: "weekly_review", Zone: "UTC", Key: id(),
+		Progress: &GoalProgressInput{Title: "练习", WeeklyTarget: 3}})
+	check(t, err)
+	in := CreateTask{
+		SuggestedBy: &ReminderGoal{ID: goal.ID, Version: goal.Version},
+		Kind:        "scheduled", Goal: "notify", Instruction: "练习",
+		Conversation: goal.Conversation, Device: device.DeviceID, Expires: time.Now().Add(time.Hour).UnixMilli(),
+		Schedule: &ScheduleInput{Zone: "UTC", First: time.Now().Add(time.Minute).UnixMilli(), Recurrence: "once"}, Key: id(),
+	}
+	created, err := s.CreateTask(ctx, user, in)
+	check(t, err)
+	_, err = s.UpdateGoal(ctx, user, goal.ID, UpdateGoal{Key: id(), Version: goal.Version, Command: "cancel"})
+	check(t, err)
+	replay, err := s.CreateTask(ctx, user, in)
+	check(t, err)
+	if replay["task_id"] != created["task_id"] {
+		t.Fatal("accepted reminder was duplicated")
+	}
+	in.Key = id()
+	if _, err = s.CreateTask(ctx, user, in); !errors.Is(err, fault.Conflict) {
+		t.Fatalf("canceled goal accepted a late reminder: %v", err)
 	}
 }

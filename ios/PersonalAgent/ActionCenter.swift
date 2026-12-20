@@ -59,6 +59,12 @@ struct PendingApproval: Decodable, Identifiable {
     let action: String?
     var id: UUID { approvalId }
     var supported: Bool { arguments != nil || reminder != nil }
+    var isCurrent: Bool { state == "pending" && expiresAtMs > Date.now.timeIntervalSince1970.milliseconds }
+    var deadlineText: String {
+        let expiration = Date(timeIntervalSince1970: Double(expiresAtMs) / 1000)
+        return "确认截止 " + expiration.formatted(date: Calendar.current.isDateInToday(expiration) ? .omitted : .abbreviated,
+                                                 time: .standard)
+    }
     var title: String { arguments?.title ?? reminder?.instruction ?? "工具操作" }
 
     private enum CodingKeys: String, CodingKey {
@@ -90,7 +96,7 @@ struct CalendarCommand: Codable, Identifiable {
     var id: UUID { commandId }
 }
 
-private struct PermissionPage: Decodable { let items: [PendingApproval]; let nextCursor: String? }
+struct PermissionPage: Decodable { let items: [PendingApproval]; let nextCursor: String? }
 
 struct OperationFact: Decodable, Identifiable {
     let operationId: UUID
@@ -131,6 +137,15 @@ struct CalendarRecord: Codable, Identifiable {
     var state: String  // claiming/started are uncertain after process loss
     var uploaded: Bool
     var id: UUID { command.id }
+    var canRetryUpload: Bool { !uploaded && ["succeeded", "failed", "unknown"].contains(state) }
+
+    var statusText: String {
+        switch state {
+        case "succeeded": uploaded ? "已写入并回传" : "已写入，待回传"
+        case "failed": uploaded ? "未写入" : "未写入，待回传"
+        default: canRetryUpload ? "结果待核对，待回传" : "结果待核对"
+        }
+    }
 }
 
 @MainActor
@@ -143,6 +158,7 @@ final class CalendarInbox: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var approvalsCursor: String?
     @Published private(set) var loadingApprovals = false
+    @Published private(set) var followupNotice: (id: UUID, text: String)?
     private var refreshRevision = 0
     private let identity: IdentityStore
     private let calendar = EKEventStore()
@@ -174,22 +190,50 @@ final class CalendarInbox: ObservableObject {
         return "v1/devices/" + device.uuidString.lowercased() + "/commands"
     }
 
-    func refresh(operationFilter: UUID? = nil) async {
+    func canFollowUp(_ item: PendingApproval) -> Bool {
+        item.isCurrent && item.supported && item.originDeviceId != nil && item.originDeviceId == identity.snapshot?.deviceID
+            && item.expiresAtMs > Date.now.addingTimeInterval(60).timeIntervalSince1970.milliseconds
+    }
+
+    func followUp(_ item: PendingApproval) async {
+        guard !busy else { return }
+        guard canFollowUp(item), let reminder = ApprovalFollowup(item, identity: identity) else {
+            followupNotice = (item.id, "审批即将到期或设备已变化。请刷新后处理。")
+            return
+        }
+        busy = true
+        defer { busy = false }
+        followupNotice = nil
+        do {
+            let message = try await reminder.schedule(identity)
+            followupNotice = (item.id, message)
+        } catch {
+            followupNotice = (item.id, "提醒未设置。请检查网络和通知权限后重试。")
+        }
+    }
+
+    func refresh(operationFilter: UUID? = nil, findApproval: Bool = false) async {
         refreshRevision += 1
         let revision = refreshRevision
         loadingApprovals = false
         do {
             let data = try await identity.productRequest("GET", "v1/approvals?state=pending")
             guard revision == refreshRevision, !Task.isCancelled else { return }
-            let page = try productDecode(PermissionPage.self, from: data)
+            var page = try productDecode(PermissionPage.self, from: data)
+            if let operationFilter, findApproval {
+                while !page.items.contains(where: { $0.operationId == operationFilter }), let next = page.nextCursor {
+                    let nextData = try await identity.productRequest("GET", "v1/approvals?state=pending&cursor=" + next)
+                    guard revision == refreshRevision, !Task.isCancelled else { return }
+                    page = try productDecode(PermissionPage.self, from: nextData)
+                    guard page.nextCursor != next else { throw IdentityError.response }
+                }
+            }
             approvals = page.items
             approvalsCursor = page.nextCursor
             let device = try deviceBase()
             let commandData = try await identity.productRequest("GET", device, device: true)
             guard revision == refreshRevision, !Task.isCancelled else { return }
-            commands = try productDecode(CommandPage.self, from: commandData).items.filter { pending in
-                !records.contains { $0.id == pending.id }
-            }
+            commands = try productDecode(CommandPage.self, from: commandData).items
             let history = try productDecode(PermissionPage.self, from: await identity.productRequest("GET", "v1/approvals"))
             var pending: [CalendarReconciliation] = []
             let localUncertain = records.filter { !$0.uploaded || $0.state == "unknown" }
@@ -239,6 +283,11 @@ final class CalendarInbox: ObservableObject {
     func decide(_ approval: PendingApproval, allow: Bool, edited: CalendarPayload? = nil,
                 reminder: [String: Any]? = nil, reloadInbox: Bool = true) async -> Bool {
         guard !busy else { return false }
+        guard approval.isCurrent else {
+            error = "审批已到期。请返回对话重新发起。"
+            ApprovalFollowup.remove(approval.id, identity: identity)
+            return false
+        }
         busy = true
         defer { busy = false }
         do {
@@ -253,6 +302,8 @@ final class CalendarInbox: ObservableObject {
             let data = try productBody(request)
             _ = try await identity.productRequest("POST", "v1/approvals/" + approval.id.uuidString.lowercased() + "/decision",
                                                   payload: data, requestID: id)
+            ApprovalFollowup.remove(approval.id, identity: identity)
+            if followupNotice?.id == approval.id { followupNotice = nil }
             error = nil
             if reloadInbox { await refresh() }
             return true
@@ -364,7 +415,7 @@ final class CalendarInbox: ObservableObject {
     }
 
     private func upload(_ input: CalendarRecord) async throws {
-        guard input.state == "failed" || input.state == "succeeded" || input.state == "unknown" else { return }
+        guard input.canRetryUpload else { return }
         var record = input
         let path = try deviceBase() + "/" + record.command.id.uuidString.lowercased() + "/result"
         let data = try productBody(["operation_id": record.command.operationId.uuidString.lowercased(),
@@ -381,7 +432,7 @@ final class CalendarInbox: ObservableObject {
         busy = true
         defer { busy = false }
         var hasFailedUpload = false
-        for record in records where !record.uploaded && (operation == nil || record.command.operationId == operation) {
+        for record in records where record.canRetryUpload && (operation == nil || record.command.operationId == operation) {
             do {
                 try await upload(record)
             } catch {
@@ -407,8 +458,11 @@ struct ActionCenter: View {
     @ObservedObject var chat: ConversationStore
     let didChangeTasks: () -> Void
     let operationFilter: UUID?
+    let findApproval: Bool
 
-    init(chat: ConversationStore, didChangeTasks: @escaping () -> Void, operationFilter: UUID? = nil) {
+    init(chat: ConversationStore, didChangeTasks: @escaping () -> Void, operationFilter: UUID? = nil,
+         findApproval: Bool = false) {
+        self.findApproval = findApproval
         self.chat = chat
         self.didChangeTasks = didChangeTasks
         self.operationFilter = operationFilter
@@ -422,14 +476,19 @@ struct ActionCenter: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.title)
                         if let event = item.arguments { Text(event.start, style: .date).font(.caption) }
+                        Text(item.deadlineText).font(.caption).foregroundStyle(.secondary)
                         if let id = item.originDeviceId {
                             Text("设备 " + id.uuidString.prefix(8)).font(.caption)
                         }
                     }
                 }
                 .accessibilityIdentifier("approval." + item.id.uuidString)
+                .disabled(!item.isCurrent)
+                if let notice = inbox.followupNotice, notice.id == item.id {
+                    Text(notice.text).font(.subheadline)
+                }
             }
-            if inbox.approvalsCursor != nil {
+            if inbox.approvalsCursor != nil && !findApproval {
                 Button("加载更多审批") { Task { await inbox.loadMoreApprovals() } }
                     .disabled(inbox.loadingApprovals)
                     .accessibilityIdentifier("approval.loadMore")
@@ -439,33 +498,34 @@ struct ActionCenter: View {
 
     private var operationList: some View {
         List {
+            let unresolved = inbox.unresolved.filter { operationFilter == nil || $0.id == operationFilter }
+            let records = inbox.records.filter { operationFilter == nil || $0.command.operationId == operationFilter }
+            let reviewIDs = Set(unresolved.map(\.id))
+            // A local claim replaces the execute button immediately, even when the upload fails.
+            let started = reviewIDs.union(records.map { $0.command.operationId })
             pendingApprovals
             Section("待设备执行") {
-                ForEach(inbox.commands.filter { operationFilter == nil || $0.operationId == operationFilter }) { item in
+                ForEach(inbox.commands.filter { (operationFilter == nil || $0.operationId == operationFilter) && !started.contains($0.operationId) }) { item in
                     Button(item.arguments.title) { command = item }
                         .accessibilityIdentifier("calendar.command." + item.id.uuidString)
                 }
             }
             Section("此设备的日历操作") {
-                ForEach(inbox.records.filter { operationFilter == nil || $0.command.operationId == operationFilter }) { item in
+                ForEach(records.filter { !reviewIDs.contains($0.command.operationId) }) { item in
                     VStack(alignment: .leading) {
                         Text(item.command.arguments.title)
-                        Text(item.state == "succeeded" ? (item.uploaded ? "已写入并回传" : "已写入，待回传") :
-                                (item.state == "failed" ? "未写入" : "结果待核对"))
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text(item.statusText).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if inbox.records.contains(where: { (operationFilter == nil || $0.command.operationId == operationFilter) &&
-                    !$0.uploaded && ["succeeded", "failed", "unknown"].contains($0.state) }) {
-                    Button("重试回传") { Task { await inbox.retryResults(operation: operationFilter) } }
-                }
             }
-            let unresolved = inbox.unresolved.filter { operationFilter == nil || $0.id == operationFilter }
             if !unresolved.isEmpty {
                 Section("结果核对") {
                     ForEach(unresolved) { item in
                         VStack(alignment: .leading, spacing: 6) {
                             CalendarReconciliationTitle(item: item)
+                            if let record = records.first(where: { $0.command.operationId == item.id }) {
+                                Text(record.statusText).font(.caption).foregroundStyle(.secondary)
+                            }
                             Text(item.fact.disputed ? "设备结果与已登记结果冲突" : "日历写入结果不明确")
                             if item.fact.resultProvenance == "user_confirmed" { Text("来源为用户核对").font(.caption) }
                             if item.canResolve {
@@ -475,6 +535,14 @@ struct ActionCenter: View {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if records.contains(where: \.canRetryUpload) {
+                Button("重试回传") {
+                    Task {
+                        await inbox.retryResults(operation: operationFilter)
+                        if inbox.error == nil { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) }
                     }
                 }
             }
@@ -489,7 +557,7 @@ struct ActionCenter: View {
             .sheet(item: $resolution) { item in
                 CalendarResolutionForm(item: item, inbox: inbox) {
                     resolutionSaved = true
-                    Task { await inbox.refresh(operationFilter: operationFilter) }
+                    Task { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) }
                 }
             }
             .sheet(item: $calendarEdit) { item in
@@ -508,13 +576,13 @@ struct ActionCenter: View {
             .navigationTitle("审批与设备")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("刷新待处理事项", systemImage: "arrow.clockwise") { Task { await inbox.refresh(operationFilter: operationFilter) } }
+                    Button("刷新待处理事项", systemImage: "arrow.clockwise") { Task { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) } }
                         .labelStyle(.iconOnly).disabled(inbox.busy)
                 }
                 ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() } }
             }
-            .refreshable { await inbox.refresh(operationFilter: operationFilter) }
-            .task(id: chat.approvalListRevision) { await inbox.refresh(operationFilter: operationFilter) }
+            .refreshable { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) }
+            .task(id: chat.approvalListRevision) { await inbox.refresh(operationFilter: operationFilter, findApproval: findApproval) }
             .onChange(of: inbox.approvals.map(\.id)) { _, ids in
                 if let selected = approval, !ids.contains(selected.id) { approval = nil }
             }
@@ -535,12 +603,15 @@ struct ActionCenter: View {
                     }
                 }
                 Button("拒绝", role: .destructive) { Task { await inbox.decide(item, allow: false) } }
-                Button("稍后", role: .cancel) {}
+                if inbox.canFollowUp(item) {
+                    Button("1 分钟后提醒我") { Task { await inbox.followUp(item) } }
+                }
+                Button("取消", role: .cancel) {}
             } message: { item in
                 if let event = item.arguments {
-                    Text(event.summary)
+                    Text(event.summary + "\n" + item.deadlineText)
                 } else if let rule = item.reminder {
-                    Text("\(rule.instruction) · \(rule.conditions) · \(rule.timeZone) · 截止 \(rule.expires.formatted())")
+                    Text("\(rule.instruction) · \(rule.conditions) · \(rule.timeZone) · 提醒有效至 \(rule.expires.formatted())\n\(item.deadlineText)")
                 }
             }
             .confirmationDialog("在这台设备写入日历？", isPresented: Binding(
@@ -804,9 +875,7 @@ struct ConversationActionCard: View {
     private var operation: OperationFact { action.operation }
     private var record: CalendarRecord? { inbox.records.first { $0.command.operationId == operation.id } }
     private var isOriginalDevice: Bool { identity.snapshot?.deviceID == approval.originDeviceId }
-    private var canConfirm: Bool {
-        approval.state == "pending" && approval.expiresAtMs > Date.now.timeIntervalSince1970.milliseconds
-    }
+    private var canConfirm: Bool { approval.isCurrent }
     private var status: String {
         if operation.disputed { return "日历结果存在冲突，请核对" }
         if operation.state == "succeeded" { return approval.reminder == nil ? "已写入日历" : "提醒已创建" }
@@ -835,15 +904,25 @@ struct ConversationActionCard: View {
                 Text(event.dateSummary).font(.subheadline)
             } else if let reminder = approval.reminder {
                 Text(reminder.conditions).font(.subheadline)
-                Text("截至 " + reminder.expires.formatted()).font(.caption).foregroundStyle(.secondary)
+                Text("提醒有效至 " + reminder.expires.formatted()).font(.caption).foregroundStyle(.secondary)
             }
             Text(status).font(.subheadline).accessibilityIdentifier("chat.action.status")
             if canConfirm && approval.supported {
+                Text(approval.deadlineText).font(.subheadline).foregroundStyle(.secondary)
                 if approval.reminder != nil {
                     Button("确认或编辑提醒") { editing = true }.buttonStyle(.borderedProminent)
                 } else {
                     Button("确认日程") { Task { _ = await decide(allow: true) } }.buttonStyle(.borderedProminent)
                     Button("编辑日程") { editing = true }
+                }
+                if inbox.canFollowUp(approval) {
+                    Button { Task { await inbox.followUp(approval) } } label: {
+                        Text("1 分钟后提醒我").frame(minHeight: 44)
+                    }
+                        .disabled(inbox.busy)
+                }
+                if let notice = inbox.followupNotice, notice.id == approval.id {
+                    Text(notice.text).font(.subheadline).accessibilityIdentifier("approval.followupStatus")
                 }
                 Button("拒绝", role: .destructive) { Task { _ = await decide(allow: false) } }
             } else if operation.state == "ready", approval.arguments != nil, isOriginalDevice,
@@ -855,7 +934,7 @@ struct ConversationActionCard: View {
             } else if operation.state == "unknown", !operation.disputed {
                 Button("核对日历") { resolving = true }.buttonStyle(.bordered)
             }
-            if let record, !record.uploaded, ["succeeded", "failed", "unknown"].contains(record.state) {
+            if let record, record.canRetryUpload {
                 Button("同步日历结果") {
                     touched = true
                     Task { await inbox.retryResults(operation: operation.id); await refresh() }
@@ -889,6 +968,71 @@ struct ConversationActionCard: View {
         if saved, approval.reminder != nil { didChangeTasks() }
         await refresh()
         return saved
+    }
+}
+
+struct ApprovalFollowupView: View {
+    let reminder: ApprovalFollowup
+    let identity: IdentityStore
+    let inbox: CalendarInbox
+    let didChangeTasks: () -> Void
+    @Environment(\.scenePhase) private var scene
+    @State private var action: ConversationAction?
+    @State private var unavailable: String?
+    @State private var generation = UUID()
+
+    var body: some View {
+        ScrollView {
+            if let action {
+                ConversationActionCard(action: action, inbox: inbox, identity: identity, refresh: reload, didChangeTasks: didChangeTasks)
+                    .padding(20)
+            } else if let unavailable {
+                InlineNotice(text: unavailable).padding()
+                Button("重新检查") { Task { await reload() } }
+            } else {
+                ProgressView("正在核对审批状态").padding()
+            }
+        }
+        .navigationTitle("待确认事项")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: scene) {
+            guard scene == .active else { return }
+            await reload()
+        }
+        .task(id: reminder.identifier) {
+            let seconds = Double(reminder.expiresAtMs) / 1000 - Date.now.timeIntervalSince1970
+            if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
+            guard !Task.isCancelled else { return }
+            action = nil
+            unavailable = "审批已到期，请返回对话重新发起。"
+        }
+    }
+
+    private func reload() async {
+        let request = UUID()
+        generation = request
+        action = nil
+        unavailable = nil
+        do {
+            let current = try await ApprovalFollowup.current([reminder], identity: identity)
+            guard generation == request, !Task.isCancelled else { return }
+            guard let item = current[reminder.approval] else {
+                unavailable = "审批已处理、已过期或不属于当前设备。"
+                return
+            }
+            let data = try await identity.productRequest("GET", "v1/operations/" + item.operationId.uuidString.lowercased())
+            let operation = try productDecode(OperationFact.self, from: data)
+            guard generation == request, !Task.isCancelled else { return }
+            guard item.isCurrent, operation.id == item.operationId, operation.state == "awaiting_approval",
+                  ApprovalFollowup(item, identity: identity)?.identifier == reminder.identifier else {
+                unavailable = "这项审批已失效。"
+                return
+            }
+            action = ConversationAction(approval: item, operation: operation, taskId: nil)
+        } catch {
+            guard generation == request, !Task.isCancelled else { return }
+            unavailable = "暂时无法核对审批。请检查网络并重试。"
+        }
     }
 }
 

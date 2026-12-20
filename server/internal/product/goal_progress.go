@@ -26,10 +26,11 @@ type GoalProgress struct {
 }
 
 type GoalProgressEntry struct {
-	ID     string  `json:"entry_id"`
-	Source string  `json:"source"`
-	At     int64   `json:"occurred_at_ms"`
-	Task   *string `json:"task_id,omitempty"`
+	ID             string  `json:"entry_id"`
+	Source         string  `json:"source"`
+	At             int64   `json:"occurred_at_ms"`
+	Task           *string `json:"task_id,omitempty"`
+	TaskResultKind string  `json:"task_result_kind,omitempty"`
 }
 
 func (s *Service) addGoalProgress(ctx context.Context, tx pgx.Tx, owner, goal string, in GoalProgressInput) error {
@@ -65,8 +66,10 @@ func (s *Service) readGoalProgress(ctx context.Context, db goalReader, owner str
 	}
 	progress.Title = string(title)
 	out.Progress = &progress
-	rows, err := db.Query(ctx, `SELECT week_no,id::text,source,(extract(epoch FROM occurred_at)*1000)::bigint,task_id::text
-	    FROM goal_progress_entries WHERE user_id=$1 AND goal_id=$2 ORDER BY week_no,occurred_at,id`, owner, out.ID)
+	rows, err := db.Query(ctx, `SELECT e.week_no,e.id::text,e.source,(extract(epoch FROM e.occurred_at)*1000)::bigint,e.task_id::text,
+	    CASE t.goal_kind WHEN 'notify' THEN 'reminder_published' WHEN 'action' THEN 'calendar_succeeded' ELSE '' END
+	    FROM goal_progress_entries e LEFT JOIN tasks t ON t.user_id=e.user_id AND t.id=e.task_id
+	    WHERE e.user_id=$1 AND e.goal_id=$2 ORDER BY e.week_no,e.occurred_at,e.id`, owner, out.ID)
 	if err != nil {
 		return err
 	}
@@ -75,7 +78,7 @@ func (s *Service) readGoalProgress(ctx context.Context, db goalReader, owner str
 	for rows.Next() {
 		var week int
 		var entry GoalProgressEntry
-		if err = rows.Scan(&week, &entry.ID, &entry.Source, &entry.At, &entry.Task); err != nil {
+		if err = rows.Scan(&week, &entry.ID, &entry.Source, &entry.At, &entry.Task, &entry.TaskResultKind); err != nil {
 			return err
 		}
 		byWeek[week] = append(byWeek[week], entry)

@@ -574,6 +574,11 @@ func uiModelResponse(w http.ResponseWriter, r *http.Request, interruptReply bool
 	content := "## 从轻松的安排开始\n先说三点，再展开细节。\n- 选择一个容易坚持的时间。\n- 从十分钟开始。\n- 完成后再调整下一步。"
 	var call map[string]any
 	switch {
+	case strings.Contains(system, "read-only conversation digest"):
+		content = "本次整理完成，已列出合成阅读计划。"
+		if strings.Contains(user, "仅列书名") {
+			content = "补充整理完成，保留三本书名。"
+		}
 	case strings.Contains(system, "read-only Main Agent review"):
 		content = "SEND"
 	case strings.Contains(system, "single short"):

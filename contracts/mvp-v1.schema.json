@@ -993,6 +993,11 @@
         "updated_at_ms": {
           "type": "integer",
           "minimum": 0
+        },
+        "digest_source_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
         }
       },
       "required": [
@@ -1108,6 +1113,11 @@
         },
         "calendar_draft": {
           "$ref": "#/$defs/CalendarInputDraft"
+        },
+        "digest_source_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
         }
       },
       "required": [
@@ -1159,6 +1169,24 @@
         },
         "schedule": {
           "$ref": "#/$defs/ReminderScheduleInput"
+        },
+        "suggested_by_goal": {
+          "type": "object",
+          "properties": {
+            "goal_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "expected_version": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "goal_id",
+            "expected_version"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -3784,6 +3812,13 @@
         "task_id": {
           "type": "string",
           "format": "uuid"
+        },
+        "task_result_kind": {
+          "type": "string",
+          "enum": [
+            "reminder_published",
+            "calendar_succeeded"
+          ]
         }
       },
       "required": [
@@ -3807,6 +3842,11 @@
               {
                 "required": [
                   "task_id"
+                ]
+              },
+              {
+                "required": [
+                  "task_result_kind"
                 ]
               }
             ]
@@ -3913,6 +3953,160 @@
       "required": [
         "id",
         "kind"
+      ],
+      "additionalProperties": false
+    },
+    "TaskReviewPreview": {
+      "type": "object",
+      "properties": {
+        "topic_key": {
+          "const": "task-review"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "disabled",
+            "quiet_hours",
+            "cooldown",
+            "in_progress",
+            "no_evidence",
+            "duplicate",
+            "model_unavailable",
+            "eligible"
+          ]
+        },
+        "completed_task_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "preference_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "next_due_at_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cooldown_until_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "topic_key",
+        "version",
+        "reason",
+        "completed_task_count",
+        "preference_count"
+      ],
+      "additionalProperties": false
+    },
+    "MemoryReferences": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "properties": {
+              "memory_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "memory_version": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "content": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "memory_id",
+              "memory_version",
+              "content"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "has_unavailable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items",
+        "has_unavailable"
+      ],
+      "additionalProperties": false
+    },
+    "CreateConversationDigest": {
+      "type": "object",
+      "properties": {
+        "client_conversation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "client_message_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "source_conversation_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "client_conversation_id",
+        "client_message_id",
+        "source_conversation_ids",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "AcceptedDigest": {
+      "type": "object",
+      "properties": {
+        "conversation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "user_message_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "run_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "client_message_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "conversation_id",
+        "user_message_id",
+        "run_id",
+        "client_message_id"
       ],
       "additionalProperties": false
     }

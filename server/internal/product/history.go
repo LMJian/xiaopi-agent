@@ -59,7 +59,11 @@ func (s *Service) ClearHistory(ctx context.Context, p Session, cid string, in De
 				return nil, err
 			}
 		}
-		if err = s.cancelConversationRuns(ctx, tx, p.UserID, cid); err != nil {
+		derived, err := clearDigestResults(ctx, tx, p.UserID, cid)
+		if err != nil {
+			return nil, err
+		}
+		if err = s.cancelConversationRuns(ctx, tx, p.UserID, append(derived, cid)); err != nil {
 			return nil, err
 		}
 		_, err = addEvent(ctx, tx, p.UserID, cid, "history_cleared", Object{"up_to_seq": in.Through, "context_version": version + 1})
@@ -71,8 +75,8 @@ func (s *Service) ClearHistory(ctx context.Context, p Session, cid string, in De
 	})
 }
 
-func (s *Service) cancelConversationRuns(ctx context.Context, tx pgx.Tx, owner, cid string) error {
-	rows, err := tx.Query(ctx, `SELECT run_id::text FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2`, owner, cid)
+func (s *Service) cancelConversationRuns(ctx context.Context, tx pgx.Tx, owner string, conversations []string) error {
+	rows, err := tx.Query(ctx, `SELECT run_id::text FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])`, owner, conversations)
 	if err != nil {
 		return err
 	}
@@ -85,23 +89,23 @@ func (s *Service) cancelConversationRuns(ctx context.Context, tx pgx.Tx, owner, 
 	}
 
 	for _, q := range []string{
-		`UPDATE runs SET state='canceled',version=version+1,reason='history_cleared',result=NULL,lease_token=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2) AND state NOT IN ('succeeded','failed','canceled')`,
-		`UPDATE jobs SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2) AND state IN ('queued','leased')`,
-		`UPDATE run_waits SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2) AND state IN ('preparing','ready')`,
+		`UPDATE runs SET state='canceled',version=version+1,reason='history_cleared',result=NULL,lease_token=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state NOT IN ('succeeded','failed','canceled')`,
+		`UPDATE jobs SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state IN ('queued','leased')`,
+		`UPDATE run_waits SET state='canceled' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state IN ('preparing','ready')`,
 		`UPDATE approvals SET state='canceled',version=version+1 WHERE user_id=$1 AND state='pending' AND
-      operation_id IN (SELECT id FROM tool_operations WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2))`,
+      operation_id IN (SELECT id FROM tool_operations WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])))`,
 		`UPDATE tool_operations SET state='canceled',version=version+1 WHERE user_id=$1 AND state IN ('proposed','awaiting_approval','ready')
-      AND run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2)`,
-		`DELETE FROM run_slots WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2)`,
-		`DELETE FROM run_drafts WHERE user_id=$1 AND run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2)`,
+      AND run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
+		`DELETE FROM run_slots WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
+		`DELETE FROM run_drafts WHERE user_id=$1 AND run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
 		`UPDATE candidates SET state='canceled',proposal=NULL WHERE user_id=$1 AND state IN ('pending_review','reviewing','deferred') AND
-          run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2)`,
-		`UPDATE prepared_outputs SET body=NULL,state='suppressed' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2) AND state IN ('pending','failed')`,
-		`UPDATE runs SET result=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2)`,
-		`UPDATE model_steps SET result=NULL WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=$2)`,
-		`DELETE FROM checkpoints WHERE user_id=$1::text AND run_id IN (SELECT run_id::text FROM conversation_runs WHERE user_id=$1::text::uuid AND conversation_id=$2)`,
+          run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
+		`UPDATE prepared_outputs SET body=NULL,state='suppressed' WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[])) AND state IN ('pending','failed')`,
+		`UPDATE runs SET result=NULL WHERE id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
+		`UPDATE model_steps SET result=NULL WHERE run_id IN (SELECT run_id FROM conversation_runs WHERE user_id=$1 AND conversation_id=ANY($2::uuid[]))`,
+		`DELETE FROM checkpoints WHERE user_id=$1::text AND run_id IN (SELECT run_id::text FROM conversation_runs WHERE user_id=$1::text::uuid AND conversation_id=ANY($2::uuid[]))`,
 	} {
-		if _, err := tx.Exec(ctx, q, owner, cid); err != nil {
+		if _, err := tx.Exec(ctx, q, owner, conversations); err != nil {
 			return err
 		}
 	}
@@ -122,6 +126,8 @@ func (s *Service) Erase(ctx context.Context, owner string) error {
 			return false, fault.Conflict
 		}
 		for _, q := range []string{
+			`DELETE FROM conversation_digest_sources WHERE user_id=$1`,
+			`UPDATE conversation_runs SET digest_session_hash=NULL WHERE user_id=$1 AND digest_session_hash IS NOT NULL`,
 			`DELETE FROM goal_progress_entries WHERE user_id=$1`,
 			`DELETE FROM goal_progress_tasks WHERE user_id=$1`,
 			`DELETE FROM goal_progress_config WHERE user_id=$1`,

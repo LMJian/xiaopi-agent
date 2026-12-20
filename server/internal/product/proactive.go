@@ -63,6 +63,85 @@ func (s *Service) Topics(ctx context.Context, p Session) (Object, error) {
 	return Object{"items": []Topic{topic}}, err
 }
 
+type TopicPreview struct {
+	Key            string `json:"topic_key"`
+	Version        int64  `json:"version"`
+	Reason         string `json:"reason"`
+	CompletedTasks int    `json:"completed_task_count"`
+	Preferences    int    `json:"preference_count"`
+	NextDue        *int64 `json:"next_due_at_ms,omitempty"`
+	CooldownUntil  *int64 `json:"cooldown_until_ms,omitempty"`
+}
+
+const topicEvidencePublished = `SELECT EXISTS(SELECT 1 FROM proactive_evidence_publications
+    WHERE user_id=$1 AND task_id=$2 AND evidence_digest=$3 AND expires_at>now())`
+
+// Preview the saved authorization only. A future due time is independent of
+// eligibility: the scheduler and delivery worker both recheck their own gates.
+func (s *Service) PreviewTopic(ctx context.Context, p Session) (TopicPreview, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return TopicPreview{}, err
+	}
+	defer tx.Rollback(ctx)
+	if err = checkReadSession(ctx, tx, p); err != nil {
+		return TopicPreview{}, err
+	}
+	t, err := loadTopic(ctx, tx, p.UserID)
+	if err != nil {
+		return TopicPreview{}, err
+	}
+	out := TopicPreview{Key: t.Key, Version: t.Version, Reason: "disabled"}
+	if !t.Enabled {
+		return out, tx.Commit(ctx)
+	}
+	var now time.Time
+	var running bool
+	err = tx.QueryRow(ctx, `SELECT now(),t.active_run_id IS NOT NULL,
+	    (extract(epoch FROM s.next_due)*1000)::bigint,
+	    (extract(epoch FROM s.last_publish + make_interval(secs=>s.cooldown_seconds))*1000)::bigint
+	    FROM topic_settings s JOIN tasks t ON t.id=s.task_id AND t.user_id=s.user_id
+	    WHERE s.user_id=$1 AND s.task_id=$2 AND t.intent_state='active' AND t.expires_at>now()`,
+		p.UserID, t.ID).Scan(&now, &running, &out.NextDue, &out.CooldownUntil)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return out, tx.Commit(ctx)
+	}
+	if err != nil {
+		return TopicPreview{}, err
+	}
+	if out.CooldownUntil != nil && *out.CooldownUntil <= now.UnixMilli() {
+		out.CooldownUntil = nil
+	}
+	evidence, err := s.selectTopicEvidence(ctx, tx, p.UserID, t.Scopes)
+	if err != nil {
+		return TopicPreview{}, err
+	}
+	out.Preferences = len(evidence.memories)
+	out.CompletedTasks = len(evidence.facts) - out.Preferences
+	switch {
+	case running:
+		out.Reason = "in_progress"
+	case quietNow(now, t.Zone, t.QuietStart, t.QuietEnd):
+		out.Reason = "quiet_hours"
+	case out.CooldownUntil != nil:
+		out.Reason = "cooldown"
+	case s.model == nil:
+		out.Reason = "model_unavailable"
+	case len(evidence.facts) == 0:
+		out.Reason = "no_evidence"
+	default:
+		var duplicate bool
+		if err = tx.QueryRow(ctx, topicEvidencePublished, p.UserID, t.ID, evidence.digest).Scan(&duplicate); err != nil {
+			return TopicPreview{}, err
+		}
+		out.Reason = "eligible"
+		if duplicate {
+			out.Reason = "duplicate"
+		}
+	}
+	return out, tx.Commit(ctx)
+}
+
 func (in TopicSettings) valid() bool {
 	if in.Version < 0 || in.Cooldown < 7200 || in.Cooldown > 30*86400 || len(in.Zone) > 80 || in.Zone == "" || in.Zone == "Local" || len(in.Scopes) > 2 || in.Enabled && len(in.Scopes) == 0 {
 		return false
@@ -407,7 +486,7 @@ func (s *Service) Proactive(ctx context.Context, l jobs.Lease) ([]byte, error) {
 	}
 	if candidate == "" {
 		var duplicate bool
-		err = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM proactive_evidence_publications WHERE user_id=$1 AND task_id=$2 AND evidence_digest=$3 AND expires_at>now())`, l.UserID, current.task, current.digest).Scan(&duplicate)
+		err = s.pool.QueryRow(ctx, topicEvidencePublished, l.UserID, current.task, current.digest).Scan(&duplicate)
 		if err != nil {
 			return nil, err
 		}

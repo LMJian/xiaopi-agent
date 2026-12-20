@@ -32,13 +32,20 @@ struct MainAppTabs: View {
         }
         .environmentObject(probe.deviceRules)
         .tint(.primary)
-        .sheet(isPresented: Binding(get: { probe.notificationTarget != nil }, set: { if !$0 { probe.notificationTarget = nil } })) {
-            if let target = probe.notificationTarget {
-                NavigationStack {
-                    NotificationConversation(store: chat, identity: identity, target: target)
-                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { probe.notificationTarget = nil } } }
+        .sheet(item: $probe.notificationTarget) { target in
+            NavigationStack {
+                Group {
+                    switch target {
+                    case .message(let message):
+                        NotificationConversation(store: chat, identity: identity, target: message)
+                    case .approval(let reminder):
+                        ApprovalFollowupView(reminder: reminder, identity: identity, inbox: chat.calendarInbox,
+                                             didChangeTasks: { Task { await probe.deviceRules.activate() } })
+                    }
                 }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { probe.notificationTarget = nil } } }
             }
+            .environmentObject(probe.deviceRules)
         }
     }
 }
@@ -156,7 +163,7 @@ private struct NotificationSettings: View {
                         else { await probe.registerPush() }
                     }
                 }
-                Text("系统授权、设备注册与实际投递分别确认。通知关闭后仍可在对话中查看结果。")
+                Text("审批中的「1 分钟后提醒我」只在这台 iPhone 上提醒，沿用主动建议里的静默时段，不会开启结果推送。关闭结果通知会同时清除已安排的审批提醒。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

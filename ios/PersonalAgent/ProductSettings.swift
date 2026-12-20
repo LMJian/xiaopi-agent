@@ -51,6 +51,7 @@ struct MemoryPanel: View {
     let identity: IdentityStore
     var chat: ConversationStore? = nil
     @State private var items: [MemoryItem] = []
+    @State private var search = ""
     @State private var edit: MemoryItem?
     @State private var delete: MemoryItem?
     @State private var text = ""
@@ -65,7 +66,13 @@ struct MemoryPanel: View {
     @State private var exportSelection = Set<UUID>()
     @Environment(\.scenePhase) private var scene
 
+    private var matches: [MemoryItem] {
+        let topic = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return topic.isEmpty ? items : items.filter { $0.content.localizedStandardContains(topic) }
+    }
+
     var body: some View {
+        let visible = matches
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 PageHeading(title: "小皮记住的事", subtitle: "只有你确认的偏好，才会用于之后的对话。")
@@ -77,7 +84,7 @@ struct MemoryPanel: View {
                         }
                     }
                 }
-                ForEach(items) { item in
+                ForEach(visible) { item in
                     AppCard {
                         Text(item.content).foregroundStyle(.primary).textSelection(.enabled)
                         StatusPill(text: item.status == "candidate" ? "待你确认" : "已生效",
@@ -105,6 +112,9 @@ struct MemoryPanel: View {
                 }
                 if items.isEmpty && !loading && error == nil {
                     AppEmptyState(title: "从你的偏好开始", explanation: "告诉小皮你喜欢怎样的安排，候选偏好会在这里等你确认。", symbol: "brain")
+                } else if !items.isEmpty && visible.isEmpty {
+                    Text(cursor == nil ? "没有找到相关偏好。" : "已加载的记忆中没有相关偏好，可继续加载。")
+                        .foregroundStyle(.secondary)
                 }
                 if loading { ProgressView().frame(maxWidth: .infinity) }
                 if cursor != nil { Button("加载更多记忆") { Task { await load(more: true) } } }
@@ -114,6 +124,7 @@ struct MemoryPanel: View {
         }
         .background(AppStyle.background)
         .navigationTitle("记忆").navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "按主题查找已加载的偏好")
         .task(id: scene) { if scene == .active { await load() } }
         .onChange(of: scene) { _, phase in if phase != .active { generation = UUID(); loading = false } }
         .refreshable { await load() }
@@ -277,6 +288,102 @@ private struct MemorySourcePanel: View {
     }
 }
 
+// Both views are live permission checks. Drop the response when the view is covered
+// or the app leaves the foreground, and reject any older request still in flight.
+private struct LiveDetailForm<Value: Decodable, Content: View>: View {
+    let identity: IdentityStore
+    let path: String
+    @ViewBuilder let content: (Value) -> Content
+    @Environment(\.scenePhase) private var scene
+    @State private var generation = UUID()
+    @State private var value: Value?
+    @State private var failure: String?
+
+    var body: some View {
+        Form {
+            if let value {
+                content(value)
+            } else if let failure {
+                Text(failure)
+                Button("重试") { Task { await load() } }
+            } else {
+                ProgressView("正在核对授权…")
+            }
+        }
+        .task(id: scene) { if scene == .active { await load() } else { clear() } }
+        .onDisappear { clear() }
+        .refreshable { await load() }
+    }
+
+    private func clear() {
+        generation = UUID()
+        value = nil
+        failure = nil
+    }
+
+    private func load() async {
+        clear()
+        guard let account = identity.snapshot?.userID, scene == .active else { return }
+        let request = generation
+        do {
+            let data = try await identity.productRequest("GET", path)
+            guard !Task.isCancelled, request == generation, identity.snapshot?.userID == account else { return }
+            value = try productDecode(Value.self, from: data)
+        } catch {
+            guard !Task.isCancelled, request == generation, identity.snapshot?.userID == account else { return }
+            failure = (error as? IdentityError)?.status == 404 ? "来源或授权已变化，当前无法追溯。" : productErrorText(error)
+        }
+    }
+}
+
+private struct MemoryReferences: Decodable {
+    struct Item: Decodable {
+        let memoryId: UUID
+        let memoryVersion: Int64
+        let content: String
+    }
+    let items: [Item]
+    let hasUnavailable: Bool
+}
+
+struct MemoryReferencesView: View {
+    let identity: IdentityStore
+    let chat: ConversationStore
+    let conversation: UUID
+    let message: UUID
+    @State private var revision = UUID()
+
+    var body: some View {
+        let path = "v1/conversations/\(conversation.uuidString.lowercased())/messages/\(message.uuidString.lowercased())/memory-references"
+        LiveDetailForm(identity: identity, path: path) { (references: MemoryReferences) in
+            Section {
+                ForEach(references.items, id: \.memoryId) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: item.content)
+                        Text("版本 \(item.memoryVersion)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if references.hasUnavailable {
+                    Text("部分偏好、来源或授权已变化，无法显示当时的内容。")
+                        .accessibilityIdentifier("memory.references.unavailable")
+                } else if references.items.isEmpty {
+                    Text("这条消息没有可追溯的偏好记录。")
+                        .accessibilityIdentifier("memory.references.empty")
+                }
+            } footer: {
+                Text("这里只列出生成这条消息时提供给小皮的偏好，无法确定每条偏好对结果的影响。")
+            }
+        }
+        .id(path + revision.uuidString)
+        .navigationTitle("本次提供的偏好").navigationBarTitleDisplayMode(.inline)
+        .toolbar { NavigationLink("管理偏好") { MemoryPanel(identity: identity, chat: chat) } }
+        .onReceive(NotificationCenter.default.publisher(for: .xiaopiSourcesChanged)) { note in
+            guard let change = note.object as? SourceInvalidation, change.account == identity.snapshot?.userID else { return }
+            revision = UUID()
+        }
+    }
+}
+
 private struct ReviewTopic: Decodable {
     let version: Int64
     let enabled: Bool
@@ -287,6 +394,63 @@ private struct ReviewTopic: Decodable {
     let quietEnd: String?
 }
 private struct TopicPage: Decodable { let items: [ReviewTopic] }
+
+private struct TopicPreview: Decodable {
+    let reason: String
+    let completedTaskCount: Int
+    let preferenceCount: Int
+    let nextDueAtMs: Int64?
+    let cooldownUntilMs: Int64?
+
+    var explanation: String {
+        switch reason {
+        case "quiet_hours": "现在是静默时段，暂不发送建议。"
+        case "cooldown": "距离上次建议还没到最短间隔。"
+        case "in_progress": "已有一次任务回顾正在进行。"
+        case "no_evidence": "授权范围内暂时没有可回顾的内容。"
+        case "duplicate": "这些内容近期已回顾过，不会重复发送。"
+        case "model_unavailable": "生成建议的服务暂时不可用。"
+        case "eligible": "目前符合回顾条件，正式检查时会再次核对。"
+        default: "当前无法判断是否符合回顾条件。"
+        }
+    }
+}
+
+private struct TopicPreviewView: View {
+    let identity: IdentityStore
+
+    var body: some View {
+        LiveDetailForm(identity: identity, path: "v1/proactive-topics/task-review/preview") { (preview: TopicPreview) in
+            if preview.reason == "disabled" {
+                Section("任务回顾未启用") {
+                    Text("示例：完成了两项任务，可以回顾哪一项最有帮助。")
+                        .accessibilityIdentifier("topic.preview.example")
+                    Text("这是虚构示例，没有读取你的任务或偏好。").foregroundStyle(.secondary)
+                }
+            } else {
+                Section("按已保存的规则检查") {
+                    Text(preview.explanation).accessibilityIdentifier("topic.preview.reason")
+                    if let next = preview.nextDueAtMs { time("计划下次检查", next) }
+                    if let until = preview.cooldownUntilMs { time("最短间隔结束", until) }
+                }
+                Section("本次入选") {
+                    Text("已完成任务 \(preview.completedTaskCount) 项")
+                    Text("已确认偏好 \(preview.preferenceCount) 条")
+                }
+            }
+            Section {
+                Text("试运行只检查已保存的规则，不生成或发送建议，也不会改变检查时间。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("任务回顾试运行").navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func time(_ label: String, _ milliseconds: Int64) -> some View {
+        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
+        return LabeledContent(label, value: date.formatted(date: .abbreviated, time: .shortened))
+    }
+}
 
 struct TopicPanel: View {
     let identity: IdentityStore
@@ -327,10 +491,12 @@ struct TopicPanel: View {
             Button(enabled ? "确认并保存授权" : "保存关闭设置") { Task { await save() } }
                 .disabled(version == nil || saving || (enabled && !tasks && !memories))
             if let message { Text(message).foregroundStyle(.secondary) }
+            NavigationLink("试运行已保存的规则") { TopicPreviewView(identity: identity) }
+                .accessibilityIdentifier("topic.preview")
         }
         .disabled(version == nil || saving)
         .navigationTitle("主动建议")
-        .task { await load() }
+        .task { if version == nil { await load() } }
         .refreshable { await load() }
     }
 
@@ -355,6 +521,7 @@ struct TopicPanel: View {
     private func save() async {
         guard let version, !saving else { return }
         saving = true
+        message = nil
         defer { saving = false }
         var scopes: [String] = []
         if tasks { scopes.append("tasks.completed") }
@@ -366,6 +533,8 @@ struct TopicPanel: View {
                                       "quiet_start": quiet ? start : "", "quiet_end": quiet ? end : ""]))
             apply(try productDecode(ReviewTopic.self, from: data))
             message = "已保存。"
+            // System notification queries can outlive the settings request.
+            Task { await ApprovalFollowup.reconcile(identity) }
         } catch {
             message = "保存失败。请检查时间格式，或刷新后重试。"
         }
@@ -397,6 +566,39 @@ struct ScheduleFields: View {
     }
 }
 
+struct GoalReminderDraft: Identifiable {
+    let id: UUID
+    let version: Int64
+    let title: String
+}
+
+private struct ReminderDestination: View {
+    @ObservedObject var chat: ConversationStore
+    @Binding var conversation: UUID?
+
+    var body: some View {
+        Section("提醒发到哪里") {
+            Picker("接收对话", selection: $conversation) {
+                Text("为提醒新建对话").tag(Optional<UUID>.none)
+                if let conversation, !chat.list.contains(where: { $0.id == conversation }) {
+                    Text("当前对话").tag(Optional(conversation))
+                }
+                ForEach(chat.list.filter { $0.digestSourceCount == nil }) { item in
+                    Text(item.title ?? "新对话").tag(Optional(item.id))
+                }
+            }
+            if chat.hasMoreConversations {
+                Button("加载更多对话") { Task { await chat.loadMoreConversations() } }
+                    .disabled(chat.conversationListState.isLoading)
+            }
+        }
+        .onChange(of: chat.list.first(where: { $0.id == conversation })?.digestSourceCount) { _, count in
+            if count != nil { conversation = nil }
+        }
+        .task { await chat.refreshList() }
+    }
+}
+
 struct ReminderForm: View {
     private enum Field: Hashable { case instruction, steps, timeZone }
     private enum Trigger: String, CaseIterable, Identifiable {
@@ -421,6 +623,7 @@ struct ReminderForm: View {
 
     private let identity: IdentityStore?
     private let chat: ConversationStore?
+    private let suggestedBy: GoalReminderDraft?
     private let didSave: () -> Void
     private let approve: (([String: Any]) async -> Bool)?
     @Environment(\.dismiss) private var dismiss
@@ -445,17 +648,26 @@ struct ReminderForm: View {
     @State private var stepPreview: String?
     @State private var error: String?
 
-    init(identity: IdentityStore, chat: ConversationStore, conversation: UUID?, didSave: @escaping () -> Void) {
+    init(identity: IdentityStore, chat: ConversationStore, conversation: UUID?, suggestedBy: GoalReminderDraft? = nil,
+         didSave: @escaping () -> Void) {
         self.identity = identity
         self.chat = chat
+        self.suggestedBy = suggestedBy
         self.didSave = didSave
         self.approve = nil
-        _conversation = State(initialValue: conversation)
+        let isDigest = (chat.selected == conversation && chat.state.digestSourceCount != nil)
+            || chat.list.contains { $0.id == conversation && $0.digestSourceCount != nil }
+        _conversation = State(initialValue: isDigest ? nil : conversation)
+        if let suggestedBy {
+            _trigger = State(initialValue: .scheduled)
+            _name = State(initialValue: "继续推进「\(suggestedBy.title)」")
+        }
     }
 
     init(approval: ProposedReminder, approve: @escaping ([String: Any]) async -> Bool) {
         identity = nil
         chat = nil
+        suggestedBy = nil
         didSave = {}
         self.approve = approve
         let conditions = approval.rule?.conditions ?? []
@@ -493,7 +705,10 @@ struct ReminderForm: View {
         NavigationStack {
             Form {
                 Section("什么时候提醒") {
-                    if approve == nil {
+                    if suggestedBy != nil {
+                        Text("选择提醒时间，确认后才会创建。提醒独立保留，不会自动关联目标。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    } else if approve == nil {
                         Picker("触发方式", selection: $trigger) {
                             ForEach(Trigger.allCases) { Text($0.title).tag($0) }
                         }.accessibilityIdentifier("task.trigger")
@@ -569,21 +784,7 @@ struct ReminderForm: View {
                     }
                 }
                 if let chat {
-                    Section("提醒发到哪里") {
-                        Picker("接收对话", selection: $conversation) {
-                            Text("为提醒新建对话").tag(Optional<UUID>.none)
-                            if let conversation, !chat.list.contains(where: { $0.id == conversation }) {
-                                Text("当前对话").tag(Optional(conversation))
-                            }
-                            ForEach(chat.list) { item in
-                                Text(item.title ?? "新对话").tag(Optional(item.id))
-                            }
-                        }
-                        if chat.hasMoreConversations {
-                            Button("加载更多对话") { Task { await chat.loadMoreConversations() } }
-                                .disabled(chat.conversationListState.isLoading)
-                        }
-                    }
+                    ReminderDestination(chat: chat, conversation: $conversation)
                 }
                 if let error { InlineNotice(text: error) }
             }
@@ -607,9 +808,6 @@ struct ReminderForm: View {
                 if trigger == .scheduled && recurrence != .once && expiry.timeIntervalSince(first) < 86_400 {
                     adjustExpiry(after: first, days: 30)
                 }
-            }
-            .task {
-                if let chat { await chat.refreshList() }
             }
         }
         .interactiveDismissDisabled(saving)
@@ -658,6 +856,10 @@ struct ReminderForm: View {
             }
             payload["kind"] = trigger == .scheduled ? "scheduled" : "event"
             payload["goal_kind"] = "notify"
+            if let suggestedBy {
+                payload["suggested_by_goal"] = ["goal_id": suggestedBy.id.uuidString.lowercased(),
+                                                "expected_version": suggestedBy.version] as [String: Any]
+            }
             payload["conversation_id"] = target.uuidString.lowercased()
             payload["origin_device_id"] = device.uuidString.lowercased()
             if trigger == .conditions { payload["max_delay_ms"] = delay * 60_000 }
@@ -669,7 +871,11 @@ struct ReminderForm: View {
             if trigger != .scheduled { Task { await deviceRules.activate() } }
             didSave()
             dismiss()
-        } catch { self.error = productErrorText(error) }
+        } catch {
+            if suggestedBy != nil, (error as? IdentityError)?.status == 409 {
+                self.error = "目标状态可能已变化，请关闭草稿，刷新目标后重试。"
+            } else { self.error = productErrorText(error) }
+        }
     }
 }
 
