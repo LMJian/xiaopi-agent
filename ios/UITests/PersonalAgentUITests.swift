@@ -1543,7 +1543,8 @@ final class PersonalAgentUITests: XCTestCase {
         let input = field("chat.input")
         XCTAssertTrue(input.appears(within: 6))
         replace(input, with: text)
-        dismissKeyboard()
+        // Send directly from the focused composer. The keyboard tests cover
+        // the separate Done action and verify that it dismisses the keyboard.
         let button = app.buttons["chat.send"]
         let ready = NSPredicate { _, _ in button.exists && button.isEnabled && button.isHittable }
         let visible = XCTNSPredicateExpectation(predicate: ready, object: nil)
